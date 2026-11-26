@@ -22,6 +22,7 @@ import atexit
 MAX_TRANSFER = 20 * 1024 * 1024
 WORKSPACE_UPLOAD_CHUNK = 1024 * 1024
 MAX_PREVIEW = 512 * 1024
+GIT_PAGE_SIZE = 200
 IMAGES = {'.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp'}
 
 
@@ -189,10 +190,11 @@ class Workspace:
             raise PermissionError('심볼릭 링크를 통한 파일 액세스는 현재 지원되지 않습니다.')
         return os.open(path, flags | getattr(os, 'O_BINARY', 0), mode)
 
-    def listing(self, path='', hidden=False, search='', offset=0):
+    def listing(self, path='', hidden=False, search='', offset=0, sort='name-asc'):
         parts = self.parts(path)
-        if not isinstance(search, str) or len(search) > 200 or not isinstance(offset, int) or offset < 0:
-            raise ValueError('디렉터리 쿼리가 잘못되었습니다.')
+        if (not isinstance(search, str) or len(search) > 200 or type(offset) is not int or offset < 0
+                or sort not in ('name-asc', 'name-desc', 'modified-asc', 'modified-desc', 'size-asc', 'size-desc')):
+            raise ValueError('目录查询无效')
         rows = []
         with self.directory(parts) as (directory, fd):
             with os.scandir(fd if fd is not None else directory) as entries:
@@ -209,9 +211,12 @@ class Workspace:
                                      'size': info.st_size if kind == 'file' else None, 'modified': info.st_mtime})
                     except OSError:
                         continue
-        rows.sort(key=lambda item: (item['kind'] != 'directory', item['name'].casefold(), item['name']))
+        field = sort.split('-')[0]
+        rows.sort(key=lambda item: (item['name'].casefold() if field == 'name' else item[field] or 0,
+                                   item['name'].casefold(), item['name']), reverse=sort.endswith('-desc'))
+        rows.sort(key=lambda item: item['kind'] != 'directory')
         return {'project': self.root.name, 'path': path, 'entries': rows[offset:offset + 200],
-                'total': len(rows), 'nextOffset': offset + 200 if len(rows) > offset + 200 else None}
+                'total': len(rows), 'nextOffset': offset + 200 if len(rows) > offset + 200 else None, 'sort': sort}
 
     def info(self, path):
         parts = self.parts(path)
@@ -659,27 +664,29 @@ class GitWorkspace:
         for key in keys.decode('utf-8', 'replace').splitlines():
             self.command += ['-c', key + ('=false' if key.endswith('.required') else '=')]
 
+    def _working_command(self, command):
+        # Use the verified directory handle even for paginated status reads.
+        if self.directory_fd is None:
+            return command, {'cwd': self.workspace.root}
+        options = {'pass_fds': (self.directory_fd,)}
+        if sys.platform == 'darwin':
+            # macOS cannot chdir through /dev/fd. Use fchdir in the child.
+            launcher = ([sys.executable, '--git-directory-child'] if getattr(sys, 'frozen', False) else
+                        [sys.executable, '-I', '-S', '-c', _GIT_DIRECTORY_CHILD])
+            command = [*launcher, str(self.directory_fd), *command[1:]]
+        else:
+            options['cwd'] = '/dev/fd/' + str(self.directory_fd)
+        return command, options
+
     def run(self, args, limit=2 * 1024 * 1024, write=False, message=None):
         source = tempfile.TemporaryFile(dir=self.gitdir) if message is not None else None
         if source: source.write(message.encode('utf-8')); source.seek(0)
-        command = (self.write_command if write else self.command) + args
+        command, options = self._working_command((self.write_command if write else self.command) + args)
         needs_child = self.directory_fd is not None and sys.platform == 'darwin'
         try:
-            # 선택한 하위 폴더는 검증한 핸들을 작업 위치로 사용한다.
-            # 검증 뒤 링크가 바뀌어도 다른 저장소에서 명령을 실행하지 않는다.
-            options = {'cwd': self.workspace.root}
-            if self.directory_fd is not None:
-                options = {'pass_fds': (self.directory_fd,)}
-                if needs_child:
-                    # macOS does not allow chdir through /dev/fd. Change the
-                    # directory in a fresh process before replacing it with Git.
-                    launcher = ([sys.executable, '--git-directory-child'] if getattr(sys, 'frozen', False) else
-                                [sys.executable, '-I', '-S', '-c', _GIT_DIRECTORY_CHILD])
-                    command = [*launcher, str(self.directory_fd), *command[1:]]
-                else:
-                    options['cwd'] = '/dev/fd/' + str(self.directory_fd)
             process = subprocess.Popen(command, **options, env=self.environment,
-                                       stdin=source if source else subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                                       stdin=source if source else subprocess.DEVNULL,
+                                       stdout=subprocess.DEVNULL if write else subprocess.PIPE, stderr=subprocess.DEVNULL)
         except FileNotFoundError:
             raise ValueError('이 컴퓨터나 SSH 서버가 설치되지 않았습니다 Git') from None
         finally:
@@ -691,7 +698,7 @@ class GitWorkspace:
             except OSError: pass
         timer = threading.Timer(30 if write else 10, timeout); timer.start()
         try:
-            data = process.stdout.read(limit + 1)
+            data = b'' if write else process.stdout.read(limit + 1)
             truncated = len(data) > limit
             if truncated: process.kill()
             code = process.wait()
@@ -702,18 +709,68 @@ class GitWorkspace:
                 raise ValueError('이 컴퓨터나 SSH 서버가 설치되지 않았습니다 Git')
             return code, data[:limit], truncated
         finally:
-            timer.cancel(); process.stdout.close()
+            timer.cancel()
+            if process.stdout: process.stdout.close()
             if process.poll() is None: process.kill(); process.wait()
 
-    def status(self):
+    def status_records(self, fingerprint):
+        # Status must be complete for mutation fingerprints. Spool Git's output
+        # instead of interrupting a healthy command at the transport byte limit.
+        with tempfile.TemporaryFile() as output:
+            command, options = self._working_command(self.command + ['status', '--porcelain=v2', '--branch', '-z',
+                '--untracked-files=all', '--renames', '--ignore-submodules=dirty', '--', '.'])
+            try:
+                process = subprocess.Popen(command, **options, env=self.environment, stdin=subprocess.DEVNULL,
+                                           stdout=output, stderr=subprocess.DEVNULL)
+            except FileNotFoundError:
+                raise ValueError('此电脑或 SSH 服务器未安装 Git') from None
+            try:
+                try:
+                    code = process.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    raise ValueError('Git 状态读取超时，请稍后刷新或在电脑上检查仓库') from None
+                if code:
+                    raise ValueError('Git 状态无法读取，请检查仓库和目录访问权限')
+                output.seek(0)
+                pending = b''
+                while True:
+                    chunk = output.read(64 * 1024)
+                    if not chunk: break
+                    fingerprint.update(chunk)
+                    records = (pending + chunk).split(b'\0')
+                    pending = records.pop()
+                    for record in records:
+                        yield record.decode('utf-8', 'surrogateescape')
+                if pending:
+                    raise ValueError('Git 状态记录不完整，请刷新后重试')
+            finally:
+                if process.poll() is None:
+                    process.kill(); process.wait()
+
+    @staticmethod
+    def status_counts(entries):
+        return {'total': len(entries), 'conflict': sum(e['conflict'] for e in entries),
+                'staged': sum(not e['conflict'] and not e['untracked'] and e['index'] != '.' for e in entries),
+                'unstaged': sum(not e['conflict'] and not e['untracked'] and e['worktree'] != '.' for e in entries),
+                'untracked': sum(e['untracked'] for e in entries)}
+
+    def status(self, limit=None, offset=0, section='all', untracked_path='', collapse_untracked=False, version=None):
+        if (limit is not None and (type(limit) is not int or not 1 <= limit <= GIT_PAGE_SIZE)
+                or type(offset) is not int or offset < 0
+                or section not in ('all', 'staged', 'unstaged', 'untracked', 'conflict')
+                or type(collapse_untracked) is not bool):
+            raise ValueError('Git 列表分页参数无效')
+        if not isinstance(untracked_path, str):
+            raise ValueError('未跟踪目录无效')
+        if untracked_path:
+            untracked_path = '/'.join(self.workspace.parts(untracked_path.rstrip('/'))) + '/'
         context = self.repository_context()
         if not context['available']: return context
         prefix = context['path_prefix']
-        code, raw, truncated = self.run(['status', '--porcelain=v2', '--branch', '-z', '--untracked-files=all',
-                                          '--renames', '--ignore-submodules=dirty', '--', '.'])
-        if code or truncated: raise ValueError('Git 변경 목록이 너무 크거나 읽을 수 없습니다. 컴퓨터의 저장소를 확인하세요.')
+        # Bind the mutation version to the selected repository.
+        fingerprint = hashlib.sha256(os.fsencode(self.workspace.root) + b'\0')
         headers, entries = {}, []
-        records = iter(raw.decode('utf-8', 'surrogateescape').split('\0'))
+        records = iter(self.status_records(fingerprint))
         for record in records:
             if not record: continue
             if record.startswith('# '):
@@ -725,14 +782,12 @@ class GitWorkspace:
                 submodule = parts[2].startswith('S')
                 if kind == '2': old = next(records)
             else: continue
-            if not path.startswith(self.prefix): continue
-            relative = path[len(self.prefix):]
-            entries.append({'path': relative, 'oldPath': old[len(self.prefix):] if old and old.startswith(self.prefix) else None,
+            if not path.startswith(prefix): continue
+            relative = path[len(prefix):]
+            entries.append({'path': relative, 'oldPath': old[len(prefix):] if old and old.startswith(prefix) else None,
                             'index': xy[0], 'worktree': xy[1], 'conflict': kind == 'u', 'untracked': kind == '?', 'submodule': submodule})
         entries.sort(key=lambda entry: entry['path'].casefold())
-        counts = headers.get('branch.ab', '').split()
-        # 같은 커밋·색인을 가진 복제본 사이에서도 확인용 버전을 재사용하지 않는다.
-        fingerprint = hashlib.sha256(os.fsencode(self.workspace.root) + b'\0' + raw)
+        ahead = headers.get('branch.ab', '').split()
         for name in ('index', 'HEAD', 'MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD'):
             try: fingerprint.update((self.gitdir / name).read_bytes())
             except FileNotFoundError: pass
@@ -741,11 +796,43 @@ class GitWorkspace:
                 info = (self.workspace.root / entry['path']).lstat()
                 fingerprint.update(str((entry['path'], info.st_mtime_ns, info.st_ctime_ns, info.st_size)).encode('utf-8', 'replace'))
             except FileNotFoundError: pass
+        snapshot = fingerprint.hexdigest()
+        if version is not None and version != snapshot:
+            raise ValueError('仓库已发生变化，请刷新并核对后继续查看')
+        counts = self.status_counts(entries)
+        if untracked_path:
+            entries = [e for e in entries if e['untracked'] and e['path'].startswith(untracked_path)]
+        if section == 'conflict':
+            entries = [e for e in entries if e['conflict']]
+        elif section == 'untracked':
+            entries = [e for e in entries if e['untracked']]
+        elif section in ('staged', 'unstaged'):
+            entries = [e for e in entries if not e['conflict'] and not e['untracked']
+                       and e['index' if section == 'staged' else 'worktree'] != '.']
+        view_counts = self.status_counts(entries)
+        if collapse_untracked and not untracked_path and len(entries) > GIT_PAGE_SIZE:
+            grouped, visible = {}, []
+            for entry in entries:
+                if not entry['untracked'] or '/' not in entry['path']:
+                    visible.append(entry); continue
+                directory = entry['path'].split('/', 1)[0] + '/'
+                if directory not in grouped:
+                    grouped[directory] = {**entry, 'path': directory, 'directory': True, 'count': 0}
+                    visible.append(grouped[directory])
+                grouped[directory]['count'] += 1
+            entries = sorted(visible, key=lambda e: e['path'].casefold())
+        total = len(entries)
+        if limit is not None and offset >= total:
+            offset = ((total - 1) // limit) * limit if total else 0
+        page = entries[offset:offset + limit] if limit is not None else entries
         operation = 'merge' if (self.gitdir / 'MERGE_HEAD').exists() else 'other' if any((self.gitdir / name).exists() for name in ('rebase-merge', 'rebase-apply', 'CHERRY_PICK_HEAD', 'REVERT_HEAD')) else None
         return {'available': True, 'project': self.workspace.root.name, 'repository': context['repository'], 'scope': context['scope'], 'branch': headers.get('branch.head', ''),
-                'version': fingerprint.hexdigest(), 'operation': operation,
-                'commit': headers.get('branch.oid', ''), 'upstream': headers.get('branch.upstream'),
-                'ahead': int(counts[0]) if counts else None, 'behind': -int(counts[1]) if counts else None, 'entries': entries}
+                'version': snapshot, 'operation': operation, 'commit': headers.get('branch.oid', ''),
+                'upstream': headers.get('branch.upstream'), 'ahead': int(ahead[0]) if ahead else None,
+                'behind': -int(ahead[1]) if ahead else None, 'entries': page, 'counts': counts,
+                'viewCounts': view_counts, 'total': total, 'offset': offset,
+                'nextOffset': offset + len(page) if limit is not None and offset + len(page) < total else None,
+                'untrackedPath': untracked_path, 'section': section}
 
     def repository_context(self):
         """Prepare the repository boundary without enumerating working-tree changes."""
@@ -962,7 +1049,9 @@ class GitWorkspace:
                 if os.name == 'nt': lock.seek(0); msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
                 else: fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
 
-    def mutate(self, action, version, path='', branch='', message='', hunk=None):
+    def mutate(self, action, version, path='', branch='', message='', hunk=None, limit=None):
+        if limit is not None and (type(limit) is not int or not 1 <= limit <= GIT_PAGE_SIZE):
+            raise ValueError('Git 列表分页参数无效')
         partial = {'stage-hunk': 'unstaged', 'unstage-hunk': 'staged', 'discard-hunk': 'unstaged'}
         allowed = ('stage', 'unstage', 'stage-all', 'unstage-all', 'commit', 'create-branch', 'switch-branch', 'merge', 'abort-merge', *partial)
         if action not in allowed: raise ValueError('이는 지원되지 않습니다. Git 작동하다')
@@ -996,7 +1085,8 @@ class GitWorkspace:
                     raise ValueError('Refresh the diff and select the change block again.')
                 labels = {'stage-hunk': 'Change block staged', 'unstage-hunk': 'Change block unstaged',
                           'discard-hunk': 'Change block discarded'}
-                return {'outcome': 'success', 'message': labels[action], 'state': self.status()}
+                return {'outcome': 'success', 'message': labels[action],
+                        'state': self.status(limit=limit, collapse_untracked=limit is not None)}
             if action in ('commit', 'create-branch', 'switch-branch', 'merge', 'abort-merge') and state['scope'] != '.':
                 raise ValueError('이 작업은 전체 창고에 영향을 미칩니다. 창고의 루트디렉토리에 해당하는 채팅에서 작업해주세요.')
             if action in ('stage', 'unstage'):
@@ -1044,7 +1134,7 @@ class GitWorkspace:
                     if branch not in names or branch == state['branch']: raise ValueError('다른 기존 지역 지점을 선택하세요.')
                     command = ['switch', '--no-guess', branch] if action == 'switch-branch' else ['merge', '--no-edit', '--no-stat', '--no-autostash', 'refs/heads/' + branch]
             code, _, truncated = self.run(command, write=True, message=message if action == 'commit' else None)
-            result = self.status()
+            result = self.status(limit=limit, collapse_untracked=limit is not None)
             if code or truncated:
                 if action == 'merge' and result.get('operation') == 'merge':
                     return {'outcome': 'conflict' if any(e['conflict'] for e in result['entries']) else 'merge-pending',
@@ -1056,9 +1146,9 @@ class GitWorkspace:
 
 
 def host_operation(root, action, params, history_path=None):
-    """Explicit read-only host navigation; project writes keep their old root."""
-    if action not in ('list', 'info', 'preview', 'download', 'download-stream', 'archive-stream'):
-        raise PermissionError("호스트 파일 탐색은 읽기 전용입니다.")
+    """Explicit host file browsing and upload; other writes keep their project root."""
+    if action not in ('list', 'info', 'preview', 'download', 'download-stream', 'archive-stream', 'upload'):
+        raise PermissionError('宿主机文件浏览仅支持读取')
     params = dict(params)
     params.pop('scope')
     value = params.pop('path', '')
@@ -1152,7 +1242,7 @@ def operate(root, action, params, history_path=None):
         if action in ('git-status', 'git-diff', 'git-history', 'git-commit', 'git-history-diff', 'git-branches', 'git-action'):
             options = dict(params)
             with git_project(workspace, options.pop('repository', '')) as project:
-                if action == 'git-status': return project.status()
+                if action == 'git-status': return project.status(**options)
                 if action == 'git-diff': return project.diff(**options)
                 if action == 'git-history': return project.history(**options)
                 if action == 'git-commit': return project.commit_detail(**options)

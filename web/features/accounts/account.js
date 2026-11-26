@@ -79,26 +79,10 @@ class AccountPanel {
     if(this.loading){const query=this.node('p',t('확인 중…'),'account-query');query.setAttribute('role','status');root.append(query);}
     if(value.error)root.append(this.node('p',t(value.error),'error'));
     if(!this.resetOnly){
-      root.append(this.node('p',t('이 컴퓨터 · 공유 계정 제한')+(value.planType?' · '+value.planType:''),'account-muted'));
-      if(!value.limits.length&&!value.error)root.append(this.node('p',t('아직 사용량 한도를 확인할 수 없습니다.'),'account-muted'));
-      for(const bucket of value.limits){
-        const card=this.node('section',undefined,'account-quota');card.append(this.node('h3',bucket.name));
-        if(!bucket.windows.length)card.append(this.node('p',t('아직 사용량 한도를 확인할 수 없습니다.'),'account-muted'));
-        for(const window of bucket.windows){
-          const row=this.node('div',undefined,'account-window');
-          row.append(this.node('span',this.duration(window.windowDurationMins)),this.node('strong',window.remainingPercent==null?t('사용할 수 없음'):t('남은')+Math.round(window.remainingPercent*10)/10+'%'));
-          card.append(row);
-          if(window.remainingPercent!=null){const progress=this.node('progress');progress.max=100;progress.value=window.remainingPercent;progress.setAttribute('aria-label',t('남은 할당량'));card.append(progress);}
-          let reset=t('재설정 시간:')+this.time(window.resetsAt);
-          if(typeof window.resetsAt==='number'){
-            const minutes=Math.ceil((window.resetsAt*1000-Date.now())/60000);
-            reset+=' · '+(minutes>0?t('에 대한')+this.countdown(minutes)+t('재설정될 때까지'):t('새로고침을 기다리는 중'));
-          }
-          card.append(this.node('p',reset,'account-muted'));
-        }
-        if(bucket.credits)card.append(this.node('p','Credits: '+(bucket.credits.unlimited?t('제한 없는'):bucket.credits.balance??t('사용할 수 없음')),'account-muted'));
-        root.append(card);
-      }
+      root.append(this.node('p',t('此电脑 · 账号共享额度')+(value.planType?' · '+value.planType:''),'account-muted'));
+      if(!value.limits.length&&!value.error)root.append(this.node('p',t('暂未提供额度信息'),'account-muted'));
+      root.append(QuotaDisplay.pools(value.limits,{stale:!!value.error}));
+      for(const bucket of value.limits)if(bucket.credits)root.append(this.node('p','Credits: '+(bucket.credits.unlimited?t('不限量'):bucket.credits.balance??t('暂未提供')),'account-muted'));
       const period=value.subscription?.periodEndsAt,online=value.subscription?.source==='online';
       if(Number.isFinite(period)&&(online||period>Date.now()/1000))root.append(this.node('p',t(online?'구독 기간 종료일:':'로그인 기록의 구독 날짜(실시간 아님):')+this.time(period),'account-subscription'));
       else root.append(this.node('p',t('구독 종료 날짜가 확인되지 않았습니다.'),'account-subscription'));

@@ -17,6 +17,9 @@ const computerTextActionLabels={
 function hasToolImageContent(row){
   return row.computerUse?.imageUnavailable||row.attachments?.some(item=>item.type==='toolImage');
 }
+function timelineActivity(row){
+  return row.kind==='reasoning'||row.role==='activity'||row.role==='fileChanges';
+}
 function labelComputerUse(node,row){
   const {title,action}=row.computerUse;
   const imageCall=node.classList.contains('tool-images');
@@ -56,8 +59,8 @@ function timelineFilePath(path,cwd){
 // History and live changes share stable keys, but never share a request queue.
 class ChatTimeline {
   static clearCache(key){if(key)recentTimelinePages.delete(key);else recentTimelinePages.clear();window.BridgeChatHistoryCache?.forget(key);}
-  constructor({url, request, renderMeta, renderText, status, onAction, onFile, onReady, canEdit = () => true, elements = {}, active = () => true, cacheKey = ''}) {
-    Object.assign(this,{url,request,renderMeta,renderText,status,onAction,onFile,onReady,active,cacheKey});
+  constructor({url, request, renderMeta, renderCachedContext, renderText, status, onAction, onFile, onReady, canEdit = () => true, elements = {}, active = () => true, cacheKey = '', syncTarget, initialSync}) {
+    Object.assign(this,{url,request,renderMeta,renderCachedContext,renderText,status,onAction,onFile,onReady,active,cacheKey,syncTarget});
     this.canEdit=()=>!this.cached&&canEdit();
     this.viewport=elements.viewport||document.getElementById('timeline');
     this.container=elements.container||document.getElementById('messages');
@@ -69,6 +72,7 @@ class ChatTimeline {
     this.mermaidScope=window.BridgeMermaidCards?.createScope();
     this.files=new Map();this.sequence=-1;this.epoch='';this.before=null;this.hasMore=false;
     this.busy=false;this.generation=0;this.windowRevision=0;this.following=true;this.lastTop=0;this.retryCount=0;
+    if(syncTarget)this.sync=new ChatTimelineSync({target:syncTarget,initial:initialSync,host:this});
     this.showReasoning=document.documentElement.dataset.showReasoning!=='false';
     this.showProcess=document.documentElement.dataset.showProcess!=='false';
     this.showToolImages=document.documentElement.dataset.showToolImages!=='false';
@@ -78,17 +82,22 @@ class ChatTimeline {
       const upward=this.viewport.scrollTop<this.lastTop;
       // A viewport resize can clamp scrollTop upward while it remains at bottom.
       const resized=this.viewport.clientHeight!==this.lastViewportHeight;this.lastViewportHeight=this.viewport.clientHeight;
-      this.lastTop=this.viewport.scrollTop;this.following=resized&&this.following&&this.atBottom()||!upward&&this.atBottom();this.anchor=this.capture();
-      if(this.following)this.newer.hidden=true;
+      this.lastTop=this.viewport.scrollTop;this.following=resized&&this.following&&this.atBottom()||!upward&&this.atBottom();
+      if(this.following&&this.turnRetained()){this.collapseRetained();this.jumpBottom();}
+      this.anchor=this.capture();
+      if(this.following&&!this.sync?.deferred&&!this.sync?.needsRefill)this.newer.hidden=true;
+      else if(this.sync&&upward&&!this.turnRetained())this.syncNotice();
       if(upward&&this.nearTop()&&!this.retryCount)this.loadOlder(100);
     };
     this.viewport.addEventListener('scroll',this.onScroll,{passive:true});
     this.onActivityClick=event=>{
+      const control=event.target?.closest?.('.chat-turn-completion:not(:disabled)');
       const activity=event.target?.closest?.('summary')?.closest?.('.activity');
-      const row=activity?.closest?.('[data-key]');
-      if(!row||this.nodes.get(row.dataset.key)?.node!==row)return;
+      const row=control||activity?.closest?.('[data-key]');
+      if(!row||this.findNode(row.dataset.key)!==row)return;
       this.following=false;
       this.anchor={key:row.dataset.key,offset:row.getBoundingClientRect().top-this.viewport.getBoundingClientRect().top};
+      if(control)this.syncNotice();
     };
     this.viewport.addEventListener('click',this.onActivityClick,true);
     // At the scroll boundary wheel/touch intent produces no scroll event.
@@ -100,20 +109,29 @@ class ChatTimeline {
     this.viewport.addEventListener('touchstart',this.onTouchStart,{passive:true});
     this.viewport.addEventListener('touchmove',this.onTouchMove,{passive:true});
     this.older.onclick=()=>this.sequence<0||this.cached?this.start():this.loadOlder(this.retryCount||100);
-    this.newer.onclick=()=>{this.jumpBottom();this.anchor=this.capture();};
+    this.newer.onclick=()=>{
+      const kept=this.turnRetained(),answer=kept?.__chatTurn.answerKey;
+      this.following=true;this.sync?.latest();this.collapseRetained();this.jumpBottom();
+      if(answer)this.findNode(answer)?.scrollIntoView({block:'start'});
+      this.anchor=this.capture();
+    };
     this.resize=new ResizeObserver(()=>this.restore(this.anchor,this.following));
     this.resize.observe(this.container);
     // The keyboard and composer can resize the viewport without changing message content.
     this.resize.observe(this.viewport);
   }
-  dispose(){this.abort.abort();window.BridgeMermaidCards?.clearScope(this.mermaidScope);clearTimeout(this.startRetry);clearTimeout(this.agentTimer);this.resize.disconnect();this.viewport.removeEventListener('scroll',this.onScroll);this.viewport.removeEventListener('click',this.onActivityClick,true);this.viewport.removeEventListener('wheel',this.onWheel);this.viewport.removeEventListener('touchstart',this.onTouchStart);this.viewport.removeEventListener('touchmove',this.onTouchMove);this.newer.hidden=true;}
+  dispose(){this.abort.abort();this.sync?.dispose();window.BridgeMermaidCards?.clearScope(this.mermaidScope);clearTimeout(this.startRetry);clearTimeout(this.agentTimer);this.strictReviewNotice?.remove();this.resize.disconnect();this.viewport.removeEventListener('scroll',this.onScroll);this.viewport.removeEventListener('click',this.onActivityClick,true);this.viewport.removeEventListener('wheel',this.onWheel);this.viewport.removeEventListener('touchstart',this.onTouchStart);this.viewport.removeEventListener('touchmove',this.onTouchMove);this.newer.hidden=true;}
   atBottom(){return chatFollowsLatest(this.viewport);}
   nearTop(){return this.viewport.scrollTop<=160;}
   capture(accept){return this.viewport.clientHeight?captureChatScrollAnchor(this.viewport,this.container,accept):this.anchor;}
+  findNode(key){return this.nodes.get(key)?.node||this.activityGroups?.anchorNode(key)||[...this.container.children].find(node=>node.dataset.key===key);}
+  turnRetained(){return [...this.container.children].findLast(node=>node.__chatRetained);}
   rowVisible(row){
-    if(row.role==='user'||row.role==='error')return true;
+    if(row.kind==='syncProcessPage')return row.pageVisible&&this.showProcess;
+    if(row.role==='user')return row.interaction!=='response'||this.showProcess;
+    if(row.role==='error')return true;
     if(row.kind==='automaticApprovalReview'&&(row.reviewLinked||row.approvalReview?.status==='approved'))return false;
-    if(row.kind==='reasoning')return false;
+    if(row.kind==='reasoning')return !!this.syncTarget?.offline&&this.showReasoning;
     if(row.role==='activity'||row.phase==='commentary')return this.showProcess;
     return true;
   }
@@ -141,13 +159,44 @@ class ChatTimeline {
     this.refreshActions();
     this.restore(anchor,bottom);
   }
-  jumpBottom(){this.viewport.scrollTop=this.viewport.scrollHeight;this.following=true;this.newer.hidden=true;}
+  foldOptions(following=this.following){return {viewport:this.viewport,following,live:!this.cached&&this.active()&&!globalThis.window?.OfflineChatReader?.enabled,onDisclosure:(id,open)=>this.sync?.disclosure(id,open)};}
+  collapseRetained(){
+    for(const control of this.container.children)if(control.__chatRetained)control.__chatCollapse();
+  }
+  jumpBottom(){
+    this.viewport.scrollTop=this.viewport.scrollHeight;this.following=true;
+    this.newer.hidden=!this.sync?.deferred&&!this.sync?.needsRefill;
+  }
+  syncNotice(){this.newer.textContent=timelineText(this.turnRetained()?'查看最终答复':'回到最新');this.newer.hidden=false;}
+  get syncEnabled(){return !!this.sync?.enabled;}
+  get syncLoop(){return !!this.sync?.loop;}
+  wakeSync(){this.sync?.wake?.();}
+  cancelWatch(){this.sync?.cancelWatch();}
+  syncRead(...args){return this.sync?.read(...args);}
+  mergeSyncRecent(...args){
+    if(!this.sync)return;
+    this.sync.before=this.before;this.sync.hasMore=this.hasMore;
+    return this.sync.mergeRecent(...args);
+  }
+  syncUpdates(){return this.sync?.updates();}
+  syncUnavailable(){
+    this.sync?.dispose();this.sync=null;this.syncTarget=null;this.sequence=-1;
+    return this.start();
+  }
+  renderSync({rows,files,before,hasMore,value,cached,history,process}){
+    const retained=new Set(rows.map(row=>row.key));
+    for(const key of this.rows.keys())if(!retained.has(key)){this.rows.delete(key);this.nodes.delete(key);this.details.delete(key);}
+    const meta=value?.meta||{requests:[]};
+    if(process){before=this.before;hasMore=this.hasMore;}
+    this.apply({rows,files,before,hasMore,epoch:'sync',sequence:this.sequence+1,meta},this.epoch!=='sync',history||process,cached??this.cached??!value);
+    if(this.turnRetained())this.syncNotice();
+  }
   restore(anchor,bottom=false){
     if(this.abort.signal.aborted||!this.viewport.clientHeight)return;
     const reading=window.BridgeMobileHandoff?.readingAnchor?.(this);
     if(reading && (this.nodes.has(reading.key)||this.activityGroups?.anchorNode(reading.key))){anchor=reading;bottom=false;this.following=false;}
     this.suppress=true;
-    const node=anchor&&(this.nodes.get(anchor.key)?.node||this.activityGroups?.anchorNode(anchor.key));
+    const node=anchor&&this.findNode(anchor.key);
     if(bottom)this.jumpBottom();
     else restoreChatScrollAnchor(this.viewport,node,anchor);
     this.lastTop=this.viewport.scrollTop;this.lastViewportHeight=this.viewport.clientHeight;
@@ -156,13 +205,19 @@ class ChatTimeline {
   }
   read(action,params={}){return this.request(this.url(action)+'&'+new URLSearchParams(params),undefined,this.abort.signal);}
   async start(){
+    if(this.sync){
+      const sync=this.sync;this.historyStatus();
+      try{await sync.start();}catch(error){if(sync.unavailable(error))return this.syncUnavailable();this.status(error.message);}
+      if(!this.abort.signal.aborted&&this.sync===sync&&!this.syncTarget.offline)this.syncUpdates();
+      return;
+    }
     if(this.starting||this.abort.signal.aborted)return;
     clearTimeout(this.startRetry);this.starting=true;
     if(this.sequence<0&&this.cacheKey&&recentTimelinePages.has(this.cacheKey)){
       this.apply(recentTimelinePages.get(this.cacheKey),true,false,true);
     }
     if(this.sequence<0&&this.cacheKey)window.BridgeChatHistoryCache?.read(this.cacheKey,'timeline-recent-v1').then(page=>{
-      if(page&&!this.receivedFreshPage&&this.sequence<0&&!this.abort.signal.aborted)this.apply(page,true,false,true);
+      if(page&&!this.receivedFreshPage&&this.sequence<0&&!this.abort.signal.aborted&&this.active())this.apply(page,true,false,true);
     });
     this.older.hidden=false;this.older.disabled=true;this.older.textContent=timelineText('正在读取最近内容…');
     try{
@@ -173,11 +228,12 @@ class ChatTimeline {
     }catch(e){if(this.abort.signal.aborted)return;this.older.disabled=false;this.older.textContent=timelineText('读取失败，点击重试');this.status(e.message);this.startRetry=setTimeout(()=>this.start(),3000);}
     finally{this.starting=false;}
   }
-  historyStatus(){this.older.hidden=!this.hasMore;this.older.disabled=this.busy;this.older.textContent=this.busy?timelineText('이전 콘텐츠 로드 중…'):this.retryCount?timelineText('기록을 로드할 수 없습니다. 다시 시도하려면 클릭하세요.'):timelineText('오래된 콘텐츠 로드');}
+  historyStatus(){this.older.hidden=!this.hasMore&&!(this.sync&&this.sequence<0);this.older.disabled=this.busy;this.older.textContent=this.sync&&this.sequence<0?timelineText('正在读取最近内容…'):this.busy?timelineText('正在读取更早内容…'):this.retryCount?timelineText('历史加载失败，点击重试'):timelineText('查看更早内容');}
   async loadOlder(count){
     if(this.cached||this.busy||!this.hasMore||this.abort.signal.aborted)return;
     this.busy=true;this.retryCount=0;this.historyStatus();
     try{
+      if(this.sync){await this.sync.readOlder(this.before,count);return;}
       // Keep the user's history intent across a concurrent live reset. A page
       // of hidden tool activity may otherwise leave scrollTop stuck at zero.
       for(let attempt=0;attempt<3;attempt++){
@@ -205,11 +261,15 @@ class ChatTimeline {
     finally{this.busy=false;if(!this.abort.signal.aborted)this.historyStatus();}
   }
   apply(page,reset=false,history=false,cached=false){
+    if(!history&&!this.sync){
+      if(cached)this.renderCachedContext?.(chatSyncContextPreview(page.meta));
+      else page={...page,meta:carryChatSyncContext(page.meta,this.meta)};
+    }
     if(!cached&&!history&&!page.meta.loadingHistory)this.receivedFreshPage=true;
-    if(this.cached&&!cached){
+    if(!this.sync&&this.cached&&!cached){
       // An empty owner-discovery response is not an empty conversation.
       if(!page.rows.length&&page.meta.loadingHistory){
-        this.sequence=page.sequence;this.epoch=page.epoch;
+        this.sequence=page.sequence;this.epoch=page.epoch;this.meta=page.meta;
         this.renderMeta({...page.meta,files:page.files||[]});return;
       }
       reset=true;
@@ -217,7 +277,11 @@ class ChatTimeline {
     this.cached=cached;
     const anchor=this.capture(),bottom=this.following;
     if(reset){this.generation++;this.activityGroups?.clear();window.BridgeMermaidCards?.clearScope(this.mermaidScope);this.mermaidScope=window.BridgeMermaidCards?.createScope();this.rows.clear();this.nodes.clear();this.details.clear();this.files.clear();this.container.replaceChildren();this.epoch=page.epoch;this.retryCount=0;}
-    for(const file of page.files||[])this.files.set(file.id,file);
+    let filesChanged=false;
+    for(const file of page.files||[]){
+      filesChanged||=JSON.stringify(this.files.get(file.id))!==JSON.stringify(file);
+      this.files.set(file.id,file);
+    }
     if((!history&&page.sequence>=this.sequence)||reset){
       this.sequence=page.sequence;this.meta=page.meta;
       this.syncStrictReviewNotice(!cached&&page.meta.strictReviewActive);
@@ -229,8 +293,9 @@ class ChatTimeline {
       const previous=this.rows.get(row.key);
       if(previous&&previous.sequence>page.sequence)continue;
       this.rows.set(row.key,{row,sequence:page.sequence});
-      const stamp=JSON.stringify(row),old=this.nodes.get(row.key);
-      if(old?.stamp===stamp)continue;
+      const {order,turnStatus,turnError,turnStartedAt,turnCompletedAt,turnCompletionKnown,...presentation}=row;
+      const stamp=JSON.stringify([presentation,!!cached&&!!row.attachments?.length]),old=this.nodes.get(row.key);
+      if(old?.stamp===stamp){old.node.__chatMessage=row;if(filesChanged)old.node.__refreshFileLinks?.();continue;}
       if(old&&previous&&previous.row.timestamp!==row.timestamp){
         const {timestamp:priorTime,...before}=previous.row,{timestamp,...after}=row;
         const actions=old.node.querySelector('.message-actions');
@@ -245,7 +310,7 @@ class ChatTimeline {
       this.nodes.set(row.key,{node,stamp});
     }
     let ordered=[...this.rows.values()].map(x=>x.row).sort((a,b)=>a.order-b.order);
-    if(!reset&&!history&&!this.busy&&chatShouldSlideHistory(ordered.length,bottom)){
+    if(!this.sync&&!reset&&!history&&!this.busy&&chatShouldSlideHistory(ordered.length,bottom)){
       // The original epoch/cursor can still fetch omitted rows on demand.
       // Do not move a reader's history window or an in-flight backfill.
       for(const row of ordered.slice(0,-160)){this.rows.delete(row.key);this.nodes.delete(row.key);this.details.delete(row.key);}
@@ -253,16 +318,16 @@ class ChatTimeline {
     }
     this.syncRows(ordered);
     if(!cached)this.resolveAgentNames(page.rows);
-    if(reset||history){this.before=page.before;this.hasMore=page.hasMore;this.windowRevision++;}
+    if(reset||history||this.sync){this.before=page.before;this.hasMore=page.hasMore;this.windowRevision++;}
     this.refreshActions();this.historyStatus();this.restore(anchor,bottom);
-    if(!history&&!bottom&&(changed||page.meta.requests?.length)){this.newer.textContent=page.meta.requests?.length?timelineText('확인 필요 ↓'):timelineText('새로운 콘텐츠 ↓');this.newer.hidden=false;}
-    if(!cached&&!history&&this.cacheKey){
+    if(!history&&!bottom&&(changed||page.meta.requests?.length)){this.newer.textContent=page.meta.requests?.length?timelineText('有待确认请求 ↓'):timelineText('有新内容 ↓');this.newer.hidden=false;}
+    if(!this.sync&&!cached&&!history&&this.cacheKey){
       const rows=ordered.slice(-20);
       // Bounded and gateway/auth/host/thread scoped by the caller.
       // Cached approvals and access permissions never become actionable state.
       recentTimelinePages.delete(this.cacheKey);
       if(rows.length)recentTimelinePages.set(this.cacheKey,JSON.parse(JSON.stringify({rows,sequence:this.sequence,epoch:this.epoch,
-        before:this.epoch+'.'+rows[0].key,hasMore:this.hasMore||ordered.length>20,meta:{requests:[]},files:page.files||[]})));
+        before:this.epoch+'.'+rows[0].key,hasMore:this.hasMore||ordered.length>20,meta:{...chatSyncContextPreview(page.meta),requests:[]},files:page.files||[]})));
       if(!page.meta.temporary&&!page.meta.loadingHistory)window.BridgeChatHistoryCache?.write(this.cacheKey,'timeline-recent-v1',recentTimelinePages.get(this.cacheKey)||{rows:[],sequence:this.sequence,epoch:this.epoch,before:null,hasMore:false,meta:{requests:[]},files:[]});
       while(recentTimelinePages.size>8)recentTimelinePages.delete(recentTimelinePages.keys().next().value);
     }
@@ -285,11 +350,12 @@ class ChatTimeline {
     if(this.strictReviewNotice.textContent!==text)this.strictReviewNotice.textContent=text;
   }
   syncRows(ordered=[...this.rows.values()].map(entry=>entry.row).sort((a,b)=>a.order-b.order)){
-    const rows=ordered.filter(row=>row.kind!=='reasoning'&&!(row.kind==='automaticApprovalReview'&&(row.reviewLinked||row.approvalReview?.status==='approved')));
+    const rows=ordered.filter(row=>(row.kind!=='reasoning'||this.syncTarget?.offline)&&
+      !(row.kind==='automaticApprovalReview'&&(row.reviewLinked||row.approvalReview?.status==='approved')));
     const entries=rows.map(row=>({row,node:this.nodes.get(row.key).node}));
-    if(rows.some(row=>row.turnId&&row.turnId!=='history'&&row.turnStatus&&row.turnCompletionKnown!==false)){
+    if(this.sync||rows.some(row=>row.turnId&&row.turnId!=='history'&&row.turnStatus&&row.turnCompletionKnown!==false)){
       this.activityGroups.clear();
-      syncChatMessageNodes(this.container,chatNodesWithTurnCompletions(this.container,entries.map(entry=>entry.node),rows));
+      syncChatMessageNodes(this.container,chatNodesWithTurnCompletions(this.container,entries.map(entry=>entry.node),rows,this.foldOptions()));
     }else{
       for(const {node} of entries)node.classList.remove('chat-process-collapsed');
       this.activityGroups.sync(this.container,entries);
@@ -338,7 +404,13 @@ class ChatTimeline {
       if(!this.abort.signal.aborted)this.resolveAgentNames([...this.rows.values()].map(entry=>entry.row));
     }
   }
+  readDetails(row,offset,file){
+    const options={offset,version:row.version,...(file===undefined?{}:{file})};
+    if(this.sync)return this.sync.read('body',{...options,key:row.detailCursor||row.key});
+    return this.read('detail',{...options,key:this.epoch+'.'+row.key});
+  }
   renderRow(row,open){
+    if(row.kind==='syncProcessPage')return renderChatProcessPager(row,(...args)=>this.sync.processAction(...args));
     if(['subAgentCreated','subAgentActivity'].includes(row.kind)&&row.agent){
       const enabled=this.onAgent&&!this.meta?.temporary;
       const node=document.createElement(enabled?'button':'div');node.className='subagent-created timeline-row';
@@ -346,7 +418,7 @@ class ChatTimeline {
       if(enabled){node.type='button';node.onclick=()=>this.onAgent({...row.agent,nickname:this.agentName(row.agent)});}
       return node;
     }
-    const activity=row.role==='activity'||row.role==='fileChanges',toolImages=activity&&(hasToolImageContent(row)||row.kind==='imageGeneration'&&row.attachments?.length>0);
+    const activity=timelineActivity(row),toolImages=activity&&(hasToolImageContent(row)||row.kind==='imageGeneration'&&row.attachments?.length>0);
     // 이미지가 있는 호출은 실행 기록과 미리보기를 담을 바깥 제목을 둔다.
     const computerUse=toolImages&&row.computerUse;
     const node=document.createElement(activity&&(!toolImages||computerUse)?'details':'div');
@@ -361,7 +433,7 @@ class ChatTimeline {
     const content=toolImages?document.createElement('details'):node;
     if(toolImages){content.className='activity';node.append(content);}
     const heading=document.createElement(activity?'summary':'span');heading.className=activity?'':'who';
-    heading.textContent=activity?timelineActivityHeading(row,this.agentNames):row.role==='user'?timelineText('사용자'):row.role==='error'?timelineText('실행 오류'):['CODEX',row.model&&[row.model,row.effort].filter(Boolean).join(' ')].filter(Boolean).join(' · ');content.append(heading);
+    heading.textContent=activity?timelineActivityHeading(row,this.agentNames):chatMessageHeading(row,'CODEX');content.append(heading);
     if(computerUse)heading.textContent=row.title;
     else if(row.computerUse){
       labelComputerUse(node,row);
@@ -412,6 +484,24 @@ class ChatTimeline {
     const more=document.createElement('button');more.className='plain detail-more';more.type='button';
     const cached=this.details.get(row.key);
     if(cached&&cached.version!==row.version)this.details.delete(row.key);
+    const paintAttachments=()=>{
+      if(computerUse&&!node.open)return;
+      node.querySelector('.timeline-attachments')?.remove();
+      if(computerUse&&this.showToolImages&&row.computerUse.imageUnavailable&&!row.attachments?.length){
+        const note=document.createElement('small');note.className='timeline-attachments muted';
+        note.dataset.i18n='Image preview unavailable';note.textContent=timelineText(note.dataset.i18n);node.append(note);
+        return;
+      }
+      renderChatAttachments(node,row.attachments,{offlineTurnId:row.turnId,showToolImages:this.showToolImages,loading:computerUse?'eager':'lazy',deferOriginals:!!this.cached&&!!this.syncTarget&&!this.syncTarget.offline,fileUrl:item=>{
+        const file=[...this.files.values()].find(file=>file.reference===item.path||file.references?.includes(item.path));
+        return file?this.fileUrl(file):null;
+      },url:item=>{
+        if(this.syncTarget?.offline)return item.offlineImage?{preview:item.offlineImage,original:item.offlineImage}:null;
+        if(!item.uploadId&&!item.desktopId)return null;
+        const source=item.uploadId?this.url('uploads/'+encodeURIComponent(item.uploadId)+'/preview'):this.url('desktop-images/'+encodeURIComponent(item.desktopId));
+        return {preview:source,original:item.uploadId?source+'&variant=original':source};
+      }});
+    };
     const paint=()=>{
       const reading=captureChatActivityState(node);
       const detail=this.details.get(row.key),text=detail?.text??row.text;
@@ -432,17 +522,18 @@ class ChatTimeline {
       }else if(activity)body.textContent=text;
       else this.renderText(body,text,[...this.files.values()],()=>this.fullText(row));
       if(activity)body.hidden=!text;
-      more.hidden=detail?detail.next===null:!row.truncated;
-      more.textContent=detail?timelineText('더 많은 텍스트 로드'):timelineText('전체 콘텐츠 표시');
-      restoreChatActivityState(node,reading);
+      more.hidden=detail?detail.next===null:!row.truncated||this.syncTarget?.offline&&row.offlinePartial===true;
+      more.textContent=detail?timelineText('继续加载正文'):timelineText('展开完整内容');
+      restoreChatActivityState(node,reading);paintAttachments();
     };
+    if(!activity)node.__refreshFileLinks=paint;
     const load=async()=>{
       if(more.disabled||this.abort.signal.aborted)return;
       const prior=this.details.get(row.key);if(prior?.next===null)return;
       more.disabled=true;more.textContent=timelineText('로드 중…');
       try{
-        const detail=await this.read('detail',{key:this.epoch+'.'+row.key,offset:prior?.next||0,version:prior?.version||row.version});
-        if(this.abort.signal.aborted||!node.isConnected||this.rows.get(row.key)?.row.version!==detail.version)return;
+        const detail=await this.readDetails(row,prior?.next||0);
+        if(!detail||this.abort.signal.aborted||!node.isConnected||this.rows.get(row.key)?.row.version!==detail.version)return;
         for(const file of detail.files||[])this.files.set(file.id,file);
         this.details.set(row.key,{version:detail.version,text:(detail.offset?prior?.text||'':'')+detail.text,next:detail.next});paint();
       }catch(e){if(!this.abort.signal.aborted){more.hidden=false;more.textContent=timelineText('로드할 수 없습니다. 다시 시도하려면 클릭하세요.');}}
@@ -450,20 +541,13 @@ class ChatTimeline {
     };
     if(row.commandLabelLines)body.relabelCommand=paint;
     more.onclick=load;content.append(body,more);paint();
+    if(row.offlinePartial)content.append(renderChatPartialOfflineNote());
     if(!activity&&(row.role==='user'||row.role==='assistant')){
       const actions=document.createElement('div');actions.className='message-actions';
       const copy=document.createElement('button');copy.type='button';copy.className='plain message-copy';copy.textContent=timelineText('복사');copy.onclick=()=>window.BridgeClipboard?.copy(()=>this.fullText(row),copy);actions.append(copy);node.append(actions);
       const quote=document.createElement('button');quote.type='button';quote.className='plain message-quote';quote.textContent=timelineText('인용');quote.onclick=()=>node.dispatchEvent(new CustomEvent('bridge-compose-quote',{bubbles:true,detail:{getText:()=>this.fullText(row),source:row.key}}));actions.append(quote);
       renderChatMessageTime(actions,row.timestamp);
     }
-    const showAttachments=()=>renderChatAttachments(node,row.attachments,{showToolImages:this.showToolImages,loading:computerUse?'eager':'lazy',fileUrl:item=>{
-      const file=[...this.files.values()].find(file=>file.reference===item.path||file.references?.includes(item.path));
-      return file?this.fileUrl(file):null;
-    },url:item=>{
-      if(!item.uploadId&&!item.desktopId)return null;
-      const source=item.uploadId?this.url('uploads/'+encodeURIComponent(item.uploadId)+'/preview'):this.url('desktop-images/'+encodeURIComponent(item.desktopId));
-      return {preview:source,original:item.uploadId?source+'&variant=original':source};
-    }});
     if(row.appView||row.kind==='imageGeneration'&&row.status==='completed'&&!row.attachments?.length){
       const note=document.createElement('p');
       note.dataset.i18n=row.appView?'Open this chat in the desktop app to use the app view.':'Image preview unavailable';
@@ -472,22 +556,18 @@ class ChatTimeline {
     if(computerUse){
       node.ontoggle=()=>{
         if(!node.open||!node.isConnected)return;
-        if(!node.querySelector('.timeline-attachments')){
-          if(this.showToolImages&&row.computerUse.imageUnavailable){
-            const note=document.createElement('small');note.className='timeline-attachments muted';
-            note.dataset.i18n='Image preview unavailable';note.textContent=timelineText(note.dataset.i18n);node.append(note);
-          }else showAttachments();
-        }
+        if(!node.querySelector('.timeline-attachments'))paintAttachments();
         content.ontoggle?.();
       };
-    }else showAttachments();
+    }
     if(activity){
       content.open=open??false;
       // 기본값을 바꿔도 이 대화에서 직접 펼치거나 접은 선택은 유지한다.
       // 숨겨진 항목과 이미 온전한 요약은 기본 펼침 때문에 다시 조회하지 않는다.
       content.ontoggle=()=>{
         const group=node.closest('.activity-group');
-        if(content.open&&(!computerUse||node.open)&&(!group||group.open)&&this.rowVisible(row)&&!this.details.has(row.key)&&row.truncated)load();
+        if(content.open&&(!computerUse||node.open)&&(!group||group.open)&&this.rowVisible(row)&&!this.details.has(row.key)&&
+          (row.truncated||!this.sync&&!row.computerUse))load();
       };
     }
     return node;
@@ -502,8 +582,8 @@ class ChatTimeline {
     return (async()=>{
       let text='',offset=0;
       do{
-        const detail=await this.read('detail',{key:this.epoch+'.'+row.key,offset,version:row.version});
-        if(!valid()||detail.version!==row.version||detail.offset!==offset||detail.key!==row.key)throw Error(timelineText('메시지가 변경되었습니다. 다시 열어보세요.'));
+        const detail=await this.readDetails(row,offset);
+        if(!detail||!valid()||detail.version!==row.version||detail.offset!==offset||detail.key!==row.key)throw Error(timelineText('메시지가 변경되었습니다. 다시 열어보세요.'));
         text+=detail.text;
         if(detail.next===null)return text;
         if(detail.next<=offset)throw Error(timelineText('전체 텍스트를 로드할 수 없습니다. 다시 시도해 보세요.'));
@@ -530,10 +610,11 @@ class ChatTimeline {
     this.historyStatus();
     for(const [key,entry] of this.nodes){
       const row=this.rows.get(key)?.row;if(!row)continue;
+      if(row.kind==='syncProcessPage'){entry.node.textContent=chatProcessPagerLabel(row);continue;}
       if(row.commandLabelLines)entry.node.querySelector('.activity-body')?.relabelCommand?.();
       if(row.appView||row.kind==='imageGeneration')for(const label of entry.node.querySelectorAll('[data-i18n]'))label.textContent=timelineText(label.dataset.i18n);
       if(['subAgentCreated','subAgentActivity'].includes(row.kind)&&row.agent){entry.node.textContent=this.agentLabel(row.agent);continue;}
-      const node=entry.node,heading=(row.role==='activity'||row.role==='fileChanges')?(node.tagName==='DETAILS'?node.firstElementChild:node.querySelector('details.activity > summary')):node.firstElementChild;
+      const node=entry.node,activity=timelineActivity(row),heading=activity?(node.tagName==='DETAILS'?node.firstElementChild:node.querySelector('details.activity > summary')):node.firstElementChild;
       if(row.fileSummary){
         const label=node.querySelector('.edited-files-label');if(label)label.textContent=fileChangeLabel(row);
         const basis=node.querySelector('.edited-files-basis');if(basis)basis.textContent=timelineText('기록된 편집 내용');
@@ -546,13 +627,13 @@ class ChatTimeline {
         const note=node.querySelector('.timeline-attachments[data-i18n]');if(note)note.textContent=timelineText(note.dataset.i18n);
       }
       else if(heading){
-        heading.textContent=(row.role==='activity'||row.role==='fileChanges')?timelineActivityHeading(row,this.agentNames):row.role==='user'?timelineText('사용자'):row.role==='error'?timelineText('실행 오류'):['CODEX',row.model&&[row.model,row.effort].filter(Boolean).join(' ')].filter(Boolean).join(' · ');
-        if(row.role==='activity')decorateChatActivity(heading.parentElement,row,heading);
+        heading.textContent=activity?timelineActivityHeading(row,this.agentNames):chatMessageHeading(row,'CODEX');
+        if(activity)decorateChatActivity(heading.parentElement,row,heading);
       }
       const more=node.querySelector('.detail-more');
-      if(more&&!more.disabled)more.textContent=timelineText(this.details.has(key)?'더 많은 텍스트 로드':'전체 콘텐츠 표시');
-      const attachment=node.querySelector('.timeline-attachments small.muted');
-      if(attachment)attachment.textContent=timelineText('부착:')+row.attachments.map(a=>a.name||a.type).join('、');
+      if(more&&!more.disabled)more.textContent=timelineText(this.details.has(key)?'继续加载正文':'展开完整内容');
+      const attachment=node.querySelector('.attachment-caption-prefix');
+      if(attachment)attachment.textContent=timelineText('附件：');
     }
     this.newer.textContent=timelineText(this.pendingRequests?'有待确认请求 ↓':'有新内容 ↓');
     this.syncRows();

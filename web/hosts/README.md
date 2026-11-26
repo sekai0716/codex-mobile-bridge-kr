@@ -1,6 +1,6 @@
 # 페이지 호스트 적응
 
-이 디렉토리 처리 페이지는 일반 브라우저에서 실행됩니다.、iOS App 또는 Android App 시차. 창 크기와 분할 화면은 다음과 같이 지정됩니다. `../layouts/` 관리; 동일한 호스트가 좁은 화면, 가로 화면 또는 와이드 화면에 있을 수 있습니다.。
+此目录处理页面运行在普通浏览器、iOS、Android 或 HarmonyOS App 时的差异。窗口尺寸与分屏由 `../layouts/` 管理；同一个宿主可以处于窄屏、横屏或宽屏。
 
 ## 페이지 항목
 
@@ -8,9 +8,9 @@
 
 | 방법 | 사용 |
 | --- | --- |
-| `kind(userAgent?)` | 뒤로 `browser`、`ios` 또는 `android`，기존 사용 `BridgeMobile` 태그 구문 |
-| `isNativeApp(userAgent?)` | 로그인 인터페이스 및 첨부 파일 다운로드 선택 기본 셸에는 이미 동작이 있습니다. |
-| `hasNativeLayout()` | 네이티브 스크립트가 레이아웃에 삽입되었는지 쿼리합니다. 컴퓨터 목록 및 터미널 입력 동작을 반환하는 데 사용됩니다. |
+| `kind(userAgent?)` | 返回 `browser`、`ios`、`android` 或 `harmony`，沿用现有 `BridgeMobile` 标识语法 |
+| `isNativeApp(userAgent?)` | 登录界面和附件下载选择原生壳已有行为 |
+| `hasNativeLayout()` | 查询原生脚本是否已注入布局；供返回电脑列表、终端输入行为使用 |
 
 ID와 기본 레이아웃 준비는 서로 다른 것입니다.。Android/iOS 주입 시기가 다릅니다.，`hasNativeLayout()` 현재 마크업은 매번 읽혀지며 페이지 로드 시 영구적으로 캐시되지 않습니다. 평범한 Safari/Chrome 휴대폰에서 실행되더라도 여전히 브라우저 호스트에 속합니다.。
 
@@ -28,12 +28,13 @@ ID와 기본 레이아웃 준비는 서로 다른 것입니다.。Android/iOS �
 
 | 대상 수정 | 위치 |
 | --- | --- |
-| 공통 상단 메뉴 수율, 반환 항목 및 양쪽 끝의 연결 이름 | `mobile/shared/web/mobile-ui.js` |
-| 양쪽 끝에 공통된 기본 클립보드 스크립트 | `mobile/shared/web/mobile-clipboard.js` |
-| Android 수명 주기 알림 및 세션 갱신 프롬프트 브리지 | `mobile/android/assets/mobile-session.js` 그리고 Android 네이티브 구현 |
-| Android JavaScript 리소스 읽기 | `mobile/android/.../MobileWebScripts.java` |
-| iOS 리소스 읽기、viewport 주입 | `mobile/ios/BridgePreview/WebScripts.swift` |
-| 기본 탐색、token/origin/frame 검증 | 각 플랫폼의 `MainActivity.java` / `App.swift` |
+| 两端共同的顶部菜单让位、返回入口和连接名称 | `mobile/shared/web/mobile-ui.js` |
+| 两端共同的原生剪贴板脚本 | `mobile/shared/web/mobile-clipboard.js` |
+| Android 生命周期通知与会话续期提示桥 | `mobile/android/assets/mobile-session.js` 及 Android 原生实现 |
+| Android JavaScript 资源读取 | `mobile/android/.../MobileWebScripts.java` |
+| iOS 资源读取、viewport 注入 | `mobile/ios/BridgePreview/WebScripts.swift` |
+| HarmonyOS 资源准备、原生桥与离线归档 | `scripts/prepare-harmony.py`、`mobile/harmony/`；能力与构建限制见该目录 README |
+| 原生导航、token/origin/frame 验证 | 各平台的 `MainActivity.java` / `App.swift` |
 
 주인 CSS 원본 스타일 시트의 우선 순위에 따라 분리합니다. `web/assets.json` 순서가 지정된 조합 목록입니다. 더 많은 재정의 규칙을 삽입하여 기존 레이아웃을 우회하지 마십시오. 공유 스크립트는 기본 셸과 함께 패키지되어 있으며 게이트웨이는 이를 공개적으로 제공하지 않으며 네트워크를 통해 기본 브리지 스크립트를 동적으로 로드하지도 않습니다.。
 

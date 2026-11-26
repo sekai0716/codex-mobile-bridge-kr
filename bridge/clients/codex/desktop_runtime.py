@@ -12,6 +12,7 @@ import hashlib
 import subprocess
 import time
 import uuid
+import shutil
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -224,19 +225,27 @@ def _configure(home, application, cli):
         return
     if sys.platform == 'linux':
         value['transport'] = 'desktop-stdio'
-    _write(root / 'codex-cli', _unix_launcher(root), 0o700)
+    _write(root / 'codex-cli', _unix_launcher(root, value['cli']), 0o700)
     _write(root / 'settings.json', json.dumps(value))
 
 
-def _unix_launcher(root):
+def _unix_launcher(root, cli=None):
     command = ([sys.executable] if getattr(sys, 'frozen', False) else
                [sys.executable, str(project_root() / 'desktop.py')])
     command += ['codex-desktop-runtime', '--configuration', str(root / 'settings.json'), '--']
-    return '#!/bin/sh\nexec ' + shlex.join(command) + ' "$@"\n'
+    script = '#!/bin/sh\n'
+    if sys.platform == 'linux' and cli is not None:
+        script += 'if [ ! -x '+shlex.quote(command[0])+' ]; then exec '+shlex.quote(cli)+' "$@"; fi\n'
+    return script + 'exec ' + shlex.join(command) + ' "$@"\n'
 
 
 def launcher_settings(application):
     """Check Windows launch prerequisites before quitting the original App."""
+    if sys.platform == 'linux':
+        from bridge.platforms.linux.codex_launch import supported
+        if not supported(application):
+            raise ValueError('此 Linux Codex 安装布局尚未核验原生初始化，请继续使用原有接入')
+        return {}
     if sys.platform != 'win32':
         return {}
     if not getattr(sys, 'frozen', False):
@@ -286,11 +295,80 @@ def launch_environment(home, application):
     if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
         raise ValueError('共享接入启动器身份无法确认')
     if sys.platform == 'linux':
-        expected = _unix_launcher(root).encode()
-        if info.st_size != len(expected) or launcher.read_bytes() != expected:
+        expected = {_unix_launcher(root).encode(), _unix_launcher(root, value['cli']).encode()}
+        if info.st_size not in {len(script) for script in expected} or launcher.read_bytes() not in expected:
             raise DesktopRuntimeOutdated('网关程序已变化，请重新初始化 Codex 原生连接')
     return {'CODEX_CLI_PATH': str(launcher), 'CODEX_APP_SERVER_WS_URL': '',
             'CODEX_APP_SERVER_FORCE_CLI': '0'}
+
+
+def ordinary_launch_helper():
+    root = project_root()
+    if not getattr(sys, 'frozen', False):
+        root = root / 'dist'
+    return root / 'client-helpers' / ('codex-launcher.exe' if sys.platform == 'win32' else 'codex-launcher')
+
+
+def enable_ordinary_launch(home, application):
+    """Prepare normal GUI opening without changing the App or restarting it."""
+    if sys.platform == 'win32':
+        value = settings(home)
+        if value is None:
+            return False
+        if value['application'] != os.path.normcase(str(Path(application).resolve())):
+            raise DesktopRuntimeOutdated('Codex 程序已变化，请重新初始化共享接入')
+        from bridge.platforms.windows.codex_launch import install
+        with exclusive_lock(home, 'ordinary-launch'):
+            command = [sys.executable]
+            if not getattr(sys, 'frozen', False):
+                command.append(str(project_root()/'desktop.py'))
+            command += ['codex-desktop-launch', '--configuration', str(directory(home)/'settings.json'), '--']
+            install(directory(home), value, ordinary_launch_helper(), command)
+            if value['launcher'] != str(Path(sys.executable).resolve()):
+                _write(directory(home)/'settings.json', json.dumps({**value, 'launcher': str(Path(sys.executable).resolve())}))
+        return True
+    if sys.platform == 'linux':
+        from bridge.platforms.linux.codex_launch import install
+        install(application, home, directory(home)/'codex-cli')
+        return True
+    if sys.platform != 'darwin':
+        return False
+    value = settings(home)
+    if value is None:
+        return False
+    if value['application'] != str(Path(application).resolve()):
+        raise DesktopRuntimeOutdated('Codex 程序已变化，请重新初始化共享接入')
+    from bridge.platforms.macos import codex_launch
+    root = private_directory(directory(home))
+    helper = ordinary_launch_helper()
+    if not helper.is_file():
+        raise ValueError('普通启动接入组件尚未编译')
+    with exclusive_lock(home, 'ordinary-launch'):
+        previous = codex_launch.get_environment()
+        gui = private_directory(root / 'gui')
+        if previous and not (Path(previous).parent.parent == gui and Path(previous).name == 'codex-launcher'):
+            raise ValueError('已有其他 Codex 启动配置，保留原配置；当前连接不受影响')
+        digest = hashlib.sha256(helper.read_bytes()).hexdigest()
+        generation = private_directory(gui / digest)
+        launcher = generation / 'codex-launcher'
+        if launcher.is_symlink():
+            raise ValueError('普通启动接入组件身份已变化')
+        if not launcher.exists():
+            shutil.copyfile(helper, launcher, follow_symlinks=False)
+            launcher.chmod(0o700)
+        elif launcher.is_symlink() or hashlib.sha256(launcher.read_bytes()).hexdigest() != digest:
+            raise ValueError('普通启动接入组件身份已变化')
+        command = ([sys.executable] if getattr(sys, 'frozen', False) else
+                   [sys.executable, str(project_root() / 'desktop.py')])
+        command += ['codex-desktop-runtime', '--configuration', str(root / 'settings.json'), '--']
+        record = {**value, 'command': command}
+        target = root / 'ordinary-launch.json'
+        if not target.exists() or _read(target) != record:
+            _write(target, json.dumps(record))
+        if previous != str(launcher):
+            codex_launch.set_environment(launcher)
+        codex_launch.install_login_environment(launcher)
+        return True
 
 
 def process_identity(pid):
@@ -347,14 +425,17 @@ def same_desktop_identity(current, recorded, *, application=False):
 def verify_record(record):
     """Recheck every process generation, including the optional utility host."""
     parent = record.get('host', record['app'])
-    if (record['adapter']['parent'] != parent['pid'] or
+    dispatcher = record.get('dispatcher')
+    if dispatcher is not None and (sys.platform != 'win32' or dispatcher['parent'] != parent['pid']):
+        raise ValueError('Shared runtime dispatcher ancestry changed')
+    if (record['adapter']['parent'] != (dispatcher or parent)['pid'] or
             record['runtime']['parent'] != record['adapter']['pid']):
         raise ValueError('Shared runtime process ancestry changed')
     if 'host' in record:
         app, host = desktop_owner(record['host'], record['app']['image'])
         if not same_desktop_identity(app, record['app'], application=True) or host != record['host']:
             raise ValueError('Shared runtime host changed')
-    for kind in ('app', 'host', 'adapter', 'runtime'):
+    for kind in ('app', 'host', 'dispatcher', 'adapter', 'runtime'):
         if kind in record and not same_desktop_identity(process_identity(record[kind]['pid']), record[kind],
                                                         application=kind == 'app'):
             raise ValueError('Shared runtime generation changed')
@@ -426,7 +507,7 @@ def connect(home, cli):
                 record.get('home') != value['home'] or
                 record.get('cli') != value['cli'] or value['cli'] != str(Path(cli).resolve()) or
                 record['app']['image'] != value['application'] or
-                record['adapter']['parent'] != record.get('host', record['app'])['pid'] or
+                record['adapter']['parent'] != record.get('dispatcher', record.get('host', record['app']))['pid'] or
                 record['runtime']['parent'] != record['adapter']['pid']):
             raise ValueError('Shared runtime owner mismatch')
         verify_record(record)
@@ -496,26 +577,26 @@ def hosted_endpoint(home):
 def server_arguments(arguments, socket_path):
     """Select only the Desktop stdio server, preserving every native override."""
     args = list(arguments)
-    i = 0
-    while i < len(args):
-        token = args[i]
-        if token in ('-c', '--config') and i + 1 < len(args):
-            i += 2
-        elif token.startswith('--config='):
-            i += 1
-        else:
-            break
-    if i == len(args) or args[i] != 'app-server':
+    try:
+        i = args.index('app-server')
+    except ValueError:
+        return None
+    # Keep global feature/config additions before the unchanged subcommand.
+    # One-shot native invocations never consume a Desktop initialize message.
+    if any(token in ('--help', '-h', '--version', '-V') for token in args[:i]):
         return None
     result = args[:i + 1]
     i += 1
+    auxiliary_position = True
     while i < len(args):
         token = args[i]
         if token in ('-c', '--config') and i + 1 < len(args):
             result.extend(args[i:i + 2]); i += 2
         elif token.startswith('--config=') or token == '--analytics-default-enabled':
             result.append(token); i += 1
-        elif token in ('--plugin-mcp-launch-cwd', '--mcp-launch-cwd') and i + 3 < len(args):
+        elif token in ('--plugin-mcp-launch-cwd', '--mcp-launch-cwd'):
+            if i + 3 >= len(args):
+                return None
             result.extend(args[i:i + 4]); i += 4
         elif token == '--stdio':
             i += 1
@@ -523,6 +604,15 @@ def server_arguments(arguments, socket_path):
             i += 2
         elif token == '--listen=stdio://':
             i += 1
+        elif (token == '--listen' or token.startswith('--listen=') or
+              token in ('--print-startup-config', '--help', '-h', '--version', '-V') or
+              auxiliary_position and token in ('proxy', 'daemon', 'generate-ts', 'generate-json-schema')):
+            return None  # Auxiliary commands and explicit other transports stay native.
         else:
-            return None  # One-shot, proxy, auxiliary or newer unknown invocation.
+            # Feature additions may add startup flags while keeping the same
+            # stdio/initialize contract. Preserve them for the native parser;
+            # the App's primary initialize and owner proof still gate sharing.
+            # A value after an unknown flag may itself spell "proxy"/"daemon".
+            auxiliary_position = False
+            result.append(token); i += 1
     return [*result, '--listen', 'unix://' + str(socket_path)]

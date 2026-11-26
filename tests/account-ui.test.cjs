@@ -18,7 +18,7 @@ function fixture(resetOnly=false){
   const context=vm.createContext({root,button,setTimeout(fn,ms){const id=++timerId;timers.set(id,{fn,at:now+ms});return id;},clearTimeout(id){timers.delete(id);},document:{createElement:node,body},Date:Clock,performance:{now:()=>now},crypto:{randomUUID:()=> '11111111-1111-4111-8111-111111111111'},
     window:{confirm:prompt=>{prompts.push(prompt);return confirmed;}},localStorage:{getItem(){return null;},setItem(){}},
     read:()=>read(),consume:body=>{writes.push(structuredClone(body));return consume(body);},onHidden:()=>hidden++,resetOnly});
-  for(const file of ['web/shared/locales/en.js','web/shared/locales/ko-KR.js','web/shared/locales/zh-CN.js','web/shared/locales/legacy.js','web/shared/i18n.js','web/features/accounts/account.js'])vm.runInContext(fs.readFileSync(path.join(__dirname,'..',file),'utf8'),context);
+  for(const file of [...require('../web/assets.json')['/i18n.js'].map(file=>'web/'+file),'web/features/accounts/quota-display.js','web/features/accounts/account.js'])vm.runInContext(fs.readFileSync(path.join(__dirname,'..',file),'utf8'),context);
   const panel=vm.runInContext('new AccountPanel({root,button,read,consume,onHidden,visible:()=>true,resetOnly})',context);
   const all=(n=root)=>[n,...n.children.flatMap(all)];
   const confirmButton=()=>body.children[0]?.children.at(-1).children[1];
@@ -33,7 +33,7 @@ test('official account shows limits, authoritative card count and refresh stays 
   const ui=fixture();await ui.panel.refresh();
   assert.equal(ui.button.hidden,false);assert.match(ui.text(),/75%/);assert.match(ui.text(),/사용 가능:3/);
   assert.equal(ui.all().find(n=>n.textContent==='남은 사용 한도 보기').disabled,false);
-  assert.equal(ui.all().find(n=>n.tag==='progress').value,75);
+  assert.ok(ui.all().some(n=>n.className?.includes('quota-pie-ring')));
   assert.equal(ui.panel.countdown(2523),'1일 18시간 3분');
   ui.language();assert.match(ui.text(),/Remaining 75%/);assert.match(ui.text(),/Shared account limits/);
 });
@@ -41,7 +41,7 @@ test('official account shows limits, authoritative card count and refresh stays 
 test('reset-only view retains cards and confirmation while quota and subscription stay in the account card',async()=>{
  const ui=fixture(true);ui.setValue({...ui.value(),subscription:{source:'online',periodEndsAt:2000000000},limits:[{...ui.value().limits[0],credits:{balance:12}}]});await ui.panel.refresh();
  assert.match(ui.text(),/test@example.test/);assert.match(ui.text(),/사용 가능:3/);assert.match(ui.text(),/Test reset/);assert.match(ui.text(),/만료 기간이 제공되지 않음/);assert.equal(ui.all().find(n=>n.textContent==='초기화 정보 새로고침').disabled,false);
- assert.doesNotMatch(ui.text(),/공유 할당량|남은75%|Credits:|신청|업데이트 날짜/);assert.equal(ui.all().some(n=>n.tag==='progress'),false);
+ assert.doesNotMatch(ui.text(),/공유 할당량|남은 75%|Credits:|신청|업데이트 날짜/);assert.equal(ui.all().some(n=>n.tag==='progress'),false);
  const pending=ui.panel.redeem('card-1');assert.equal(ui.confirmButton().disabled,true);assert.equal(ui.writes.length,0);ui.confirmDialog();await pending;
  assert.equal(ui.writes.length,1);assert.equal(ui.writes[0].confirmed,true);assert.match(ui.text(),/사용 가능:2/);
  ui.language();assert.match(ui.text(),/Refresh resets/);assert.doesNotMatch(ui.text(),/Shared account limits|Subscription|Updated at:/);
@@ -142,9 +142,9 @@ test('account switching during a reset removes the old result and pending card',
 
 test('refresh keeps the snapshot visible, blocks reset and retains it on query failure',async()=>{
  const ui=fixture();await ui.panel.refresh();let reject;ui.setRead(()=>new Promise((r,j)=>reject=j));const pending=ui.panel.refresh();
- assert.match(ui.text(),/확인 중…/);assert.match(ui.text(),/남은75%/);await ui.redeem('card-1');assert.equal(ui.writes.length,0);
- reject(Error('unavailable'));await pending;assert.match(ui.text(),/남은75%/);assert.match(ui.text(),/마지막 결과를 표시합니다\. 데이터가 업데이트되지 않았습니다/);assert.equal(ui.panel.value.canReset,false);
- ui.setRead(async()=>({...ui.value(),limits:[{name:'Codex',windows:[{remainingPercent:60}]}]}));await ui.panel.refresh();assert.match(ui.text(),/남은60%/);assert.doesNotMatch(ui.text(),/남은75%|마지막 결과 유지/);assert.equal(ui.panel.value.canReset,true);
+ assert.match(ui.text(),/확인 중…/);assert.match(ui.text(),/남은 75%/);await ui.redeem('card-1');assert.equal(ui.writes.length,0);
+ reject(Error('unavailable'));await pending;assert.match(ui.text(),/남은 75%/);assert.match(ui.text(),/마지막 결과를 표시합니다\. 데이터가 업데이트되지 않았습니다/);assert.equal(ui.panel.value.canReset,false);
+ ui.setRead(async()=>({...ui.value(),limits:[{name:'Codex',windows:[{remainingPercent:60}]}]}));await ui.panel.refresh();assert.match(ui.text(),/남은 60%/);assert.doesNotMatch(ui.text(),/남은 75%|마지막 결과 유지/);assert.equal(ui.panel.value.canReset,true);
 });
 
 

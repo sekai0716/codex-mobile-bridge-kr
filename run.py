@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Run the desktop bridge with Python 3.9+; no package installation required."""
 import argparse
+import ipaddress
 import getpass
 import json
 import logging
@@ -36,17 +37,19 @@ def save_config(path, config):
     temp.replace(path)
 
 
-def main(connections=None, connection_secrets=None):
+def main(connections=None, connection_secrets=None, *, defer_legacy_credentials=False):
     connection_secrets = connection_secrets or {}
     # Redirected Windows streams may use a codec that cannot encode Chinese.
     sys.stdout.reconfigure(encoding='utf-8')
     sys.stderr.reconfigure(encoding='utf-8', errors='backslashreplace')
     parser = argparse.ArgumentParser(description="Codex App 모바일 게이트웨이")
     parser.add_argument("--config", type=Path, default=ROOT / ".local/config.json")
-    parser.add_argument("--lan", action="store_true", help="LAN 주소에서 수신합니다. 기본값은 로컬 수신입니다.")
-    parser.add_argument("--tunnel", action="store_true", help="Cloudflare 임시 HTTPS 터널도 함께 시작합니다.")
-    parser.add_argument("--ssh-target", help="서버의 SSH Host 별칭 또는 user@hostname")
-    parser.add_argument("--ssh-remote-port", type=int, default=18787, help="SSH 서버 루프백 수신 포트")
+    parser.add_argument("--lan", action="store_true", help="监听局域网；默认只监听本机")
+    parser.add_argument('--listen-ipv6', action='append', default=[], metavar='ADDRESS',
+                        help='额外监听指定 IPv6 地址，例如 ::1 或 ::；仅 IPv6，公网入口仍须 --origin')
+    parser.add_argument("--tunnel", action="store_true", help="同时启动 Cloudflare 临时 HTTPS 外网入口")
+    parser.add_argument("--ssh-target", help="自有服务器的已有 SSH Host 别名或 user@hostname")
+    parser.add_argument("--ssh-remote-port", type=int, default=18787, help="SSH 服务器回环监听端口")
     tunnel_name = 'cloudflared.exe' if os.name == 'nt' else 'cloudflared'
     tunnel_bin = ROOT / '.local/bin' / tunnel_name
     parser.add_argument("--cloudflared", type=Path, default=tunnel_bin if tunnel_bin.is_file() else Path(shutil.which(tunnel_name) or str(tunnel_bin)), help="Cloudflare 클라이언트 경로")
@@ -59,7 +62,13 @@ def main(connections=None, connection_secrets=None):
     parser.add_argument("--codex-home", type=Path, default=Path(os.environ.get("CODEX_HOME", str(Path.home() / ".codex"))))
     args = parser.parse_args()
     if not 1 <= args.port <= 65535:
-        parser.error("포트는 1~65535 사이의 정수여야 합니다.")
+        parser.error("端口必须为 1–65535")
+    try:
+        ipv6_addresses = list(dict.fromkeys(str(ipaddress.IPv6Address(value)) for value in args.listen_ipv6))
+        if any('%' in value for value in ipv6_addresses):
+            raise ValueError('不支持带区域标识的 IPv6 地址')
+    except ValueError as exc:
+        parser.error(str(exc))
     if args.ssh_target:
         from bridge.features.network.access import validate
         validate({'sshTarget': args.ssh_target, 'sshRemotePort': args.ssh_remote_port})
@@ -90,6 +99,8 @@ def main(connections=None, connection_secrets=None):
         parser.error("auth.mode는 password 또는 none이어야 합니다.")
     if args.no_auth:
         config["auth"]["mode"] = "none"
+    if config['auth']['mode'] == 'none' and any(not ipaddress.IPv6Address(value).is_loopback for value in ipv6_addresses):
+        parser.error('非回环 IPv6 监听需要启用网关登录验证')
     from bridge.features.network.access import origin as normalize_origin, validate_connections, public_urls, public_url
     legacy_addresses = config.get('lanAddresses')
     raw_interfaces = config.get('lanInterfaces',
@@ -119,6 +130,8 @@ def main(connections=None, connection_secrets=None):
     else:
         hosts = ['127.0.0.1', 'localhost']
     config["origins"] = sorted(set(origins + [f"http://{host}:{args.port}" for host in hosts]))
+    if '::1' in ipv6_addresses:
+        config['origins'].append(f'http://[::1]:{args.port}')
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     bridge = Bridge(args.codex_home, args.config.parent, ipc_path=args.ipc_path, codex_bin=args.codex_bin)
     servers = []
@@ -127,6 +140,7 @@ def main(connections=None, connection_secrets=None):
         # Auto-LAN and selected adapters are owned by the runtime monitor, so
         # DHCP changes replace listeners without a gateway restart.
         startup_bindings = ['127.0.0.1'] if args.lan else network.bindings(preferences, rows)
+        startup_bindings += ipv6_addresses
         for address in startup_bindings:
             servers.append(GatewayServer((address, args.port), bridge, config, ROOT / 'web', args.config.parent,
                                          **({'shared': servers[0]} if servers else {})))
@@ -216,8 +230,13 @@ def main(connections=None, connection_secrets=None):
             if not managed(entry, args.config.parent):
                 ssh_tunnel = SSHTunnel(entry['sshTarget'], entry['sshRemotePort'], args.port, args.config.parent, entry['id'])
             else:
-                from bridge.features.network.server_connection import ManagedForward
-                ssh_tunnel = ManagedForward(entry, args.port, args.config.parent, connection_secrets.get(entry['id']))
+                from bridge.features.network.server_connection import ManagedForward, startup_credentials
+                secret = connection_secrets.get(entry['id'])
+                if defer_legacy_credentials:
+                    secret = startup_credentials(entry, args.config.parent, secret, defer_legacy=True)
+                    if secret is None:
+                        continue
+                ssh_tunnel = ManagedForward(entry, args.port, args.config.parent, secret)
             ssh_tunnels.append(ssh_tunnel)
             ssh_tunnel.start()
         for entry in entries:
@@ -240,8 +259,11 @@ def main(connections=None, connection_secrets=None):
                 tailscale.start()
             if entry['enabled'] and entry['accessMode'] == 'cloudflare':
                 from bridge.features.network.named_tunnel import NamedTunnel
-                from bridge.features.network.server_connection import credentials
-                secret = credentials(entry, args.config.parent, connection_secrets.get(entry['id']))
+                from bridge.features.network.server_connection import startup_credentials
+                secret = startup_credentials(entry, args.config.parent, connection_secrets.get(entry['id']),
+                                             defer_legacy=defer_legacy_credentials)
+                if secret is None:
+                    continue
                 named = NamedTunnel(args.cloudflared, entry, args.config.parent, secret.get('tunnelToken', ''))
                 ssh_tunnels.append(named)
                 named.start()

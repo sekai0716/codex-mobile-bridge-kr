@@ -801,7 +801,7 @@ test('native compaction source and completed update the same activity before its
 });
 
 test('account quota keeps all toolbar buttons on one row and exposes refresh and reset times',async({page},testInfo)=>{
-  await prepare(page);const quota=page.locator('#composer .account-usage');
+  await prepare(page);const quota=page.locator('#quota-button');
   await expect(quota).toContainText('0%');await expect(quota).toContainText('75%');
   const fast=page.locator('#composer .fast-mode-toggle');
   for(const theme of ['light','dark']){
@@ -819,8 +819,9 @@ test('account quota keeps all toolbar buttons on one row and exposes refresh and
     expect(await page.locator('#composer').evaluate(n=>n.scrollWidth<=n.clientWidth+1)).toBe(true);
     await page.screenshot({path:testInfo.outputPath(`quota-${width}.png`)});
   }
-  await page.evaluate(async()=>{sendControlsFixture.quotaWindows=[{windowDurationMins:10080,remainingPercent:75,resetsAt:1800500000}];await accountUsageControl.refresh(true);});
-  await expect(quota).toHaveText('주간 75%');
+  await page.evaluate(async()=>{sendControlsFixture.quotaWindows=[{windowDurationMins:10080,remainingPercent:75,resetsAt:1800500000}];await codexQuota.refresh(true);});
+  await expect(quota.locator('.quota-window-percent')).toHaveText('주간 75%');
+  await expect(quota.locator('.quota-tool-label')).toBeHidden();
   await page.setViewportSize({width:320,height:844});
   const weekly=await quota.boundingBox(),context=await page.locator('#composer .context-usage').boundingBox();
   expect(Math.abs(weekly.y+weekly.height/2-context.y-context.height/2)).toBeLessThan(4);
@@ -830,18 +831,18 @@ test('account quota keeps all toolbar buttons on one row and exposes refresh and
     [{windowDurationMins:300,remainingPercent:100,resetsAt:1800000000},{windowDurationMins:10080,remainingPercent:100,resetsAt:1800500000}],
     [{windowDurationMins:10080,remainingPercent:100,resetsAt:1800500000}],
   ]){
-    await page.evaluate(async windows=>{sendControlsFixture.quotaWindows=windows;await accountUsageControl.refresh(true);},windows);
+    await page.evaluate(async windows=>{sendControlsFixture.quotaWindows=windows;await codexQuota.refresh(true);},windows);
     await expect(quota).toContainText('100%');
     const ys=await page.locator('#composer .composer-tools').evaluate(node=>[...node.querySelectorAll('button')].filter(n=>!n.hidden&&n.getBoundingClientRect().width).map(n=>{const r=n.getBoundingClientRect();return r.top+r.height/2;}));
     expect(Math.max(...ys)-Math.min(...ys)).toBeLessThan(4);
     expect(await page.locator('#composer').evaluate(n=>n.scrollWidth<=n.clientWidth+1)).toBe(true);
   }
-  const initial=await page.evaluate(()=>sendControlsFixture.quotaReads.length);await quota.click();const dialog=page.locator('.account-usage-dialog');
+  const initial=await page.evaluate(()=>sendControlsFixture.quotaReads.length);await quota.click();const dialog=page.locator('.quota-details-dialog');
   await expect(dialog).toContainText('재설정 시간:');await dialog.getByRole('button',{name:'사용 한도 새로고침'}).click();
   await expect.poll(()=>page.evaluate(()=>sendControlsFixture.quotaReads.length)).toBe(initial+1);
   expect(await page.evaluate(()=>sendControlsFixture.quotaReads.at(-1))).toContain('cached=0');
   await dialog.getByRole('button',{name:'닫기',exact:true}).click();
-  await page.evaluate(()=>{currentHost='wsl:fixture';sendControlsFixture.update('active');});await expect(quota).toBeHidden();
+  await page.evaluate(()=>{currentHost='wsl:fixture';workbench.current.host=currentHost;sendControlsFixture.update('active');});await expect(quota).toBeHidden();
 });
 
 test.describe('touch composer',()=>{
@@ -852,16 +853,17 @@ test.describe('touch composer',()=>{
     await page.evaluate(async()=>{
       document.documentElement.classList.add('bridge-mobile');
       sendControlsFixture.quotaWindows=[{windowDurationMins:10080,remainingPercent:100,resetsAt:1800500000}];
-      await accountUsageControl.refresh(true);
+      await codexQuota.refresh(true);
       sendControlsFixture.update('active');
     });
     await page.locator('#message').fill('터치 화면 검증');
-    const quota=page.locator('#composer .account-usage');
-    await expect(quota).toHaveText('주간 100%');
+    const quota=page.locator('#quota-button');
+    await expect(quota.locator('.quota-window-percent')).toHaveText('주간 100%');
+    await expect(quota.locator('.quota-tool-label')).toBeHidden();
     for(const width of [844,390,320]){
       await page.setViewportSize({width,height:480});
       const layout=await quota.evaluate(button=>{
-        const group=button.closest('.composer-context-group');
+        const group=button.closest('.toolbar-tool');
         const toolbar=group.closest('.toolbar-right');
         const collapse=toolbar.querySelector('[data-composer-tool=collapse]');
         const badge=button.getBoundingClientRect();
@@ -880,7 +882,7 @@ test.describe('touch composer',()=>{
       await expect(quota).toHaveCSS('font-size','11px');
     }
     await quota.tap();
-    await expect(page.locator('.account-usage-dialog')).toContainText('재설정 시간:');
+    await expect(page.locator('.quota-details-dialog')).toContainText('재설정 시간:');
   });
 });
 

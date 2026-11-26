@@ -62,6 +62,16 @@ npm run test:browser
 
 新版 Codex Desktop 接入的定向入口为 `test_hosted_desktop.py`。`python3 -B scripts/smoke-hosted-desktop.py --codex <已安装原生运行时绝对路径>` 在 `.tmp/` 新建私有配置，以真实原生执行器和 loopback 模型验证生产 Bridge 的历史读取、发送、中断、审批取消及同一执行器重连。该入口不连接用户的 App、账号或正式 daemon；原 App 启动握手、真实 GUI 同步与 Windows 成品另行验收。
 
+Codex 初始化连接使用 `test_desktop_runtime_accounts.py`、`test_client_lifecycle.py` 和 `test_hosted_desktop.py` 验证同一初始化事务、实时连接证据、任务保护与过期通道；`test_codex_desktop_runtime.py` 和 `test_hosted_desktop.py` 还覆盖新增启动参数、字段、消息类型和通知后保留既有读取与发送，不使用 App 版本白名单。浏览器 `critical.spec.cjs` 会实际执行 `codex-initialization.browser.js`，检查远程与桌面网关的按钮、确认、取消零请求和在途操作去重；合成请求不会初始化真实 Codex。
+
+Linux 的定向源码入口为 `test_codex_linux_desktop.py`，覆盖已解包 Electron 布局、PATH 启动器、XDG 用户菜单入口、退出进程识别及原文件保全。`python3 -B scripts/smoke-codex-linux-launch.py --area <独立临时目录> --application <真实GUI路径> --cli <原生CLI路径> --desktop <系统desktop文件>` 在已有图形会话中，以独立 home/userData 和 XDG 目录连续两次执行 `gio launch`、核验原生列表和正常退出；不改系统菜单或退出原 App。该入口需要真实 GUI 环境变量，不适用于尚未支持的 AppImage。
+
+Windows 的定向源码入口为 `test_codex_windows_ordinary_launch.py`。`python -B scripts/smoke-codex-windows-launch.py --area <独立临时目录>` 需要 .NET Framework 编译器和用户交互桌面，实际验证 Explorer 环境继承、主进程/utility host、独立下载 CLI 与原生只读连接。普通 SSH 会话 0 不能替代交互桌面；可在获准后使用该用户的临时交互任务执行。测试暂时登记并恢复用户 `CODEX_CLI_PATH`，不替换正式网关或 Codex 安装包。可选 `--application <已安装GUI路径> --cli <原生CLI路径>` 使用安装副本、独立配置测试真实 GUI；只清理测试拥有的副本，不扩大产品退出权限。源码及原生夹具通过不等于完整 Windows 安装器、旧版 GUI 或注销重登验收。
+
+初始化回归同时覆盖共享中继的 `/api/clients` 显式请求；账号接口仍不允许经过中继。客户端列表与远程应用管理在已连接时保留“重新初始化连接”，在途事务去重。平台原生结果见[Windows/Linux 接入记录](../.agents/notes/implemented/feature/2026-11-22-codex-windows-linux-ordinary-launch.md)，不能由 macOS 或合成浏览器结果代替。
+
+macOS 普通启动的源码回归为 `test_codex_ordinary_launch.py`。原生分派器编译后，`python3 -B scripts/smoke-codex-ordinary-launch.py` 使用独立合成 App 实际验证 Launch Services 环境继承、安装/profile 分派及缺少网关时的原生透传。它临时设置并恢复当前用户的 `CODEX_CLI_PATH`，不启动真实 Codex，不读取账号、不发送模型消息；不随纯源码 discovery 自动执行。
+
 原生侧边聊天使用 `test_native_side_chat.py`、`test_store.py` 和浏览器的 `native-side-chat.spec.cjs` 验证持久化创建、父子归属、标准聊天路由与关闭视图不删除。旧 `test_side_chat.py` 中保留临时运行时回归，仅保护升级前已打开的旧页面；新增侧边聊天不再使用该运行时。独立侧边输入区和附件 UI 夹具已移除，现复用标准会话的相应用例。
 
 `node scripts/smoke-wsl-app-ui.cjs` 독립하여 Edge 실제 구성 디렉터리 로드 Web 페이지 및 작곡 API，실제 실행 `tests/browser/codex-entries.browser.js`，독립적인 애플리케이션 관리, 목록 격리 확인、Magpie 모델명, 초안 보존 및 WSL 휴대폰은 새로운 독립 채팅, 디렉터리 브라우저를 만들고, 상위 디렉터리를 선택하여 새 폴더를 만들고, 새 프로젝트를 만들고, 명시적으로 페이지를 넘길 수 있습니다. 기본적으로 사용됨 Windows Edge，또한 사용 가능 `CMB_BROWSER` 지정하다 Chromium 실행 파일; 자체 브라우저 프로세스만 시작하고 스크린샷과 결과는 `.tmp/`，실제 게이트웨이에 연결되지 않거나 Codex。기본 공유 서비스를 위한 SegWit은 계속해서 제공됩니다. `scripts/smoke-wsl-shared-server.py --codex <분명한 Linux 실행 시간>` 혼자 실행。

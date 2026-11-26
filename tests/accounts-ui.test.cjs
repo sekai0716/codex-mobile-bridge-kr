@@ -9,7 +9,7 @@ function fixture(desktop=false){
   class Clock extends Date{static now(){return now;}}
   const context=vm.createContext({document:{createElement:node,body:node('body'),hidden:false,activeElement:null,addEventListener:(name,fn)=>listeners.set(name,[...(listeners.get(name)||[]),fn])},root,Date:Clock,crypto:{randomUUID:()=> '11111111-1111-4111-8111-111111111111'},
     setTimeout:(fn,ms)=>{timers.push({fn,ms});return timers.length;},clearTimeout:id=>{if(timers[id-1])timers[id-1].cancelled=true;},localStorage:{getItem(){return null;},setItem(){}},window:{confirm:message=>{prompts.push(message);return confirmed;},prompt:()=>null}});
-  for(const f of ['web/shared/locales/en.js','web/shared/locales/ko-KR.js','web/shared/locales/zh-CN.js','web/shared/locales/legacy.js','web/shared/i18n.js','web/features/accounts/account.js','web/features/accounts/api-editor.js','web/features/accounts/accounts.js'])vm.runInContext(fs.readFileSync(path.join(__dirname,'..',f),'utf8'),context);
+  for(const f of [...require('../web/assets.json')['/i18n.js'].map(file=>'web/'+file),'web/features/accounts/quota-display.js','web/features/accounts/account.js','web/features/accounts/api-editor.js','web/features/accounts/accounts.js'])vm.runInContext(fs.readFileSync(path.join(__dirname,'..',f),'utf8'),context);
   const Class=vm.runInContext('AccountsPanel',context),panel=new Class({root,desktop,read:force=>{readCalls++;return read(force);},request:v=>{requests.push(v);return request(v);}});
   const all=(n=root)=>[n,...n.children.flatMap(all)];
   return {panel,root,requests,prompts,all,timers,readCalls:()=>readCalls,focus:node=>context.document.activeElement=node,blur:()=>context.document.activeElement=context.document.body,active:()=>context.document.activeElement,now:()=>now,advance:ms=>now+=ms,hidden:value=>{context.document.hidden=value;for(const fn of listeners.get('visibilitychange')||[])fn();},configHidden:value=>{configHidden=value;for(const fn of listeners.get('bridge-client-config')||[])fn();},ancestorHidden:value=>{ancestorHidden=value;},fireTimer:async ms=>{const timer=timers.find(row=>!row.cancelled&&row.ms===ms);assert.ok(timer,`expected ${ms}ms timer`);timer.cancelled=true;await timer.fn();},noRandomUUID:()=>{context.crypto={getRandomValues:bytes=>require("node:crypto").randomFillSync(bytes)};},text:()=>all().map(n=>n.textContent).join('\n'),setValue:v=>value=v,value:()=>value,setRequest:v=>request=v,setRead:v=>read=v,confirm:v=>confirmed=v,
@@ -71,7 +71,7 @@ for(const desktop of [false,true])test(`${desktop?'desktop':'web'} merges import
  assert.equal(cards.length,3);assert.equal(ui.all(cards[0]).find(n=>n.tag==='h3').textContent,login.name);
  assert.equal(ui.all().filter(n=>n.textContent==='로그인됨').length,1);
  assert.equal(ui.all().filter(n=>n.textContent==='현재 계정').length,1);
- assert.equal(ui.all().filter(n=>n.tag==='progress').length,2);
+ assert.equal(ui.all().filter(n=>n.className?.includes('quota-pie-ring')).length,2);
  assert.equal(ui.all().filter(n=>n.tag==='button'&&n.textContent==='재설정 사용').length,2);
  const transient={...login,id:'current-login',transient:true};
  ui.panel.accept({...ui.value(),accounts:[],activeId:null,loginAccount:transient});
@@ -206,7 +206,7 @@ test('actual current account is named and cannot be selected again',async()=>{
 });
 test('official rows show compact quota and reset count, while API rows only offer models',async()=>{
  const ui=fixture();ui.setValue({...ui.value(),accounts:[...ui.value().accounts,{id:'official',kind:'chatgpt',name:'Official',details:{usage:{status:'ready',checkedAt:Date.now()/1000,limits:[{name:'Codex',windows:[{remainingPercent:75,windowDurationMins:300}]}],resetCredits:{availableCount:2}},models:{status:'ready',models:[{id:'model-1',name:'Model one'}]}}}]});
- await ui.panel.refresh();assert.match(ui.text(),/남은75%/);assert.match(ui.text(),/사용량 재설정 · 2/);assert.equal(ui.all().filter(n=>n.tag==='progress').length,1);
+ await ui.panel.refresh();assert.match(ui.text(),/남은 75%/);assert.match(ui.text(),/사용량 재설정 · 2/);assert.equal(ui.all().filter(n=>n.className?.includes('quota-pie-ring')).length,1);
  assert.equal(ui.all().filter(n=>n.textContent==='사용 가능한 모델 보기').length,2);
  ui.panel.expandedModels.add('official');ui.panel.render();assert.match(ui.text(),/Model one · model-1/);
 });
@@ -344,9 +344,9 @@ test('desktop and web can ignore only the selected unknown submission',async()=>
 test('loading and failed refresh retain percentages, cards and the last successful time',()=>{
  const ui=fixture();const usage={status:'ready',updatedAt:1900000000,limits:[{name:'Codex',windows:[{remainingPercent:75,windowDurationMins:300,resetsAt:2000000000}]}],resetCredits:{availableCount:2}};
  for(const status of ['ready','loading','error']){ui.panel.accept({...ui.value(),accounts:[{id:'official',kind:'chatgpt',name:'Official',details:{usage:{...usage,status,error:status==='error'?'쿼리 실패':undefined}}}]});
- assert.match(ui.text(),/남은75%/);assert.match(ui.text(),/사용량 재설정 · 2/);assert.match(ui.all().find(n=>n.className==='account-updated account-muted').textContent,/업데이트/);assert.match(ui.text(),/재설정될 때까지|새로고침을 기다리는 중/);
+ assert.match(ui.text(),/남은 75%/);assert.match(ui.text(),/사용량 재설정 · 2/);assert.match(ui.all().find(n=>n.className==='account-updated account-muted').textContent,/업데이트/);assert.match(ui.text(),/후 초기화|새로고침을 기다리는 중/);
  if(status==='loading')assert.match(ui.text(),/확인 중…/);if(status==='error')assert.match(ui.text(),/마지막 결과를 표시합니다\. 데이터가 업데이트되지 않았습니다/);}
- ui.panel.accept({...ui.value(),accounts:[{id:'other',kind:'chatgpt',name:'Different',details:{usage:{status:'loading'}}}]});assert.doesNotMatch(ui.text(),/남은75%|사용량 재설정 · 2/);
+ ui.panel.accept({...ui.value(),accounts:[{id:'other',kind:'chatgpt',name:'Different',details:{usage:{status:'loading'}}}]});assert.doesNotMatch(ui.text(),/남은 75%|사용량 재설정 · 2/);
 });
 test('saved official card has a direct reset entry and API cards have no subscription quota',()=>{
  const ui=fixture();let chosen;ui.panel.openReset=row=>chosen=row.id;
@@ -566,4 +566,11 @@ test('shared account confirmation keeps other clients quiet until synchronizatio
  const ui=fixture();await ui.panel.refresh();await ui.panel.choose(ui.value().accounts[0]);
  assert.match(ui.prompts[0],/화면에 나오지 않은 작업까지 모두 끝났는지 확인하고/);
  assert.match(ui.prompts[0],/전환이 끝난 뒤 다른 클라이언트에서 작업을 시작하세요/);
+});
+
+for(const desktop of [false,true])test(`${desktop?'desktop':'web'} native connection is visible outside reminder disclosure`,()=>{
+ const ui=fixture(desktop);ui.panel.accept({...ui.value(),desktopRuntime:{supported:true},switch:{phase:'complete'}});
+ assert.equal(ui.root.children[0],ui.panel.desktopRuntime);assert.equal(ui.panel.desktopRuntime.parentNode,ui.root);
+ assert.equal(ui.panel.desktopRuntime.hidden,false);assert.equal(ui.panel.tools.children.includes(ui.panel.desktopRuntime),false);
+ assert.equal(ui.panel.tools.open,undefined);assert.equal(ui.panel.initializeRuntime.disabled,false);
 });

@@ -15,4 +15,6 @@
 
 `index.html` 상대 파일 경로를 사용하고 직접 참조 Web 번역 및 계정 모듈. 공유 리소스를 추가할 때 루트도 확인하세요. `package.json` 의 `build.files`；이동하다 CommonJS 모듈, 업데이트 `main.cjs` 참고 자료 및 해당 테스트 픽스처。
 
-`npm run test:desktop` 자동 검색 `tests/` 및 `mobile/tests/` 모두 다운로드 Node 테스트, 확인 페이지, 컨트롤러 및 리소스 참조；`npm run test:updater` 업데이트 프로그램과 프로세스 핸드오프를 독립적으로 확인할 수 있습니다. 플랫폼 구축 방법 보기 `docs/linux.md` 루트로 문서 작성。
+`npm run test:desktop` 自动发现 `tests/` 和 `mobile/tests/` 下全部 Node 测试，检查页面、控制器与资源引用；`npm run test:updater` 可单独检查更新器和进程交接。平台构建方式见 `docs/linux.md` 与根构建文档。
+
+[macOS 凭据保存与旧数据迁移](../docs/macos-credentials.md)。

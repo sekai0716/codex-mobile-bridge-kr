@@ -1590,6 +1590,246 @@
       "en": "Cancel scan",
       "ko": "스캔 취소",
       "zh": "取消扫码"
+    },
+    "离线聊天": {
+      "en": "Offline chats",
+      "ko": "오프라인 채팅",
+      "zh": "离线聊天"
+    },
+    "离线会话": {
+      "en": "Offline session",
+      "ko": "오프라인 대화",
+      "zh": "离线会话"
+    },
+    "保留的离线记录": {
+      "en": "Retained offline history",
+      "ko": "보관된 오프라인 기록",
+      "zh": "保留的离线记录"
+    },
+    "暂无保留的离线记录": {
+      "en": "No retained offline history",
+      "ko": "보관된 오프라인 기록이 없습니다.",
+      "zh": "暂无保留的离线记录"
+    },
+    "清除离线缓存": {
+      "en": "Clear offline cache",
+      "ko": "오프라인 캐시 삭제",
+      "zh": "清除离线缓存"
+    },
+    "同时删除缓存": {
+      "en": "Also delete the cache",
+      "ko": "캐시도 삭제",
+      "zh": "同时删除缓存"
+    },
+    "已保留离线聊天记录": {
+      "en": "Offline chats were kept",
+      "ko": "오프라인 채팅 기록을 보관했습니다.",
+      "zh": "已保留离线聊天记录"
+    },
+    "此电脑暂无离线缓存": {
+      "en": "No offline cache for this computer",
+      "ko": "이 컴퓨터의 오프라인 캐시가 없습니다.",
+      "zh": "此电脑暂无离线缓存"
+    },
+    "暂无可以查看的离线会话": {
+      "en": "No offline sessions available",
+      "ko": "오프라인에서 열 수 있는 채팅이 없습니다.",
+      "zh": "暂无可以查看的离线会话"
+    },
+    "登录状态需要验证。请使用原账号重新连接并打开要恢复的会话。": {
+      "en": "Sign in with the original account and open each session you want to restore.",
+      "ko": "기존 계정으로 다시 로그인하고 복구하려는 채팅을 열어 주세요.",
+      "zh": "登录状态需要验证。请使用原账号重新连接并打开要恢复的会话。"
+    },
+    "查看离线聊天": {
+      "en": "View offline chats",
+      "ko": "오프라인 채팅 보기",
+      "zh": "查看离线聊天"
+    },
+    "使用设备屏幕锁验证身份": {
+      "en": "Verify your identity to view saved offline chats",
+      "ko": "저장된 오프라인 채팅을 보려면 기기 잠금을 해제하세요.",
+      "zh": "使用设备屏幕锁验证身份"
+    },
+    "请先设置系统屏幕锁": {
+      "en": "Set up a device screen lock first",
+      "ko": "먼저 기기 화면 잠금을 설정하세요.",
+      "zh": "请先设置系统屏幕锁"
+    },
+    "系统身份验证不可用": {
+      "en": "Device authentication is unavailable",
+      "ko": "기기에서 본인 인증을 사용할 수 없습니다.",
+      "zh": "系统身份验证不可用"
+    },
+    "最后同步": {
+      "en": "Last synced",
+      "ko": "마지막 동기화",
+      "zh": "最后同步"
+    },
+    "只读 · 最后同步": {
+      "en": "Read-only · Last synced",
+      "ko": "읽기 전용 · 마지막 동기화",
+      "zh": "只读 · 最后同步"
+    },
+    "本机缓存可能缺少部分聊天记录": {
+      "en": "This device may be missing parts of the chat",
+      "ko": "이 기기에 일부 채팅 기록이 없을 수 있습니다.",
+      "zh": "本机缓存可能缺少部分聊天记录"
+    },
+    "本机仅保存了部分内容": {
+      "en": "Only part of this content is available offline",
+      "ko": "이 기기에는 일부 내용만 저장되어 있습니다.",
+      "zh": "本机仅保存了部分内容"
+    },
+    "提问": {
+      "en": "Question",
+      "ko": "질문",
+      "zh": "提问"
+    },
+    "回答": {
+      "en": "Answer",
+      "ko": "답변",
+      "zh": "回答"
+    },
+    "过程": {
+      "en": "Activity",
+      "ko": "활동",
+      "zh": "过程"
+    },
+    "执行过程": {
+      "en": "Activity",
+      "ko": "활동",
+      "zh": "执行过程"
+    },
+    "执行完成": {
+      "en": "Completed",
+      "ko": "완료됨",
+      "zh": "执行完成"
+    },
+    "执行失败": {
+      "en": "Failed",
+      "ko": "실행 실패",
+      "zh": "执行失败"
+    },
+    "执行中断": {
+      "en": "Interrupted",
+      "ko": "실행 중단",
+      "zh": "执行中断"
+    },
+    "执行错误": {
+      "en": "Error",
+      "ko": "실행 오류",
+      "zh": "执行错误"
+    },
+    "小时": {
+      "en": "h",
+      "ko": "시간",
+      "zh": "小时"
+    },
+    "分钟": {
+      "en": "m",
+      "ko": "분",
+      "zh": "分钟"
+    },
+    "秒": {
+      "en": "s",
+      "ko": "초",
+      "zh": "秒"
+    },
+    "无法读取离线缓存": {
+      "en": "Could not read the offline cache",
+      "ko": "오프라인 캐시를 읽을 수 없습니다.",
+      "zh": "无法读取离线缓存"
+    },
+    "无法更新离线缓存，请重试": {
+      "en": "Could not update the offline cache. Try again.",
+      "ko": "오프라인 캐시를 갱신하지 못했습니다. 다시 시도하세요.",
+      "zh": "无法更新离线缓存，请重试"
+    },
+    "没有可清除的离线缓存": {
+      "en": "No offline cache to clear",
+      "ko": "삭제할 오프라인 캐시가 없습니다.",
+      "zh": "没有可清除的离线缓存"
+    },
+    "选择要清除缓存的电脑": {
+      "en": "Select computers to clear",
+      "ko": "캐시를 삭제할 컴퓨터를 선택하세요.",
+      "zh": "选择要清除缓存的电脑"
+    },
+    "按原始提问日期清除": {
+      "en": "Clear by original question date",
+      "ko": "처음 질문한 날짜로 삭제",
+      "zh": "按原始提问日期清除"
+    },
+    "选择日期范围": {
+      "en": "Select a date range",
+      "ko": "날짜 범위 선택",
+      "zh": "选择日期范围"
+    },
+    "清除选定日期": {
+      "en": "Clear selected dates",
+      "ko": "선택한 날짜의 기록 삭제",
+      "zh": "清除选定日期"
+    },
+    "全部日期": {
+      "en": "All dates",
+      "ko": "전체 기간",
+      "zh": "全部日期"
+    },
+    "开始日期": {
+      "en": "Start date",
+      "ko": "시작일",
+      "zh": "开始日期"
+    },
+    "结束日期": {
+      "en": "End date",
+      "ko": "종료일",
+      "zh": "结束日期"
+    },
+    "结束日期不能早于开始日期": {
+      "en": "End date cannot be before the start date",
+      "ko": "종료일은 시작일 이후여야 합니다.",
+      "zh": "结束日期不能早于开始日期"
+    },
+    "清除离线缓存？": {
+      "en": "Clear offline cache?",
+      "ko": "오프라인 캐시를 삭제할까요?",
+      "zh": "清除离线缓存？"
+    },
+    "选定日期内的整轮聊天会从本机缓存移除。": {
+      "en": "Entire chat turns within the selected dates will be removed from this device.",
+      "ko": "선택한 날짜의 대화가 질문과 답변 단위로 이 기기에서 삭제됩니다.",
+      "zh": "选定日期内的整轮聊天会从本机缓存移除。"
+    },
+    "正在释放空间…": {
+      "en": "Freeing space…",
+      "ko": "저장 공간 확보 중…",
+      "zh": "正在释放空间…"
+    },
+    "清理完成，已释放 %.2f MB": {
+      "en": "Cleanup complete. Freed %.2f MB.",
+      "ko": "정리 완료. %.2f MB를 확보했습니다.",
+      "zh": "清理完成，已释放 %.2f MB"
+    },
+    "清除缓存": {
+      "en": "Clear cache",
+      "ko": "캐시 삭제",
+      "zh": "清除缓存"
+    },
+    "清除": {
+      "en": "Clear",
+      "ko": "지우기",
+      "zh": "清除"
+    },
+    "移除这台电脑": {
+      "en": "Remove",
+      "ko": "제거",
+      "zh": "移除这台电脑"
+    },
+    "确认": {
+      "en": "Confirm",
+      "ko": "확인",
+      "zh": "确认"
     }
   },
   "ios": {
@@ -2747,6 +2987,236 @@
       "en": "Tap to continue chatting",
       "ko": "채팅으로 돌아가려면 탭하세요",
       "zh": "轻点返回聊天"
+    },
+    "离线聊天": {
+      "en": "Offline chats",
+      "ko": "오프라인 채팅",
+      "zh": "离线聊天"
+    },
+    "离线会话": {
+      "en": "Offline session",
+      "ko": "오프라인 대화",
+      "zh": "离线会话"
+    },
+    "保留的离线记录": {
+      "en": "Retained offline history",
+      "ko": "보관된 오프라인 기록",
+      "zh": "保留的离线记录"
+    },
+    "暂无保留的离线记录": {
+      "en": "No retained offline history",
+      "ko": "보관된 오프라인 기록이 없습니다.",
+      "zh": "暂无保留的离线记录"
+    },
+    "清除离线缓存": {
+      "en": "Clear offline cache",
+      "ko": "오프라인 캐시 삭제",
+      "zh": "清除离线缓存"
+    },
+    "同时删除缓存": {
+      "en": "Also delete the cache",
+      "ko": "캐시도 삭제",
+      "zh": "同时删除缓存"
+    },
+    "已保留离线聊天记录": {
+      "en": "Offline chats were kept",
+      "ko": "오프라인 채팅 기록을 보관했습니다.",
+      "zh": "已保留离线聊天记录"
+    },
+    "此电脑暂无离线缓存": {
+      "en": "No offline cache for this computer",
+      "ko": "이 컴퓨터의 오프라인 캐시가 없습니다.",
+      "zh": "此电脑暂无离线缓存"
+    },
+    "暂无可以查看的离线会话": {
+      "en": "No offline sessions available",
+      "ko": "오프라인에서 열 수 있는 채팅이 없습니다.",
+      "zh": "暂无可以查看的离线会话"
+    },
+    "登录状态需要验证。请使用原账号重新连接并打开要恢复的会话。": {
+      "en": "Sign in with the original account and open each session you want to restore.",
+      "ko": "기존 계정으로 다시 로그인하고 복구하려는 채팅을 열어 주세요.",
+      "zh": "登录状态需要验证。请使用原账号重新连接并打开要恢复的会话。"
+    },
+    "查看离线聊天": {
+      "en": "View offline chats",
+      "ko": "오프라인 채팅 보기",
+      "zh": "查看离线聊天"
+    },
+    "使用设备屏幕锁验证身份": {
+      "en": "Verify your identity to view saved offline chats",
+      "ko": "저장된 오프라인 채팅을 보려면 기기 잠금을 해제하세요.",
+      "zh": "使用设备屏幕锁验证身份"
+    },
+    "请先设置系统屏幕锁": {
+      "en": "Set up a device screen lock first",
+      "ko": "먼저 기기 화면 잠금을 설정하세요.",
+      "zh": "请先设置系统屏幕锁"
+    },
+    "系统身份验证不可用": {
+      "en": "Device authentication is unavailable",
+      "ko": "기기에서 본인 인증을 사용할 수 없습니다.",
+      "zh": "系统身份验证不可用"
+    },
+    "最后同步": {
+      "en": "Last synced",
+      "ko": "마지막 동기화",
+      "zh": "最后同步"
+    },
+    "只读 · 最后同步": {
+      "en": "Read-only · Last synced",
+      "ko": "읽기 전용 · 마지막 동기화",
+      "zh": "只读 · 最后同步"
+    },
+    "本机缓存可能缺少部分聊天记录": {
+      "en": "This device may be missing parts of the chat",
+      "ko": "이 기기에 일부 채팅 기록이 없을 수 있습니다.",
+      "zh": "本机缓存可能缺少部分聊天记录"
+    },
+    "本机仅保存了部分内容": {
+      "en": "Only part of this content is available offline",
+      "ko": "이 기기에는 일부 내용만 저장되어 있습니다.",
+      "zh": "本机仅保存了部分内容"
+    },
+    "提问": {
+      "en": "Question",
+      "ko": "질문",
+      "zh": "提问"
+    },
+    "回答": {
+      "en": "Answer",
+      "ko": "답변",
+      "zh": "回答"
+    },
+    "过程": {
+      "en": "Activity",
+      "ko": "활동",
+      "zh": "过程"
+    },
+    "执行过程": {
+      "en": "Activity",
+      "ko": "활동",
+      "zh": "执行过程"
+    },
+    "执行完成": {
+      "en": "Completed",
+      "ko": "완료됨",
+      "zh": "执行完成"
+    },
+    "执行失败": {
+      "en": "Failed",
+      "ko": "실행 실패",
+      "zh": "执行失败"
+    },
+    "执行中断": {
+      "en": "Interrupted",
+      "ko": "실행 중단",
+      "zh": "执行中断"
+    },
+    "执行错误": {
+      "en": "Error",
+      "ko": "실행 오류",
+      "zh": "执行错误"
+    },
+    "无法读取离线缓存": {
+      "en": "Could not read the offline cache",
+      "ko": "오프라인 캐시를 읽을 수 없습니다.",
+      "zh": "无法读取离线缓存"
+    },
+    "无法更新离线缓存，请重试": {
+      "en": "Could not update the offline cache. Try again.",
+      "ko": "오프라인 캐시를 갱신하지 못했습니다. 다시 시도하세요.",
+      "zh": "无法更新离线缓存，请重试"
+    },
+    "没有可清除的离线缓存": {
+      "en": "No offline cache to clear",
+      "ko": "삭제할 오프라인 캐시가 없습니다.",
+      "zh": "没有可清除的离线缓存"
+    },
+    "选择要清除缓存的电脑": {
+      "en": "Select computers to clear",
+      "ko": "캐시를 삭제할 컴퓨터를 선택하세요.",
+      "zh": "选择要清除缓存的电脑"
+    },
+    "按原始提问日期清除": {
+      "en": "Clear by original question date",
+      "ko": "처음 질문한 날짜로 삭제",
+      "zh": "按原始提问日期清除"
+    },
+    "选择日期范围": {
+      "en": "Select a date range",
+      "ko": "날짜 범위 선택",
+      "zh": "选择日期范围"
+    },
+    "清除选定日期": {
+      "en": "Clear selected dates",
+      "ko": "선택한 날짜의 기록 삭제",
+      "zh": "清除选定日期"
+    },
+    "全部日期": {
+      "en": "All dates",
+      "ko": "전체 기간",
+      "zh": "全部日期"
+    },
+    "开始日期": {
+      "en": "Start date",
+      "ko": "시작일",
+      "zh": "开始日期"
+    },
+    "结束日期": {
+      "en": "End date",
+      "ko": "종료일",
+      "zh": "结束日期"
+    },
+    "结束日期不能早于开始日期": {
+      "en": "End date cannot be before the start date",
+      "ko": "종료일은 시작일 이후여야 합니다.",
+      "zh": "结束日期不能早于开始日期"
+    },
+    "清除离线缓存？": {
+      "en": "Clear offline cache?",
+      "ko": "오프라인 캐시를 삭제할까요?",
+      "zh": "清除离线缓存？"
+    },
+    "选定日期内的整轮聊天会从本机缓存移除。": {
+      "en": "Entire chat turns within the selected dates will be removed from this device.",
+      "ko": "선택한 날짜의 대화가 질문과 답변 단위로 이 기기에서 삭제됩니다.",
+      "zh": "选定日期内的整轮聊天会从本机缓存移除。"
+    },
+    "正在释放空间…": {
+      "en": "Freeing space…",
+      "ko": "저장 공간 확보 중…",
+      "zh": "正在释放空间…"
+    },
+    "清理完成，已释放 %.2f MB": {
+      "en": "Cleanup complete. Freed %.2f MB.",
+      "ko": "정리 완료. %.2f MB를 확보했습니다.",
+      "zh": "清理完成，已释放 %.2f MB"
+    },
+    "清除缓存": {
+      "en": "Clear cache",
+      "ko": "캐시 삭제",
+      "zh": "清除缓存"
+    },
+    "清除": {
+      "en": "Clear",
+      "ko": "지우기",
+      "zh": "清除"
+    },
+    "连接中…": {
+      "en": "Connecting…",
+      "ko": "연결 중…",
+      "zh": "连接中…"
+    },
+    "移除这台电脑": {
+      "en": "Remove",
+      "ko": "제거",
+      "zh": "移除这台电脑"
+    },
+    "确认": {
+      "en": "Confirm",
+      "ko": "확인",
+      "zh": "确认"
     }
   }
 }

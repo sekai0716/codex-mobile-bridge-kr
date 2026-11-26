@@ -50,6 +50,9 @@ Windows 게이트웨이가 소유한 내부 게이트웨이 추가 holder，유�
 
 ## 기존 기록 감사
 
-- [공식 원격 제어 실험](../feature/2026-11-04-zcode-official-remote-experiment.md)：부분적 중복; 동일한 계정, 장치 소유권 및 공식 계약의 경계를 유지하며 이 문서는 로컬 컴퓨터에 대한 책임이 있습니다. IPC 플랫폼을 통한 안전한 스토리지。
-- [선택 항목을 다음과 연결합니다. API](../feature/2026-11-04-zcode-connection-choice-and-api.md)：부분적 중복; 상호 배제, 영구 구성 및 작업 보호가 계속 사용됩니다.。
-- [네이티브 개인 런처 패키징](2026-11-03-zcode-private-launcher-packaging.md)：서비스 객체는 다릅니다. 원본 Agent 관로 custodian 이 문서로 대체되지 않음, 병합 또는 제거됨。
+- [官方远控实验](../feature/2026-11-04-zcode-official-remote-experiment.md)：部分重叠；保留同账号、设备归属与官方协议边界，本篇负责本机 IPC 与平台安全存储。
+- [连接选择与 API](../feature/2026-11-04-zcode-connection-choice-and-api.md)：部分重叠；互斥方式、持久配置与任务保护继续沿用。
+- [原生私有启动器打包](2026-11-03-zcode-private-launcher-packaging.md)：服务对象不同；原 Agent 管道 custodian 不由本篇替代，不合并或移除。
+
+
+本篇的 macOS 钥匙串保存策略由[资料目录加密容器](2026-11-22-macos-profile-credential-vault.md)部分替代。Windows/Linux 存储策略、异步与代次保护仍沿用本篇。

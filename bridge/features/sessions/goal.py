@@ -144,7 +144,8 @@ def plan_goal_command(action, objective, current, *, status=None):
         return "invalid", "목표가 변경되었습니다. 새로고침하고 다시 시도하세요.", None
     if current_status == expected:
         return "duplicate", "", expected
-    if current_status == predecessor or (action == "pause" and current_status in ("blocked", "usageLimited", "budgetLimited")):
+    if (current_status == predecessor or action == 'resume' and current_status == 'usageLimited'
+            or action == "pause" and current_status in ("blocked", "usageLimited", "budgetLimited")):
         return "execute", "", expected
     return "invalid", "대상의 현재 상태는 정지를 지원하지 않습니다." if action == "pause" else "대상의 현재 상태는 복구를 지원하지 않습니다.", None
 

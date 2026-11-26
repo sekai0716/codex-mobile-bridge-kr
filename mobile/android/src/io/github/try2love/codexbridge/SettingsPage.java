@@ -48,8 +48,10 @@ final class SettingsPage extends Dialog implements SharedPreferences.OnSharedPre
   backgroundToggle=ui.toggle(notifications,"백그라운드 알림",prefs.getBoolean("backgroundNotifications",false),owner::toggleBackgroundNotifications);backgroundDivider=notifications.getChildAt(1);
   ui.hint(backgroundToggle.row,"백그라운드 알림 정보",()->new AlertDialog.Builder(getContext()).setTitle(ui.L("백그라운드 알림 정보")).setMessage(ui.L("백그라운드 알림은 계속 개선되고 있습니다. 이를 활성화하면 배터리 사용량이 증가하거나 장치가 과열될 수 있습니다.\n문제가 발생하거나 제안 사항이 있는 경우 문제 또는 PR를 제출해 주세요. 감사합니다!")).setPositiveButton(ui.L("닫기"),null).show());
   systemHost=ui.column();systemHost.setPadding(0,ui.dp(16),0,0);notificationHost.addView(systemHost);buildNotifications();
-  LinearLayout app=ui.section(body,"앱");themeRow(app);
-  LinearLayout update=ui.action(app,"업데이트 확인","",()->{});TextView value=ui.value(update,owner.appVersion());
+  LinearLayout app=ui.section(body,"应用");themeRow(app);
+  ui.action(app,"保留的离线记录","",owner::retainedOffline);
+  ui.action(app,"清除离线缓存","",owner::clearOffline);
+  LinearLayout update=ui.action(app,"检查更新","",()->{});TextView value=ui.value(update,owner.appVersion());
   android.view.ViewGroup.LayoutParams valueLayout=value.getLayoutParams();update.removeView(value);update.addView(value,update.getChildCount()-1,valueLayout);
   update.setOnClickListener(v->owner.checkUpdate(this,update,value));
   screen=new FrameLayout(getContext());screen.addView(content,new FrameLayout.LayoutParams(-1,-1));setContentView(screen);

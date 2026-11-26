@@ -14,6 +14,7 @@ import queue
 import re
 import shutil
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import threading
@@ -22,6 +23,11 @@ import uuid
 from pathlib import Path
 from contextlib import nullcontext
 from urllib.parse import urlsplit
+
+try:
+    import tomllib
+except ImportError:
+    from bridge.vendor import wsl_tomli as tomllib
 
 from bridge.features.accounts.account import AccountRPC, AccountError, Account
 from bridge.clients.desktop_app import DesktopApp
@@ -310,12 +316,12 @@ class Accounts:
     def management(self):
         try:
             text = (self.home/'config.toml').read_text(encoding='utf-8')
+            detected = magpie_managed(config=tomllib.loads(text))
         except FileNotFoundError:
-            text = ''
-        except (OSError, UnicodeError):
+            detected = False
+        except (OSError, UnicodeError, ValueError, TypeError, AttributeError, ImportError):
             return {'mode': 'external', 'external': True, 'reason': '无法确认接入配置，已暂停覆盖配置'}
         configured = self.index.get('accessManagement', 'auto')
-        detected = magpie_managed(text=text)
         return {'mode': configured, 'external': configured == 'external' or detected,
                 'detected': 'magpie' if detected else None,
                 'reason': '此入口由 Magpie 或外部工具管理；请在原工具中切换接入' if configured == 'external' or detected else None}
@@ -333,6 +339,10 @@ class Accounts:
 
     def desktop_runtime_status(self):
         supported = sys.platform in SUPPORTED_PLATFORMS and getattr(self.bridge, 'host', 'local') == 'local'
+        if supported and sys.platform == 'linux':
+            from bridge.platforms.linux.codex_launch import supported as supported_layout
+            application = self.index.get('desktopExecutable') or DesktopApp.discover(self.runtime)
+            supported = bool(application and supported_layout(application))
         result = {'supported': supported, 'configured': False, 'preparation': dict(self.desktop_preparation)}
         if supported:
             from bridge.clients.codex.desktop_runtime import settings
@@ -838,6 +848,9 @@ class Accounts:
             return self.desktop_status()
         if action == 'account':
             return self.account(value)
+        if action == 'quotaContinuation':
+            changes = {k: v for k, v in value.items() if k != 'action'}
+            return self.monitor.continuation.configure(changes) if changes else self.monitor.continuation.public()
         if action == 'reminders':
             self.monitor.configure(value.get('preferences'))
             return self.desktop_status()
@@ -1168,6 +1181,14 @@ class Accounts:
         from bridge.clients.lifecycle import stop_client
         descriptor = {'id': 'codex', 'installed': True, 'executable': str(app.executable), 'dataDirectory': str(self.home)}
 
+        def ordinary_launch():
+            from bridge.clients.codex.desktop_runtime import enable_ordinary_launch
+            try:
+                return {'ordinaryLaunch': enable_ordinary_launch(self.home, app.executable)}
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                # A conflicting launch setting leaves the verified connection available.
+                return {'ordinaryLaunch': False, 'ordinaryLaunchError': str(exc)}
+
         try:
             with self.gate, self.bridge.account.lock, initialization_lock(self.home):
                 preparation_error = None
@@ -1184,7 +1205,7 @@ class Accounts:
                         prior = preparation(self.home)
                         if prior and prior['state'] == 'pending':
                             record_preparation(self.home, prior['requestId'], complete=True)
-                        self.desktop_preparation = {'state': 'ready'}
+                        self.desktop_preparation = {'state': 'ready', **ordinary_launch()}
                         return False
                     prior = preparation(self.home)
                     if prior and prior['state'] == 'pending':
@@ -1262,7 +1283,7 @@ class Accounts:
                 record_preparation(self.home, self.state['requestId'], complete=True)
                 self.phase('complete', error=None)
                 self.desktop_preparation = ({'state': 'failed', 'reason': str(preparation_error)}
-                                            if preparation_error else {'state': 'ready'})
+                                            if preparation_error else {'state': 'ready', **ordinary_launch()})
                 return False
         except Exception as exc:
             # Keep a successfully saved configuration available for an explicit

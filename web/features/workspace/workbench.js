@@ -233,7 +233,7 @@ class Workbench {
   }
   url(session, operation = '', path = '', scope = 'host') {
     return this.endpoint(session,'workspace'+(operation?'/'+operation:''))+'&path='+encodeURIComponent(path)+
-      (scope==='host'&&['','info','preview','download'].includes(operation)?'&scope=host':'');
+      (scope==='host'&&['','info','preview','download','upload'].includes(operation)?'&scope=host':'');
   }
   rememberScroll() { const timeline=this.chat.querySelector('.timeline');if (this.current && !this.chat.classList.contains('workbench-active') && timeline.clientHeight) {this.current.scroll = timeline.scrollTop;(this.current.chatScroll ||= new Map()).set(this.current.chatId||this.current.id,timeline.scrollTop);} }
   select(id) {
@@ -566,9 +566,9 @@ class Workbench {
       const address=this.node('form','wb-address'),crumb=this.node('input','wb-path');crumb.value=path;crumb.type='text';crumb.spellcheck=false;
       crumb.dataset.i18nAriaLabel='전체 디렉터리 경로';crumb.setAttribute('aria-label',BridgeI18n.t('전체 디렉터리 경로'));crumb.placeholder=session.project||BridgeI18n.t('이 채팅의 프로젝트 디렉토리');
       address.onsubmit=event=>{event.preventDefault();session.search='';this.directory(session,tab,crumb.value.trim());};
-      const go=this.button('가다',()=>address.requestSubmit());address.append(crumb,go);
-      tab.upload=this.button('업로드',()=>this.uploadDialog(session,tab,tab.projectPath));tab.upload.disabled=true;
-      toolbar.append(tab.up,address,this.button('↻',()=>this.directory(session,tab,session.directory),'디렉터리 새로 고침'),tab.upload);
+      const go=this.button('前往',()=>address.requestSubmit());address.append(crumb,go);
+      tab.upload=this.button('上传',()=>this.uploadDialog(session,tab,session.directory));tab.upload.disabled=true;
+      toolbar.append(tab.up,address,this.button('↻',()=>this.directory(session,tab,session.directory),'刷新目录'),tab.upload);
       const filters = this.node('div', 'wb-filters');
       const search = this.node('input'); search.type = 'search'; search.setAttribute("data-i18n-placeholder",'이 디렉토리 검색');search.placeholder = BridgeI18n.t('이 디렉토리 검색'); search.setAttribute("data-i18n-aria-label",'이 디렉토리 검색');search.setAttribute('aria-label', BridgeI18n.t('이 디렉토리 검색')); search.value = session.search;
       const form = this.node('form', 'wb-search'); form.append(search, this.button(BridgeI18n.t('찾다'), () => { session.search = search.value; this.directory(session, tab, session.directory); }));
@@ -579,17 +579,22 @@ class Workbench {
       const summary=this.node('div','wb-file-summary');
       tab.project=this.button('프로젝트 폴더로 돌아가기',()=>{session.search='';this.directory(session,tab,session.project);});
       tab.project.disabled=!session.project||path===session.project;
-      summary.append(tab.status,tab.project);tab.body.append(toolbar, filters, summary, tab.list);
+      const sort=this.node('select','wb-file-sort');sort.setAttribute('aria-label',BridgeI18n.t('文件排序'));sort.dataset.i18nAriaLabel='文件排序';
+      for(const [value,label] of [['name-asc','名称升序'],['name-desc','名称降序'],['modified-desc','修改时间降序'],['modified-asc','修改时间升序'],['size-desc','大小降序'],['size-asc','大小升序']]){
+        const option=this.node('option','',label);option.value=value;sort.append(option);
+      }
+      sort.value=session.sort||'name-asc';sort.onchange=()=>{session.sort=sort.value;this.directory(session,tab,session.directory);};
+      summary.append(tab.status,sort,tab.project);tab.body.append(toolbar, filters, summary, tab.list);
     }
     try {
-      const url = this.url(session, '', path) + '&hidden=' + session.hidden + '&search=' + encodeURIComponent(session.search) + '&offset=' + (append ? tab.next : 0);
+      const url = this.url(session, '', path) + '&hidden=' + session.hidden + '&search=' + encodeURIComponent(session.search) + '&offset=' + (append ? tab.next : 0) + '&sort=' + (session.sort || 'name-asc');
       const result = await this.request(url, undefined, controller.signal);
       if (controller.signal.aborted || tab.controller!==controller || this.sessions.get(session.key)!==session || !session.files.includes(tab) || session.directory!==path) return;
       session.project=result.project;session.directory=result.path;
       tab.project.disabled=!result.project||result.path===result.project;
       if(!path)tab.initialDirectory=result.path;
       if(locateState)locateState.directory=result.path;
-      tab.parentPath=result.parentPath;tab.projectPath=result.projectPath;tab.up.disabled=result.parentPath==null;tab.upload.disabled=result.projectPath==null;
+      tab.parentPath=result.parentPath;tab.projectPath=result.projectPath;tab.up.disabled=result.parentPath==null;tab.upload.disabled=false;
       const crumb=tab.body.querySelector('.wb-path');crumb.value=result.path;crumb.title=result.path;
       delete tab.status.dataset.i18n;
       tab.status.replaceChildren(...(result.total ? [this.node('span', '', String(result.total)), this.node('span', '', '아이템 ·'), this.node('span', '', session.host === 'local' ? '이 컴퓨터에 있는 파일' : 'SSH 호스트의 파일')] : [this.node('span', '', '이 디렉터리에 일치하는 파일이 없습니다.')]));
@@ -762,6 +767,8 @@ class Workbench {
   uploadDialog(session, tab, directory) {
     if(typeof directory!=='string')return;
     const viewedDirectory=session.directory;
+    const projectPath=typeof tab.projectPath==='string'?tab.projectPath:null;
+    const hostUpload=projectPath===null;
     const dialog = this.node('dialog', 'picker wb-upload'), form = this.node('form');
     const file = this.node('input'); file.type = 'file'; file.required = true; file.setAttribute("data-i18n-aria-label",'업로드할 파일을 선택하세요');file.setAttribute('aria-label', BridgeI18n.t('업로드할 파일을 선택하세요'));
     const name = this.node('input'); name.required = true; name.setAttribute("data-i18n-aria-label",'파일 이름');name.setAttribute('aria-label', BridgeI18n.t('파일 이름')); name.setAttribute("data-i18n-placeholder",'파일 이름');name.placeholder = BridgeI18n.t('파일 이름');
@@ -770,9 +777,10 @@ class Workbench {
     const status = this.node('p', 'wb-status'); status.setAttribute('role', 'status');
     const submit = this.node('button', 'primary', BridgeI18n.t('여기에 업로드하세요')); submit.type = 'submit';
     const cancel = this.button(BridgeI18n.t('취소'), () => dialog.close()); cancel.className = 'wb-upload-cancel'; const actions = this.node('div', 'wb-upload-actions'); actions.append(cancel, submit);
-    form.append(this.node('h2', '', BridgeI18n.t('파일 업로드')), this.node('p', 'wb-upload-target', BridgeI18n.t('다음 위치에 저장:') + (session.project || BridgeI18n.t('프로젝트 목록')) + '/' + directory), file, name, this.node('p', 'muted', BridgeI18n.t('Existing files are kept. Interrupted uploads can be resumed.')), progress, status, error, actions);
+    const help=hostUpload?'单个文件最多 20 MB。同名文件不会被覆盖。':'Existing files are kept. Interrupted uploads can be resumed.';
+    form.append(this.node('h2', '', BridgeI18n.t('파일 업로드')), this.node('p', 'wb-upload-target', BridgeI18n.t('다음 위치에 저장:') + directory), file, name, this.node('p', 'muted', BridgeI18n.t(help)), progress, status, error, actions);
     dialog.append(form); document.body.append(dialog);
-    let transfer;
+    let transfer,hostController;
     const discard = () => {
       if (!transfer) return;
       transfer.controller.abort();
@@ -780,29 +788,77 @@ class Workbench {
       if (this.uploadController === transfer.controller) this.uploadController = null;
       transfer = null;
     };
-    dialog.onclose = () => { discard(); dialog.remove(); };
+    dialog.onclose = () => { discard(); hostController?.abort(); dialog.remove(); };
     form.onsubmit = async event => {
       event.preventDefault(); const selected = file.files[0]; if (!selected || submit.disabled) return;
       if (!name.value || /[\\/:\x00-\x1f]/.test(name.value) || ['.', '..'].includes(name.value)) { error.textContent = BridgeI18n.t('Enter a file name without a path.'); return; }
+      if(hostUpload&&selected.size>20*1024*1024){error.textContent=BridgeI18n.t('请选择不超过 20 MB 的文件，并填写不含路径的文件名');return;}
       error.textContent = ''; progress.hidden = false; progress.value = 0; submit.disabled = true; file.disabled = name.disabled = true;
-      const path = (directory ? directory + '/' : '') + name.value;
+      const path=hostUpload?directory.replace(/\/+$/,'')+'/'+name.value:projectPath?projectPath+'/'+name.value:name.value;
+      const report=value=>{progress.value=value;status.textContent=value===100?BridgeI18n.t('저장된 파일 확인 중…'):BridgeI18n.t('업로드 중')+value+'%';};
       try {
-        if (!transfer || transfer.file !== selected || transfer.path !== path) {
-          discard();
-          transfer = {file:selected, path, url:this.url(session, 'upload-part', path), id:uuid(), controller:new AbortController()};
-        } else if (transfer.controller.signal.aborted) transfer.controller = new AbortController();
-        const current = transfer;
-        this.uploadController = transfer.controller;
-        const result = await this.upload(transfer, value => { progress.value = value; status.textContent = value === 100 ? BridgeI18n.t('저장된 파일 확인 중…') : BridgeI18n.t('업로드 중') + value + '%'; });
-        if (!dialog.open || current !== transfer) return;
-        if (this.uploadController === current.controller) this.uploadController = null;
-        transfer = null;
-        dialog.close(); this.notify(result.existing ? BridgeI18n.t('일치하는 파일이 이미 저장되었습니다.') : BridgeI18n.t('프로젝트 디렉터리에 업로드된 파일'));
+        let result;
+        if(hostUpload){
+          hostController=this.uploadController=new AbortController();
+          result=await this.uploadHost(this.url(session,'upload',path),selected,report,hostController.signal);
+          if(!dialog.open)return;
+        }else{
+          if (!transfer || transfer.file !== selected || transfer.path !== path) {
+            discard();
+            transfer = {file:selected, path, url:this.url(session, 'upload-part', path), id:uuid(), controller:new AbortController()};
+          } else if (transfer.controller.signal.aborted) transfer.controller = new AbortController();
+          const current = transfer;
+          this.uploadController = current.controller;
+          result = await this.upload(current, report);
+          if (!dialog.open || current !== transfer) return;
+          if (this.uploadController === current.controller) this.uploadController = null;
+          transfer = null;
+        }
+        dialog.close(); this.notify(result.existing ? BridgeI18n.t('일치하는 파일이 이미 저장되었습니다.') : BridgeI18n.t('파일 업로드 완료'));
         if (this.sessions.has(session.key) && session.files.includes(tab) && session.directory === viewedDirectory) this.directory(session, tab, viewedDirectory);
       } catch (failure) { error.textContent=BridgeI18n.t(failure.message); status.textContent = ''; }
-      finally { submit.disabled = false; file.disabled = name.disabled = false; }
+      finally { if(hostController&&this.uploadController===hostController)this.uploadController=null; submit.disabled = false; file.disabled = name.disabled = false; }
     };
     dialog.showModal();
+  }
+  async uploadHost(url,file,progress,signal){
+    const uncertain=()=>Error(BridgeI18n.t('上传结果未确认，请刷新目录核对，或重试同一文件；不会覆盖已有文件。'));
+    const headers={'X-CSRF-Token':this.csrf(),'Content-Type':'application/octet-stream'};
+    if(window.BridgeChannelLink?.alternate){
+      const controller=new AbortController(),abort=()=>controller.abort();
+      if(signal.aborted)throw uncertain();
+      signal.addEventListener('abort',abort,{once:true});
+      const timeout=setTimeout(abort,120000);
+      try{
+        const response=await fetch(url,{method:'POST',headers,body:file,signal:controller.signal}).catch(()=>{throw uncertain();});
+        const result=await response.json();
+        if(response.status===401)this.onUnauthorized();
+        if(!response.ok)throw Error(result.error||BridgeI18n.t('上传失败'));
+        progress(100);
+        return result;
+      }finally{
+        signal.removeEventListener('abort',abort);
+        clearTimeout(timeout);
+      }
+    }
+    return new Promise((resolve,reject)=>{
+      const xhr=new XMLHttpRequest(),cancel=()=>xhr.abort();
+      xhr.open('POST',url);xhr.timeout=120000;
+      for(const [key,value] of Object.entries(headers))xhr.setRequestHeader(key,value);
+      xhr.upload.onprogress=event=>{if(event.lengthComputable)progress(Math.round(event.loaded/event.total*100));};
+      xhr.onerror=xhr.ontimeout=xhr.onabort=()=>reject(uncertain());
+      xhr.onloadend=()=>signal.removeEventListener('abort',cancel);
+      xhr.onload=()=>{
+        try{
+          const result=JSON.parse(xhr.responseText);
+          if(xhr.status===401)this.onUnauthorized();
+          if(xhr.status<200||xhr.status>=300)throw Error(result.error||BridgeI18n.t('上传失败'));
+          resolve(result);
+        }catch(error){reject(error);}
+      };
+      if(signal.aborted){reject(uncertain());return;}
+      signal.addEventListener('abort',cancel,{once:true});xhr.send(file);
+    });
   }
   async uploadPart(transfer, phase, offset = 0, body = null) {
     const options = new URLSearchParams({id:transfer.id, total:transfer.file.size, phase, offset});

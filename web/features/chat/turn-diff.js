@@ -62,7 +62,7 @@ function renderTurnDiffFile(timeline,row,file,index,card){
     button.dataset.i18n=label;button.textContent=timelineText(label);button.onclick=action;return button;
   };
   if(timeline.onFile)body.append(uiButton('Open file',()=>timeline.onFile(file.path)));
-  if(!file.hasDiff){
+  if(!file.hasDiff||timeline.syncTarget?.offline){
     const empty=document.createElement('p');empty.className='muted';empty.dataset.i18n='No diff available';
     empty.textContent=timelineText(empty.dataset.i18n);body.append(empty);return item;
   }
@@ -74,7 +74,7 @@ function renderTurnDiffFile(timeline,row,file,index,card){
     if(loading||offset===null||timeline.abort.signal.aborted||!disclosure.open)return;
     loading=true;more.disabled=true;notice.textContent=timelineText('로드 중…');
     try{
-      const data=await timeline.read('detail',{key:timeline.epoch+'.'+row.key,version:row.version,file:index,offset});
+      const data=await timeline.readDetails(row,offset,index);
       if(timeline.abort.signal.aborted||!card.isConnected||timeline.rows.get(row.key)?.row.version!==row.version)return;
       if(data.key!==row.key||data.version!==row.version||data.fileIndex!==index||data.offset!==offset||
          typeof data.text!=='string'||(data.next!==null&&(!Number.isInteger(data.next)||data.next<=offset)))

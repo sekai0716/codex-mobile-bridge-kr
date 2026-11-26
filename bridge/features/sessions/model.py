@@ -9,6 +9,7 @@ from pathlib import Path
 from urllib.parse import unquote, urlsplit
 from urllib.request import url2pathname
 import ntpath
+from bridge.clients.codex.ipc_json import StoredString, join_text, json_body
 from bridge.features.sessions.activity import (automation_result, command_info, function_message, generated_image_path, lines, memory_sources,
                                                native_activity, readable, records, visible_items)
 from bridge.features.sessions.tool_images import inspect_tool_images, label_computer_use
@@ -76,7 +77,9 @@ def text_content(content):
     if isinstance(content, str):
         return content
     if isinstance(content, list):
-        return "\n".join(str(x.get("text", "")) for x in content if isinstance(x, dict) and x.get("type") in ("text", "input_text", "output_text", "inputText"))
+        parts = [x.get("text", "") for x in content if isinstance(x, dict)
+                 and x.get("type") in ("text", "input_text", "output_text", "inputText")]
+        return join_text([part if isinstance(part, str) else str(part) for part in parts])
     return ""
 
 
@@ -286,7 +289,8 @@ def set_tool_attachments(row, images, has_image_content):
             row['computerUse'].pop('imageUnavailable', None)
 
 
-def normalize_item(item, *, image_cache=None, include_body=True, parent_id=None, saved_images=()):
+def normalize_item(item, *, image_cache=None, include_body=True, parent_id=None, saved_images=(),
+                   retain_transfer_attachments=False):
     kind = item.get("type", "unknown")
     row = {"id": item.get("id"), "kind": kind, "status": item.get("status")}
     if item.get("timestamp") is not None:
@@ -295,6 +299,8 @@ def normalize_item(item, *, image_cache=None, include_body=True, parent_id=None,
             row['_timestampSource'] = item['_timestampSource']
     if item.get('_syntheticId'):
         row['_syntheticId'] = True
+    if kind == 'reasoning':
+        row.update({field: item[field] for field in ('model', 'effort') if field in item})
     if not include_body and kind not in ('userMessage', 'steeringUserMessage', 'agentMessage', 'assistantMessage', 'error', 'planImplementation',
                                          'collabAgentToolCall', 'subAgentActivity', 'contextCompaction', 'autoContextCompaction', 'automaticApprovalReview'):
         titles = {'reasoning': '思考摘要', 'commandExecution': '执行命令', 'fileChange': '文件变更',
@@ -335,7 +341,8 @@ def normalize_item(item, *, image_cache=None, include_body=True, parent_id=None,
         if desktop_attachments:
             row["attachments"] = desktop_attachments
     elif kind in ("agentMessage", "assistantMessage"):
-        row.update(role="assistant", text=item.get("text", ""), phase=item.get("phase"))
+        row.update(role="assistant", text=item.get("text", ""), phase=item.get("phase"),
+                   **{field: item[field] for field in ('model', 'effort') if field in item})
         if citation := memory_sources(item.get('memoryCitation')):
             row['memorySources'] = citation
     elif kind == 'hookPrompt':
@@ -377,7 +384,7 @@ def normalize_item(item, *, image_cache=None, include_body=True, parent_id=None,
         # chain of thought in `content` only. Fall back to it so the row is not
         # an expandable but visually empty panel.
         content = [x for x in item.get("content", []) if isinstance(x, str) and x.strip()] if isinstance(item.get("content"), list) else []
-        row.update(role="activity", title="추론 요약", text="\n".join(summary or content))
+        row.update(role="activity", title="추론 요약", text=join_text(summary or content))
     elif kind == "commandExecution":
         row.update(role="activity", title="명령을 실행하다", text=item.get("command", ""), output=item.get("aggregatedOutput", ""), exitCode=item.get("exitCode"))
         metadata, operations = command_info(item)
@@ -429,7 +436,8 @@ def normalize_item(item, *, image_cache=None, include_body=True, parent_id=None,
             output = clean["result"]
         else:
             output, images, has_image_content = inspect(source, saved_images=saved_images)
-        row.update(role="activity", title=" · ".join(str(x) for x in (item.get("server"), item.get("tool", item.get("toolName"))) if x), text=json.dumps(item.get("arguments", item.get("input", {})), ensure_ascii=False, indent=2), output=json.dumps(output, ensure_ascii=False, indent=2))
+        row.update(role="activity", title=" · ".join(str(x) for x in (item.get("server"), item.get("tool", item.get("toolName"))) if x),
+                   text=json_body(item.get("arguments", item.get("input", {}))), output=json_body(output))
         tool = item.get('tool') or item.get('toolName')
         if isinstance(tool, str) and tool:
             row['toolName'] = (str(item['server']) + '.' + tool if item.get('server') else tool)[:160]
@@ -457,11 +465,29 @@ def normalize_item(item, *, image_cache=None, include_body=True, parent_id=None,
         if isinstance(item.get('completed'), bool):
             row['completed'] = item['completed']
     else:
-        row.update(role="activity", title=kind, text=json.dumps(item, ensure_ascii=False, indent=2))
+        row.update(role="activity", title=kind, text=json_body(item))
     # Preserve non-text attachment descriptors. They are not fetched from arbitrary URLs.
     # Tool content is handled by bounded extraction above. Never append its raw
     # blocks as attachments after sanitizing the tool result.
-    attachments = [x for x in item.get("content", []) if isinstance(x, dict) and x.get("type") not in ("text", "input_text", "output_text")] if kind not in ("mcpToolCall", "dynamicToolCall") and isinstance(item.get("content"), list) else []
+    attachments = [x for x in item.get("content", []) if isinstance(x, dict) and x.get("type") not in ("text", "input_text", "output_text", "inputText")] if kind not in ("mcpToolCall", "dynamicToolCall") and isinstance(item.get("content"), list) else []
+    if attachments:
+        if retain_transfer_attachments:
+            row['_transferAttachments'] = attachments + (row.get('attachments') or [])
+        # An IPC snapshot may carry inline user images in the same shapes
+        # as tool result blocks. Keep source bytes private and use the
+        # existing thread-scoped image endpoint for stored payloads.
+        visible = []
+        for attachment in attachments:
+            url = attachment.get('imageUrl', attachment.get('image_url', attachment.get('url')))
+            if isinstance(url, dict):
+                url = url.get('url')
+            if (isinstance(attachment.get('data'), StoredString)
+                    or isinstance(url, StoredString) and url.startswith('data:')):
+                clean, images, _ = inspect_tool_images(attachment, remember=image_cache)
+                visible.extend(images or [clean])
+            else:
+                visible.append(attachment)
+        attachments = visible
     if attachments:
         if "attachments" not in row:
             row["attachments"] = attachments
@@ -544,7 +570,34 @@ def merge_saved_message_times(view, saved):
             rows[0]['_timestampSource'] = prior[0].get('_timestampSource', 'saved-native-message')
 
 
-def normalize_state(state, connected=True, *, image_cache=None, item_limit=None, process_bodies=True, saved_image_calls=None):
+def prepend_saved_process(live_turns, saved_turns):
+    """Join a paginated owner turn only at an unambiguous native message ID."""
+    saved_by_id = {turn['id']: turn for turn in saved_turns}
+    for turn in live_turns:
+        if turn.get('itemsComplete', True) or not turn['messages']:
+            continue
+        saved = saved_by_id.get(turn['id'])
+        if not saved:
+            continue
+        first = turn['messages'][0]
+        if not first.get('id'):
+            continue
+        matches = [i for i, message in enumerate(saved['messages'])
+                   if (message.get('id'), message['kind']) == (first['id'], first['kind'])]
+        if len(matches) != 1:
+            continue
+        prefix = saved['messages'][:matches[0]]
+        messages = turn['messages']
+        if any(message.get('_firstUser') for message in prefix):
+            messages = [dict(message, _firstUser=False) if message.get('_firstUser') else message
+                        for message in messages]
+        turn['messages'] = prefix + messages
+        if saved.get('itemsComplete', True):
+            turn.pop('itemsComplete', None)
+
+
+def normalize_state(state, connected=True, *, image_cache=None, item_limit=None, process_bodies=True,
+                    retain_transfer_attachments=False, saved_image_calls=None):
     turns = ordered_turns(state)
     # Select bodies before normalization (tool results can contain megabytes).
     # The original state remains intact for revisions, approvals and commands.
@@ -620,7 +673,7 @@ def normalize_state(state, connected=True, *, image_cache=None, item_limit=None,
                 arguments = item.get('arguments', item.get('input', ''))
                 message = {'id': item.get('call_id', item.get('id')), 'kind': 'storedToolEvent',
                            'role': 'activity', 'title': item.get('name') or '工具调用',
-                           'text': (arguments if isinstance(arguments, str) else json.dumps(arguments, ensure_ascii=False, indent=2)) if process_bodies else ''}
+                           'text': (arguments if isinstance(arguments, str) else json_body(arguments)) if process_bodies else ''}
                 label_computer_use(message, item)
                 if message.get('computerUse') and item.get('status') in ('failed', 'interrupted', 'declined'):
                     message['status'] = item['status']
@@ -637,7 +690,7 @@ def normalize_state(state, connected=True, *, image_cache=None, item_limit=None,
                 inspect = image_cache.inspect if image_cache is not None else inspect_tool_images
                 output, images, has_image_content = inspect(item.get('output', ''))
                 call = calls[item['call_id']]
-                call['output'] = output if isinstance(output, str) else json.dumps(output, ensure_ascii=False)
+                call['output'] = output if isinstance(output, str) else json_body(output)
                 if call.get('computerUse'):
                     if item.get('status') == 'failed' or mcp_result_failed(output):
                         call['success'] = False
@@ -650,7 +703,8 @@ def normalize_state(state, connected=True, *, image_cache=None, item_limit=None,
                 if saved_image_calls and tool_counts.get(item.get('id')) == 1:
                     saved_images = saved_image_calls.get((turn.get('turnId'), item.get('id'))) or ()
                 message = normalize_item(item, image_cache=image_cache, include_body=process_bodies,
-                                         parent_id=state.get('id', state.get('sessionId')), saved_images=saved_images)
+                                         parent_id=state.get('id', state.get('sessionId')), saved_images=saved_images,
+                                         retain_transfer_attachments=retain_transfer_attachments)
             identifier = review_tool_id(item)
             if identifier and tool_counts.get(identifier) == 1 and identifier in reviews:
                 review_records = list(reviews[identifier].values())
@@ -674,12 +728,12 @@ def normalize_state(state, connected=True, *, image_cache=None, item_limit=None,
             if message['role'] == 'user' and message.get('timestamp') is None and first_user and started_at is not None:
                 message['timestamp'] = started_at
                 message['_timestampSource'] = 'native-turn-start'
+            message['_firstUser'] = first_user
             if item_limit is not None:
                 message['_historyCarry'] = id(item) in carry_ids
                 key = (message.get('id'), message['kind'])
                 message['_timelineOrdinal'] = prefix_ordinals.get(key, 0) + occurrences.get(key, 0)
                 occurrences[key] = occurrences.get(key, 0) + 1
-                message['_firstUser'] = first_user
             messages.append(message)
         if not omitted and not any(x.get("role") == "user" for x in messages):
             opening_input = turn.get("params", {}).get("input", [])
@@ -697,9 +751,17 @@ def normalize_state(state, connected=True, *, image_cache=None, item_limit=None,
         else:
             # An authoritative turn diff does not need the omitted message bodies.
             file_changes = native_diff_file_changes(turn.get('diff')) if turn.get('status') == 'completed' and authoritative_diff else []
-        result.append({"model": model, "effort": effort, "id": turn.get("turnId") or str(ordinal), "status": turn.get("status"),
+        label = turn.get('_recordedReplyLabel')
+        if label is None:
+            recorded_effort = next((source[key] for source, key in (
+                (params, 'effort'), (params, 'reasoningEffort'), (settings, 'reasoning_effort'),
+                (turn, 'reasoningEffort')) if key in source), None)
+            label = {'model': model, 'effort': recorded_effort}
+        result.append({"model": model, "effort": effort, "_recordedReplyLabel": label,
+                       "id": turn.get("turnId") or str(ordinal), "status": turn.get("status"),
                        "startedAt": started_at, "completedAt": completed_at, "messages": messages,
                        "actionable": bool(turn.get("turnId")) and turn.get("turnId") != "history",
+                       **({'itemsComplete': False} if not items_complete else {}),
                        # Native automatic retries keep the turn running. Their last
                        # warning must not trail every new item as a terminal error.
                        "error": None if turn.get('willRetry') is True and turn.get('status') == 'inProgress' else turn.get("error"),
@@ -717,6 +779,7 @@ def normalize_state(state, connected=True, *, image_cache=None, item_limit=None,
             "contextUsage": context_usage(state),
             "strictReviewActive": strict_review_active,
             "reasoningSummary": reasoning_line, "reasoningTurnId": reasoning_turn_id,
+            **{key: state[key] for key in ('contextUsageStatus', 'lastPromptContextUsage') if key in state},
             "collaborationMode": (state.get("latestCollaborationMode") or {}).get("mode"),
             **({'serviceTier': tier['serviceTier']} if 'serviceTier' in tier else {}),
             "goal": copy.deepcopy(state.get("threadGoal") or state.get("completedThreadGoal")),

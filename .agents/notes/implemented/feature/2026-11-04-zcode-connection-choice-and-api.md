@@ -62,6 +62,9 @@ Mac Test 128.9 독립적인 냉동 승인도 가짜를 통과했습니다. API �
 
 ## 기존 기록 감사
 
-- [공식 원격 제어 실험](2026-11-04-zcode-official-remote-experiment.md)：일부 중복되는 부분이 있으며 공식 프로토콜, 장치 바인딩 및 동일 계정 확인에 대한 책임은 계속해서 우리에게 있습니다. 이 문서에서는 지속적인 구성과 사용자 선택을 완료하고 상호 링크를 유지합니다.。
-- [ZCode 공유 기능 및 계정 거래](2026-10-31-zcode-shared-capabilities.md)：부분적 중복, 공유모델 계속 담당/Skill/회계업무 이 기사는 원본 개인을 완성합니다 API schema 그리고 저장/애플리케이션 경계。
-- [애플리케이션 관리](../architecture/2026-11-03-zcode-desktop-management.md)：포트 선택이 대체되고 일반 종료, 작업 보호 및 개인 파이프 ID 확인이 계속 유지되고 전체 기사가 보관되지 않습니다.。
+- [官方远控实验](2026-11-04-zcode-official-remote-experiment.md)：部分重叠，继续负责官方协议、设备绑定与同账号验证；本文补齐持久配置与用户选择，互链保留。
+- [ZCode 共享能力与账号事务](2026-10-31-zcode-shared-capabilities.md)：部分重叠，继续负责共享模型/Skill/账号事务；本文补齐原生个人 API schema 与保存/应用边界。
+- [应用管理](../architecture/2026-11-03-zcode-desktop-management.md)：端口选择被替代，正常退出、任务保护和私有管道身份检查仍成立，不归档整篇。
+
+
+macOS 网关凭据存储由[资料目录加密容器](../architecture/2026-11-22-macos-profile-credential-vault.md)接续；本文的独立链接、连接模式、私有 IPC 和 Windows/Linux 边界继续适用。

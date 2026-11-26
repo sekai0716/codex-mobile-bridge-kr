@@ -4,8 +4,8 @@ const source=fs.readFileSync(require('node:path').join(__dirname,'../web/shell/a
 const code=source.slice(source.indexOf('const contextCompactions='),source.indexOf('let newChatProjects='));
 function fixture(){
  const calls=[],messages=[];let control,serial=0,reply=async()=>({status:'accepted'});
- const context=vm.createContext({currentId:'original',currentHost:'remote',state:{id:'original',connected:true},
-  chatKey:(id,host)=>host+':'+id,uuid:()=>String(++serial),t:s=>s,toast:s=>messages.push(s),$:()=>({after(){}}),
+ const context=vm.createContext({window:{addEventListener(){}},document:{addEventListener(){}},listIdentity:'fixture',currentId:'original',currentHost:'remote',state:{id:'original',connected:true},
+  chatKey:(id,host)=>host+':'+id,uuid:()=>String(++serial),t:require('../web/shared/i18n.js').translateKorean,toast:s=>messages.push(s),$:()=>({after(){}}),
   sessionUrl:(id,action,host)=>`/${host}/${id}/${action}`,api:async(path,body)=>{calls.push({path,body});return reply();},
   ContextUsageControl:class{constructor(options){this.options=options;control=this;}update(state){this.state=state;}},
   AccountUsageControl:class{constructor(){this.button={};}update(){}relabel(){}},document:{createElement:()=>({append(){}}),addEventListener(){}},FastModeToggle:class{constructor({button}){this.button=button;}}});
@@ -13,7 +13,7 @@ function fixture(){
 }
 test('compact uses selected host and shares the existing context control',async()=>{
  const f=fixture();assert.equal(await f.control.options.onCompact(),true);
- assert.equal(f.calls[0].path,'/remote/original/compact');assert.equal(f.messages[0],'컨텍스트 압축이 제출되었습니다.');
+ assert.equal(f.calls[0].path,'/remote/original/compact');assert.equal(f.messages[0],'컨텍스트 압축을 요청했습니다.');
  await f.control.options.onCompact();assert.notEqual(f.calls[0].body.id,f.calls[1].body.id);
 });
 test('unknown receipt retries only the same request identity',async()=>{
@@ -26,4 +26,11 @@ test('inflight compaction is single-flight and late reply cannot update another 
  const first=f.control.options.onCompact();assert.equal(await f.control.options.onCompact(),false);
  f.context.currentId='another';f.context.state={id:'another',connected:true};finish({status:'accepted'});await first;
  assert.equal(f.calls.length,1);assert.notEqual(f.control.state.id,'another');
+});
+
+test('cannot dispatch an online compact action after switching to offline browsing',async()=>{
+ const f=fixture();
+ f.context.window.BridgeOfflineReads={active:()=>true};
+ assert.equal(await f.control.options.onCompact(),false);
+ assert.deepEqual(f.calls,[]);
 });

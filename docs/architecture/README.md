@@ -6,35 +6,36 @@
 
 | 필요 | 먼저 보기 | 함께 변경할 부분을 확인할 때 |
 | --- | --- | --- |
-| Windows 클라이언트 설치 경로, 프로세스, 시작·종료 | `bridge/platforms/windows/` | `bridge/clients/discovery.py`、`desktop_app.py`、`lifecycle.py` |
-| Codex 페이지의 APP·CLI·WSL 연결과 Magpie | `bridge/features/endpoints/`、`bridge/clients/manager.py`、`bridge/platforms/windows/wsl.py` | `web/features/clients/client-navigation.js`、[사용 안내](../wsl-codex.md)、[검증 기록](windows-wsl-validation.md) |
-| macOS 화면 보호기, 손쉬운 사용, Claude 네이티브 보조 프로그램 | `bridge/platforms/macos/claude.py`、`claude-helper.swift` | `bridge/clients/claude/setup.py` |
-| Ubuntu 설치 검색, 데스크톱 실행, IPC | `bridge/platforms/linux/`、`platforms/posix/` | [Linux 안내](../linux.md) |
-| 로컬 Linux Codex의 권한 기능과 보조 채팅 권한 확인 | `bridge/features/sessions/linux_permissions.py`、`linux_side_chat.py` | `bridge/clients/codex/catalog.py`、`web/features/chat/permissions.js` |
-| 특정 클라이언트의 메시지, 권한, 모델, 계정 | `bridge/clients/codex/`、`claude/`、`deepseek/` | `bridge/clients/manager.py`, 해당 웹 기능 모듈 |
-| 로그인, 페어링, 신뢰하는 휴대폰 | `bridge/features/auth/` | `bridge/api/httpd.py`, `mobile/`의 네이티브 영구 저장 |
-| Codex 계정 전환, API, 사용 한도, 모델 목록 | `bridge/features/accounts/` | `bridge/clients/desktop_app.py`, `web/features/accounts/` |
-| 로컬 CLI 연결의 저장·선택·확인 | `bridge/features/accounts/cli_access.py`、`cli_sync.py` | `bridge/clients/claude/cli_session.py`, `web/features/accounts/cli-access.js` |
-| CLI 네이티브 연결과 SSH 검색 | `bridge/clients/codex/app_server.py`、`cli_session.py`、`remote.py` | `features/sessions/store.py`、`app/service.py`; [연결 경계](../codex-cli.md) |
-| 대화 기록, 승인, Plan·Goal, 보조 채팅 | `bridge/features/sessions/` | `bridge/app/service.py`, `web/features/chat/` |
-| 연결별 새 프로젝트 생성, 디렉터리 탐색·등록 | `bridge/features/sessions/create.py`、`projects.py`、`bridge/clients/manager.py` | `web/shared/project-picker.js`、[새 프로젝트 채팅](../project-chats.md) |
-| 새 채팅의 모델·추론 강도와 같은 계정의 캐시 | `bridge/features/sessions/creation_models.py`、`bridge/features/accounts/models.py` | `web/shared/creation-model-picker.js`; 네이티브 첫 입력의 설정은 각 클라이언트 어댑터에서 처리 |
-| 공통 대화 메뉴, 네이티브 이름 변경·프로젝트, Bridge 표시 분류 | `web/features/chat/session-menu.js`、`bridge/features/sessions/organization.py`、`display_metadata.py` | `app/service.py`、`features/endpoints/wsl.py`; `sessions/store.py`는 네이티브 프로젝트 소속을 조회 |
-| 파일, 이미지, 업로드·다운로드, Git | `bridge/features/workspace/` | `web/features/workspace/`、`web/shared/image-viewer.js` |
-| 소스 강조 표시, PDF·HTML 미리보기·전체 화면, 디렉터리로 돌아가기 | `web/features/workspace/` | `bridge/api/html_preview.py`、`httpd.py`, 모바일 네이티브 탐색; [모듈 규칙](../../web/README.md#파일-읽기-모듈) |
-| 채팅·Markdown 파일의 Mermaid 다이어그램, 소스, 전체 화면 | `web/shared/mermaid-*.js`、`markdown.js` | `bridge/api/mermaid_render.py`, 중계와 iOS 하위 페이지 탐색; [모듈 규칙](../../web/README.md#mermaid-preview) |
-| Codex 채팅 내 visualize 대화형 차트 | `web/shared/visualize*`、`bridge/features/workspace/visualize.py` | `bridge/api/visualize.py`、`app/service.py`, 중계와 Android·iOS 미리보기 탐색 |
-| Claude 사용 한도의 수동 조회와 성공한 조회의 스냅샷 | `bridge/clients/claude/accounts.py` | `web/features/accounts/client-accounts.js`; [결정과 경계](../../.agents/notes/implemented/bug-fix/2026-10-12-keychain-access-and-manual-quota.md) |
-| 터미널 세션과 명령 | `bridge/features/terminals/manager.py` | `bridge/platforms/windows/terminal.py`、`posix/terminal.py` |
-| 알림, 백그라운드 확인, 이벤트 커서 | `bridge/features/notifications/` | `desktop/features/notifications/`, `mobile/android/`、`mobile/ios/` |
-| LAN, 도메인, SSH, Tailscale, 중계 연결 | `bridge/features/network/` | `desktop/features/connections/`, 독립 서비스 `relay/` |
-| 게이트웨이 또는 Codex 업데이트 | `bridge/features/updates/` | `desktop/features/updates/`, 서명·빌드 스크립트 |
-| 공통 채팅 기능과 앱 전환 | `web/features/chat/`、`web/features/clients/` | `web/shell/` |
-| 좁은 화면, 가로 화면, 넓은 화면의 분할 배치 | `web/layouts/` | 워크벤치 자체의 탭·초안 상태는 `web/features/workspace/`에서 관리 |
-| 브라우저와 모바일 앱의 차이 | `web/hosts/` | `mobile/shared/web/`의 공통 주입 스크립트 |
-| Android 네이티브 메뉴, 뒤로 가기, 다운로드, 알림 | `mobile/android/` | 선택적 푸시 셸 `mobile/android-push/` |
-| iOS 네이티브 메뉴, 탐색, 다운로드, 알림 | `mobile/ios/` | Xcode의 Sources·Resources와 `WebScripts.swift` |
-| 데스크톱 게이트웨이 페이지와 모듈 배치 | `desktop/shell/`、`desktop/features/` | `desktop/index.html`、`main.cjs`、`preload.cjs` |
+| Windows 客户端安装路径、进程、启动和退出 | `bridge/platforms/windows/` | `bridge/clients/discovery.py`、`desktop_app.py`、`lifecycle.py` |
+| Codex 页内 APP / CLI / WSL 接入与 Magpie | `bridge/features/endpoints/`、`bridge/clients/manager.py`、`bridge/platforms/windows/wsl.py` | `web/features/clients/client-navigation.js`、[使用说明](../wsl-codex.md)、[验证记录](windows-wsl-validation.md) |
+| macOS 屏保、辅助功能、Claude 原生助手 | `bridge/platforms/macos/claude.py`、`claude-helper.swift` | `bridge/clients/claude/setup.py` |
+| Ubuntu 安装发现、桌面启动和 IPC | `bridge/platforms/linux/`、`platforms/posix/` | [Linux 说明](../linux.md) |
+| 本机 Linux Codex 权限能力、侧边聊天权限确认 | `bridge/features/sessions/linux_permissions.py`、`linux_side_chat.py` | `bridge/clients/codex/catalog.py`、`web/features/chat/permissions.js` |
+| 某个客户端的消息、权限、模型、账号 | `bridge/clients/codex/`、`claude/`、`deepseek/` | `bridge/clients/manager.py`，对应 Web 功能模块 |
+| 登录、配对、可信手机 | `bridge/features/auth/` | `bridge/api/httpd.py`，`mobile/` 的原生持久化 |
+| Codex 账号切换、API、额度、模型列表 | `bridge/features/accounts/` | `bridge/clients/desktop_app.py`，`web/features/accounts/` |
+| 本机 CLI 接入保存、选择与核验 | `bridge/features/accounts/cli_access.py`、`cli_sync.py` | `bridge/clients/claude/cli_session.py`，`web/features/accounts/cli-access.js` |
+| CLI 原生接入与 SSH 发现 | `bridge/clients/codex/app_server.py`、`cli_session.py`、`remote.py` | `features/sessions/store.py`、`app/service.py`；[接入边界](../codex-cli.md) |
+| 会话历史、审批、计划/目标、侧边聊天 | `bridge/features/sessions/` | `bridge/app/service.py`，`web/features/chat/` |
+| 各接入的新建项目、目录浏览与登记 | `bridge/features/sessions/create.py`、`projects.py`、`bridge/clients/manager.py` | `web/shared/project-picker.js`、[新建项目聊天](../project-chats.md) |
+| 新建聊天的模型、思考强度与同账号缓存 | `bridge/features/sessions/creation_models.py`、`bridge/features/accounts/models.py` | `web/shared/creation-model-picker.js`；原生首条输入配置仍归各客户端适配器 |
+| 共用会话菜单、原生改名与项目、Bridge 显示分类 | `web/features/chat/session-menu.js`、`bridge/features/sessions/organization.py`、`display_metadata.py` | `app/service.py`、`features/endpoints/wsl.py`；`sessions/store.py` 读取原生项目归属 |
+| 文件、图片、上传下载、Git | `bridge/features/workspace/` | `web/features/workspace/`、`web/shared/image-viewer.js` |
+| 源码高亮、PDF/HTML 预览与全屏、目录返回 | `web/features/workspace/` | `bridge/api/html_preview.py`、`httpd.py`、原生手机导航；[模块约定](../../web/README.md#文件阅读模块) |
+| 聊天与 Markdown 文件中的 Mermaid 图表、源码和全屏 | `web/shared/mermaid-*.js`、`markdown.js` | `bridge/api/mermaid_render.py`、中继与 iOS 子页面导航；[模块约定](../../web/README.md#mermaid-preview) |
+| Codex 聊天内 visualize 交互图表 | `web/shared/visualize*`、`bridge/features/workspace/visualize.py` | `bridge/api/visualize.py`、`app/service.py`、中继及 Android/iOS 预览导航 |
+| Claude 手动额度与成功查询快照 | `bridge/clients/claude/accounts.py` | `web/features/accounts/client-accounts.js`；[决定与边界](../../.agents/notes/implemented/bug-fix/2026-10-12-keychain-access-and-manual-quota.md) |
+| 终端会话与命令 | `bridge/features/terminals/manager.py` | `bridge/platforms/windows/terminal.py`、`posix/terminal.py` |
+| 通知、后台巡检、事件游标 | `bridge/features/notifications/` | `desktop/features/notifications/`，`mobile/android/`、`mobile/ios/` |
+| 局域网、域名、SSH、Tailscale、中继连接 | `bridge/features/network/` | `desktop/features/connections/`，独立服务 `relay/` |
+| 网关更新或 Codex 更新 | `bridge/features/updates/` | `desktop/features/updates/`、签名与构建脚本 |
+| 共享聊天功能、应用切换 | `web/features/chat/`、`web/features/clients/` | `web/shell/` |
+| 窄屏、横屏、宽屏分屏 | `web/layouts/` | 工作台自身标签/草稿状态仍归 `web/features/workspace/` |
+| 浏览器与手机 App 的差别 | `web/hosts/` | `mobile/shared/web/` 共同注入脚本 |
+| Android 原生菜单、返回、下载、通知 | `mobile/android/` | 可选推送壳 `mobile/android-push/` |
+| iOS 原生菜单、导航、下载、通知 | `mobile/ios/` | Xcode 的 Sources/Resources 与 `WebScripts.swift` |
+| HarmonyOS 实验客户端、离线归档与历史传输 | `mobile/harmony/` | `scripts/prepare-harmony.py`、`mobile/shared/web/`；[能力与验证边界](../../mobile/harmony/README.md) |
+| 桌面网关页面与模块排布 | `desktop/shell/`、`desktop/features/` | `desktop/index.html`、`main.cjs`、`preload.cjs` |
 
 ## 목차 및 책임
 

@@ -51,7 +51,10 @@
   const open=text('button','작업 공간 열기 ↗','primary');open.type='button';open.dataset.openWorkbench='';hero.querySelector('.actions').prepend(open);$('start').classList.remove('primary');
   const overview=document.querySelector('[data-panel="overview"]');overview.querySelector('[data-jump="accounts"]').remove();
   const addresses=$('addresses');addresses.classList.add('address-summary');const entrances=document.createElement('article');entrances.className='entrances';addresses.previousElementSibling.before(entrances);entrances.append(addresses.previousElementSibling,addresses,$('quick-tunnel-state'),$('quick-setup'));
-  const footer=document.createElement('div');footer.className='entrance-footer';const network=text('button','네트워크 액세스 관리 →');network.type='button';network.dataset.jump='network';footer.append(network);entrances.append(footer);
+  const footer=document.createElement('div');footer.className='entrance-footer';const network=text('button','管理网络访问 →');network.type='button';network.dataset.jump='network';footer.append(network);entrances.append(footer);
+  const transfer=document.createElement('article');transfer.id='local-data-transfer';
+  transfer.append(text('h2','本地数据传输'),text('p','选择会话，将完整历史保存到手机。','hint'));
+  const transferEntries=document.createElement('div');transferEntries.id='local-transfer-entries';transfer.append(transferEntries);overview.append(transfer);
   let state;
   document.querySelectorAll('[data-open-workbench]').forEach(b=>b.onclick=()=>{const url=state?.urls?.find(url=>url.startsWith('https:'))||state?.urls?.[0];if(url)window.bridgeDesktop.open(url);});
   window.GatewayLayout={selectClient,hasClient,clientPage,forgetClient,tab(name,{section='general'}={}){description.dataset.i18n=descriptions[name];description.textContent=t(descriptions[name]);back.hidden=name!=='accounts'||!client;maintenanceTabs.hidden=name!=='advanced';if(name==='advanced')maintenanceTab(['updates','logs'].includes(section)?section:'general');},update(value,{starting=false,stopping=false}={}){state=value;document.querySelectorAll('[data-gateway-status]').forEach(n=>n.textContent=t(stopping?'게이트웨이 중지 중':starting?'게이트웨이 시작 중':value.runtime.running?'게이트웨이 실행 중':'게이트웨이 중지됨'));document.querySelectorAll('[data-open-workbench]').forEach(b=>b.disabled=!value.runtime.running||!value.urls?.length);}};

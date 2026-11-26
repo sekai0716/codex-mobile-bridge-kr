@@ -21,7 +21,7 @@
 
 # Codex Mobile Bridge · 다중 클라이언트 원격 워크벤치
 
-> **v2.2.2-preview.3：** [预览版下载](https://github.com/try2love/codex-mobile-bridge/releases/tag/v2.2.2-preview.3) · [更新说明](RELEASE_NOTES.md)。适配新版 Codex 原生连接，新增完整历史版本选择、安装包下载缓存管理，改善版本切换配置恢复与 Windows 配置权限；首次正常准备可能需要重启 Codex 一次。preview.1 的 Mac/Windows 用户及 preview.2 用户可检查更新，Linux preview.1 需手动安装；稳定版仍为 [v2.2.1](https://github.com/try2love/codex-mobile-bridge/releases/tag/v2.2.1)。
+> **v2.2.2-preview.4：** [预览版下载](https://github.com/try2love/codex-mobile-bridge/releases/tag/v2.2.2-preview.4) · [更新说明](RELEASE_NOTES.md)。新增完整历史断点传输、离线阅读与待发消息，改进 Codex 原生连接、额度、文件及 Git 管理。建议同时更新网关和手机 App；使用新版凭据格式的 macOS 配置回退旧版前须恢复兼容凭据。稳定版仍为 [v2.2.1](https://github.com/try2love/codex-mobile-bridge/releases/tag/v2.2.1)。
 
 > **v2.2.1:** [업스트림 정식 버전](https://github.com/try2love/codex-mobile-bridge/releases/tag/v2.2.1) · [릴리스 노트](RELEASE_NOTES.md). 최신 Codex App의 네이티브 연결을 사용하려면 업데이트를 권장합니다. Antigravity와 채팅 내 대화형 차트를 추가하고 긴 대화·모델 캐시를 개선했습니다.
 
@@ -915,6 +915,13 @@ PY
 남은 사용자 작업: [구체적인 단계 / 없음. 실제 휴대폰 미검증 여부도 명시]
 ```
 
+## 额度恢复后自动继续与通用额度显示
+
+主页新增「额度恢复后自动继续」开关，默认关闭，手机 App、网页与桌面网关共用同一设置。开启后覆盖本机默认 Codex Desktop 的全部项目，识别明确的原生额度中断、确认当前个人额度可用后，继续普通任务或原生目标；错过零额度轮询也能触发，发送前临时故障会重试。已完成、手动停止、暂停、取消或归档的任务不会自动启动；手动停止的排除记录跨重启保留。
+
+聊天模型按钮旁显示紧凑额度环；模型设置和账号页复用可展开的额度池，查看各窗口的剩余比例、恢复时间和数据更新时间，详见[通用额度展示](docs/quota-display.md)。电脑、Codex App 与网关需持续运行。自动继续当前不覆盖 CLI、SSH、WSL、独立配置及其他客户端；完整条件、验证范围与限制见[使用说明](docs/quota-continuation.md)。
+
+## 开发与测试
 
 ## 개발 및 테스트
 
@@ -934,7 +941,9 @@ python3 -B -m unittest discover -s tests -v
 
 ## 감사의 말
 
-[LINUX DO](https://linux.do/) 커뮤니티와 회원 여러분의 지원에 감사드립니다.
+感谢 [@a32556376](https://github.com/a32556376) 的 [PR #256](https://github.com/try2love/codex-mobile-bridge/pull/256) 额度恢复继续方案、[@windowmmk](https://github.com/windowmmk) 的 [PR #257](https://github.com/try2love/codex-mobile-bridge/pull/257) 额度展示与 [PR #250](https://github.com/try2love/codex-mobile-bridge/pull/250) 原生发现改进，以及 [@Aplier](https://github.com/Aplier) 的 [PR #245](https://github.com/try2love/codex-mobile-bridge/pull/245)、[#246](https://github.com/try2love/codex-mobile-bridge/pull/246)、[#247](https://github.com/try2love/codex-mobile-bridge/pull/247) Antigravity 改进和 [PR #248](https://github.com/try2love/codex-mobile-bridge/pull/248) HarmonyOS 实验客户端。采纳范围与后续适配见 [Preview 4 更新说明](RELEASE_NOTES.md)，相关提交保留原作者贡献署名。
+
+感谢 [LINUX DO](https://linux.do/) 社区及各位佬友的支持。
 
 感谢 [@heiqiu47](https://github.com/heiqiu47) 的 [PR #201](https://github.com/try2love/codex-mobile-bridge/pull/201) 输入区定制、[@mc373906408](https://github.com/mc373906408) 的 [PR #182](https://github.com/try2love/codex-mobile-bridge/pull/182) 明暗图标、[@hmho000](https://github.com/hmho000) 的 [PR #200](https://github.com/try2love/codex-mobile-bridge/pull/200) 启动修复，以及 [@windowmmk](https://github.com/windowmmk) 的 Antigravity、SSH、文件与消息管理改进。各项关联与采纳范围见 [preview.2 更新说明](RELEASE_NOTES.md)。原作者贡献与后续修订分别保留。
 

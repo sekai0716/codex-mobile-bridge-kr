@@ -4,7 +4,13 @@
 
 이 한국어 포크는 원본의 LAN HTTP·HTTPS 접속을 유지합니다. 외부 인터넷 접속에는 HTTPS를 사용합니다. 아래 과거 릴리스 설명과 원본 다운로드 링크는 업스트림의 배포 이력이며, 이 포크의 한국어·보안 변경이 포함된 설치 파일을 뜻하지 않습니다.
 
-**[v2.2.1 릴리스 페이지](https://github.com/try2love/codex-mobile-bridge/releases/tag/v2.2.1)** · [전체 업데이트 지침](../RELEASE_NOTES.md) · [데스크톱 클라이언트 액세스](../docs/deepseek-harness.md)
+## v2.2.2-preview.4
+
+[Preview 4 下载](https://github.com/try2love/codex-mobile-bridge/releases/tag/v2.2.2-preview.4)支持完整历史断点传输、离线正文与过程阅读、离线草稿和待发消息。建议网关和手机一起更新。Android 版本为 **2.2.2-preview.4**、build **92**，沿用 v2.2.1 与此前 2.2.2 预览版的应用标识和持久签名，覆盖安装保留连接与草稿；iOS marketing version 为 **2.2.2**、build **92**，使用自己的原签名身份覆盖安装。请勿先卸载。HarmonyOS 仍为实验源码，未完成 HAP 与真机验收。
+
+[Download Preview 4](https://github.com/try2love/codex-mobile-bridge/releases/tag/v2.2.2-preview.4) for resumable full-history transfer, offline messages/processes, drafts and queued messages. Update the gateway and mobile app together. Android **2.2.2-preview.4/build 92** retains the application and signing identities used by v2.2.1 and previous 2.2.2 previews. iOS uses marketing version **2.2.2/build 92** and requires your existing signing identity. Install over the existing app to preserve connections and drafts. HarmonyOS remains experimental source without HAP or physical-device acceptance.
+
+## v2.2.1 安装 / Installation
 
 ## v2.2.1 설치하다 / Installation
 
@@ -237,4 +243,8 @@ iOS 빌드 항목 `scripts/build-mobile-ios.py` 서명되지 않은 생성 IPA �
 
 선택 과목 APNs/FCM 액세스를 위해 만나요 [푸시 개발 지침](push/README.md)。평범한 APK 포함하지 않음 Firebase SDK；자체 푸시 서비스 및 서명이 구성되지 않은 경우 소스 코드 기능은 원격 푸시 가용성과 동일하지 않습니다.。iOS 원격 알림 이미지 작성자: BridgeNotifications 확장 처리를 함께 빌드하고 서명해야 합니다. 타사 라이선스에 대해서는 다음을 참조하세요. [NOTICE.md](NOTICE.md)。
 
-휴대폰 App 테마는 전화 설정과 채팅 모양 및 디스플레이 간에 동기화되며 시스템, 밝음 또는 어두움을 따르는 옵션이 있습니다. PC 연결 페이지, 목록, 채팅 및 설정에 동일한 선택이 사용됩니다. 전환 시 현재 채팅 및 초안을 유지하고 다른 디스플레이 환경설정은 변경하지 않고 유지합니다.。
+手机 App 的主题在「手机设置」和聊天「外观与显示」之间同步，可选择跟随系统、浅色或深色；电脑连接页、列表、聊天和设置使用同一选择。切换时保留当前聊天和草稿，其他显示偏好不变。
+
+## HarmonyOS 实验工程
+
+[HarmonyOS 客户端](harmony/README.md)提供独立的单入口网页壳源码。当前未完成 DevEco 构建与真机验收，支持范围和签名配置见该目录说明。

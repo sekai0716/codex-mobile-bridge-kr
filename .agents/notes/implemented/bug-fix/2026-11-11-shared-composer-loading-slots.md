@@ -36,5 +36,7 @@ Status: implemented
 
 ## 기존 기록 감사
 
-- [공유 계정 편집기 및 입력 영역 상태](../feature/2026-11-04-shared-account-editor-and-zcode-readiness.md)：부분적으로 중복됨; 표시 및 쓰기 권한 분리, 초안 및 교차 스와이프 제약 조건을 유지하면서 이 레코드는 전체 슬롯을 표시 메타데이터 없이 공유 로드 경로로 확장하고 전송 행 및 열 번호를 수정합니다.。
-- [Antigravity 기본 액세스](../feature/2026-11-10-antigravity-native-integration.md)：부분적 중복; 기본 프로토콜과 실제 기능은 변경되지 않고 그대로 유지되며 전체 로딩 구조는 공유 구성 요소에 의해 유지됩니다.。
+- [共享账号编辑器与输入区状态](../feature/2026-11-04-shared-account-editor-and-zcode-readiness.md)：部分重叠；保留其展示与写权限分离、草稿和横滑约束，本记录把完整槽位扩展到没有展示元数据的共享加载路径，并修复发送行列号。
+- [Antigravity 原生接入](../feature/2026-11-10-antigravity-native-integration.md)：部分重叠；原生协议与真实能力不变，完整加载结构由共享组件统一承担。
+
+离线时的草稿、工具栏和本地待发消息见[设备离线草稿与待发消息](../feature/2026-11-25-offline-composer-outbox.md)。
