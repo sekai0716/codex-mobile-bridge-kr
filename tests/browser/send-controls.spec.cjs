@@ -1,5 +1,7 @@
 'use strict';
 const {test,expect}=require('@playwright/test');
+const {readFileSync}=require('node:fs');
+const path=require('node:path');
 
 // 실제 페이지와 전송 콜백을 사용하되 모든 채팅 읽기·쓰기는 메모리에서 끝낸다.
 async function prepare(page,initialRows=[]){
@@ -898,6 +900,27 @@ test('settings keep translation keys and edits when returning from Chinese to Ko
   await page.locator('#appearance-dialog .picker-head [data-close=appearance-dialog]').click();
   await expect(page.locator('#message')).toHaveValue('언어를 바꿔도 남길 초안');
   await page.evaluate(()=>document.getElementById('appearance-dialog').showModal());await expect(title).toHaveText('설정');
+});
+
+test('native connection controls follow all three languages without changing addresses',async({page})=>{
+  await prepare(page);
+  await page.evaluate(()=>{
+    window.prompt=(key)=>key.startsWith('codexbridge-channels:')
+      ?JSON.stringify({rows:[{url:'https://saved.example.test',ms:5}],mode:'auto',current:'https://saved.example.test'})
+      :null;
+  });
+  await page.evaluate(readFileSync(path.join(__dirname,'../../mobile/shared/web/mobile-ui.js'),'utf8'));
+  await page.evaluate(()=>{
+    const dialog=document.createElement('dialog');dialog.id='fixture-channel-picker';
+    document.body.append(dialog);dialog.showModal();window.BridgeMobileChannels.mount(dialog);
+  });
+  const picker=page.locator('#fixture-channel-picker');
+  for(const [language,heading,automatic] of [['zh','连接信道','自动切换'],['ko','연결 경로','자동 전환'],['en','Connection channels','Automatic']]){
+    await page.evaluate(value=>BridgeI18n.setLanguage(value),language);
+    await expect(picker.locator('h3 span')).toHaveText(heading);
+    await expect(picker.getByRole('button',{name:automatic,exact:true})).toHaveAttribute('aria-pressed','true');
+    await expect(picker.locator('.channel-option')).toContainText('https://saved.example.test');
+  }
 });
 
 test('Fast lightning toggles next to context without changing model, effort or drafts',async({page},testInfo)=>{

@@ -50,3 +50,35 @@ test('desktop shell follows system colors without losing settings, controls or r
   await expect(page.locator('#username')).toHaveValue('unsaved-theme-draft');
   await expect(page.locator('#theme-dialog')).toBeVisible();
 });
+
+
+test('credential migration notice stays readable and the action remains reachable at narrow widths',async({page,baseURL},info)=>{
+  await page.goto('/__fixture_health');await page.setContent(shell());
+  for(const [i,file] of files.entries()){
+    const url=baseURL+'/__fixture_migration_style_'+i+'.css';
+    await page.route(url,route=>route.fulfill({path:path.join(root,file),contentType:'text/css'}));await page.addStyleTag({url});
+  }
+  for(const file of require('../../web/assets.json')['/i18n.js']){
+    const url=baseURL+'/__fixture_migration_'+path.basename(file);
+    await page.route(url,route=>route.fulfill({path:path.join(root,'web',file),contentType:'application/javascript'}));
+    await page.addScriptTag({url});
+  }
+  for(const [language,buttonLabel] of [['zh','一键迁移凭据'],['en','Migrate credentials'],['ko','자격 증명 이전']])for(const theme of ['light','dark']){
+    await page.emulateMedia({colorScheme:theme});
+    await page.evaluate(language=>{
+      BridgeI18n.setLanguage(language);
+      const notice=document.getElementById('credential-migration');notice.hidden=false;
+      document.getElementById('credential-migration-text').textContent=BridgeI18n.t('部分连接仍使用旧凭据。迁移后可继续使用，无需重新配对。');
+      document.getElementById('credential-migration-state').textContent=BridgeI18n.t('点击后读取旧钥匙串并保存到当前网关，原凭据会保留。');
+      document.getElementById('migrate-all-credentials').textContent=BridgeI18n.t('一键迁移凭据');
+    },language);
+    await expect(page.locator('#migrate-all-credentials')).toBeVisible();
+    await expect(page.locator('#migrate-all-credentials')).toHaveText(buttonLabel);
+    const layout=await page.locator('#credential-migration').evaluate(notice=>{
+      const button=notice.querySelector('button').getBoundingClientRect(),box=notice.getBoundingClientRect();
+      return {overflow:notice.scrollWidth>notice.clientWidth,buttonInside:button.left>=box.left&&button.right<=box.right&&button.bottom<=box.bottom};
+    });
+    expect(layout).toEqual({overflow:false,buttonInside:true});
+    await page.screenshot({path:info.outputPath('migration-'+language+'-'+theme+'.png')});
+  }
+});

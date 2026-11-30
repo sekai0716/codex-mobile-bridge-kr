@@ -17,11 +17,11 @@
   <a href="https://github.com/try2love/codex-mobile-bridge/releases"><img alt="Windows downloads" src="https://img.shields.io/endpoint?url=https%3A%2F%2Ftry2love.github.io%2Fcodex-mobile-bridge%2Fdownloads%2Fwindows.json&amp;style=flat"></a>
 </p>
 
-<p align="center"><sub>다운로드 수는 공개된 정식·미리보기 릴리스의 설치 파일을 플랫폼별로 집계한 값입니다. iOS는 소스 패키지와 IPA를 포함하고 업데이트 메타데이터·체크섬 파일은 제외합니다. 반복 다운로드와 업데이터의 다운로드도 포함하므로 사용자 수나 설치 수를 뜻하지 않습니다. 매일 갱신합니다.</sub></p>
+<p align="center"><sub>다운로드 수는 공개된 정식·미리보기 릴리스의 설치 파일을 플랫폼별로 집계한 값입니다. iOS는 소스 패키지와 IPA를 포함합니다. 반복 다운로드와 자동 업데이트도 집계하며, 업데이트 메타데이터와 체크섬 파일은 제외합니다. 매일 갱신합니다.</sub></p>
 
 # Codex Mobile Bridge · 다중 클라이언트 원격 워크벤치
 
-> **v2.2.2-preview.4：** [预览版下载](https://github.com/try2love/codex-mobile-bridge/releases/tag/v2.2.2-preview.4) · [更新说明](RELEASE_NOTES.md)。新增完整历史断点传输、离线阅读与待发消息，改进 Codex 原生连接、额度、文件及 Git 管理。建议同时更新网关和手机 App；使用新版凭据格式的 macOS 配置回退旧版前须恢复兼容凭据。稳定版仍为 [v2.2.1](https://github.com/try2love/codex-mobile-bridge/releases/tag/v2.2.1)。
+> **v2.2.2 정식 버전**은 최신 Codex 앱의 네이티브 연결과 전체 대화 기록 다운로드, 오프라인 읽기와 대기 메시지를 지원합니다. Antigravity 연동, 게이트웨이 버전 관리, 기존 자격 증명 이전을 개선했습니다. 기존 연결과 초안을 유지하려면 덮어써서 설치하세요. [원본 릴리스](https://github.com/try2love/codex-mobile-bridge/releases/tag/v2.2.2) · [릴리스 노트](RELEASE_NOTES.md)
 
 > **v2.2.1:** [업스트림 정식 버전](https://github.com/try2love/codex-mobile-bridge/releases/tag/v2.2.1) · [릴리스 노트](RELEASE_NOTES.md). 최신 Codex App의 네이티브 연결을 사용하려면 업데이트를 권장합니다. Antigravity와 채팅 내 대화형 차트를 추가하고 긴 대화·모델 캐시를 개선했습니다.
 
@@ -941,7 +941,7 @@ python3 -B -m unittest discover -s tests -v
 
 ## 감사의 말
 
-感谢 [@a32556376](https://github.com/a32556376) 的 [PR #256](https://github.com/try2love/codex-mobile-bridge/pull/256) 额度恢复继续方案、[@windowmmk](https://github.com/windowmmk) 的 [PR #257](https://github.com/try2love/codex-mobile-bridge/pull/257) 额度展示与 [PR #250](https://github.com/try2love/codex-mobile-bridge/pull/250) 原生发现改进，以及 [@Aplier](https://github.com/Aplier) 的 [PR #245](https://github.com/try2love/codex-mobile-bridge/pull/245)、[#246](https://github.com/try2love/codex-mobile-bridge/pull/246)、[#247](https://github.com/try2love/codex-mobile-bridge/pull/247) Antigravity 改进和 [PR #248](https://github.com/try2love/codex-mobile-bridge/pull/248) HarmonyOS 实验客户端。采纳范围与后续适配见 [Preview 4 更新说明](RELEASE_NOTES.md)，相关提交保留原作者贡献署名。
+感谢 [@a32556376](https://github.com/a32556376) 的 [PR #256](https://github.com/try2love/codex-mobile-bridge/pull/256) 额度恢复继续方案、[@windowmmk](https://github.com/windowmmk) 的 [PR #257](https://github.com/try2love/codex-mobile-bridge/pull/257) 额度展示与 [PR #250](https://github.com/try2love/codex-mobile-bridge/pull/250) 原生发现改进，以及 [@ufomaker](https://github.com/ufomaker) 的 [PR #245](https://github.com/try2love/codex-mobile-bridge/pull/245)、[#246](https://github.com/try2love/codex-mobile-bridge/pull/246)、[#247](https://github.com/try2love/codex-mobile-bridge/pull/247) Antigravity 改进和 [PR #248](https://github.com/try2love/codex-mobile-bridge/pull/248) HarmonyOS 实验客户端。采纳范围与后续适配见 [v2.2.2 更新说明](RELEASE_NOTES.md)，相关提交保留原作者贡献署名。
 
 感谢 [LINUX DO](https://linux.do/) 社区及各位佬友的支持。
 

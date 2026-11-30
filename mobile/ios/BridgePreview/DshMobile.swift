@@ -36,7 +36,7 @@ final class DshMobileController: UIViewController, WKNavigationDelegate, WKUIDel
         navigationItem.leftBarButtonItem = UIBarButtonItem(image: UIImage(systemName: "desktopcomputer"), style: .plain, target: self, action: #selector(close))
         navigationItem.leftBarButtonItem?.accessibilityLabel = MobileStrings.text("내 컴퓨터")
         navigationItem.rightBarButtonItem = UIBarButtonItem(barButtonSystemItem: .refresh, target: self, action: #selector(refresh))
-        navigationItem.rightBarButtonItem?.accessibilityLabel = MobileStrings.text("새로 고치다")
+        navigationItem.rightBarButtonItem?.accessibilityLabel = MobileStrings.text("페이지 새로고침")
         let config = WKWebViewConfiguration(); config.websiteDataStore = .nonPersistent()
         web = WKWebView(frame: .zero, configuration: config); web.navigationDelegate = self; web.uiDelegate = self; web.allowsBackForwardNavigationGestures = true
         web.translatesAutoresizingMaskIntoConstraints = false; view.addSubview(web)

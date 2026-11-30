@@ -19,7 +19,7 @@
     const element = node('button', text); element.type = 'button';
     element.onclick = async event => {
       try { await action(event); }
-      catch (error) { status.textContent = error.message; panel.hidden = false; }
+      catch (error) { status.textContent = label(error.message); panel.hidden = false; }
     };
     return element;
   };
@@ -71,7 +71,7 @@
     if(sample?.task!==task||task.state!=='running')sample={task,time:now,bytes:task.downloadedBytes||0,speed:0};
     else if(now-sample.time>=500){sample.speed=Math.max(0,(task.downloadedBytes-sample.bytes)*1000/(now-sample.time));sample.time=now;sample.bytes=task.downloadedBytes;}
     rate.textContent=task.state==='running'?size(sample.speed)+'/s':'';
-    remaining.textContent=failed?task.error||'':preparing?label('准备期间可以返回聊天，完成后在这里继续'):ready?label('已准备就绪，查看下载量后开始传输'):finished?label('已保存到手机'):label('待处理')+' '+size(Math.max(0,total-done));
+    remaining.textContent=failed?label(task.error||''):preparing?label('准备期间可以返回聊天，完成后在这里继续'):ready?label('已准备就绪，查看下载量后开始传输'):finished?label('已保存到手机'):label('待处理')+' '+size(Math.max(0,total-done));
     if(task.clearedItems)remaining.textContent+=' · '+label('部分内容已手动清理');
     if(task.failedSessions)remaining.textContent+=' · '+label('部分会话读取失败');
     if(task.incompleteSessions?.length)remaining.textContent+=' · '+label('当前回合有未同步内容，稍后可补传');
@@ -127,11 +127,11 @@
             (page.summary?.currentTitle ? ' · ' + page.summary.currentTitle : '');
         });
         if (dialog.open) await confirm(prepared);
-      } catch (error) { feedback.textContent = error.message; }
+      } catch (error) { feedback.textContent = label(error.message); }
       finally { busy = false; next.disabled = !selected.size; selectAll.disabled = loading; }
     });
     next.className = 'primary'; next.disabled = true;
-    const retry = button('重试读取', () => load().catch(error => { feedback.textContent = error.message; retry.hidden = false; }));
+    const retry = button('重试读取', () => load().catch(error => { feedback.textContent = label(error.message); retry.hidden = false; }));
     retry.hidden = true;
     content.append(tabs, count, selectAll, list, retry); footer.append(next);
     function draw() {
@@ -188,7 +188,7 @@
         start.disabled = true;
         try {
           await controller.start(prepared, {allowMetered: !state.allowTransfer}); dialog.close();
-        } catch (error) { feedback.textContent = error.message; start.disabled = false; }
+        } catch (error) { feedback.textContent = label(error.message); start.disabled = false; }
       });
       start.className = 'primary';
       const back = button('调整选择', () => { dialog.close(); if(controller.task?.state==='ready')controller.task.state='selecting'; void choose([...selected], allSelected); });
@@ -206,7 +206,7 @@
       }else if(controller.task?.state==='ready'&&controller.task.prepared){
         await confirm(controller.task.prepared);
       }else await load();
-    }catch(error){feedback.textContent=error.message;retry.hidden=false;}
+    }catch(error){feedback.textContent=label(error.message);retry.hidden=false;}
   }
   async function connect(api, {open = false} = {}) {
     requested ||= open;

@@ -72,3 +72,17 @@ test('Git, attachment, account and connection messages use the selected language
   }
   assert.equal(translate("Error invoking remote method 'start': Error: 网关操作未完成",'ko-KR'),messages.at(-1)[1]);
 });
+
+test('history transfer errors and mobile connection controls switch languages without changing user paths',()=>{
+  const ui=loadLanguagePacks();
+  for(const [language,reason,channel] of [
+    ['ko','전송 파일 조각이 올바르지 않습니다.','연결 경로'],
+    ['en','Invalid transfer chunk.','Connection channels'],
+    ['zh','传输分段无效','连接信道'],
+  ]){
+    ui.setLanguage(language);
+    assert.equal(ui.t('传输分段无效'),reason);
+    assert.equal(ui.t('Connection channels'),channel);
+    assert.equal(ui.t('/work/连接信道.txt'),'/work/连接信道.txt');
+  }
+});

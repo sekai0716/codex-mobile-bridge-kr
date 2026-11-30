@@ -37,6 +37,9 @@ test('native connection route notices have Korean and English translations',()=>
     ko:'연결 경로를 전환했습니다.',
     zh:'已切换连接信道',
   });
+  assert.deepEqual(catalog.ios['信道暂不可达'],catalog.android['信道暂不可达']);
+  assert.deepEqual(catalog.android['已切换连接信道'],catalog.ios['已切换连接信道']);
+  assert.match(catalog.android['扫描电脑网关的登录二维码'].ko,/로그인 QR 코드/);
 });
 test('Android locale table executes saved and OS languages without changing unknown user text',t=>{
   const java=process.env.JAVA_HOME?path.join(process.env.JAVA_HOME,'bin','java'):'java',javac=process.env.JAVA_HOME?path.join(process.env.JAVA_HOME,'bin','javac'):'javac';

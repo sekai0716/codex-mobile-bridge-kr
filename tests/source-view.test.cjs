@@ -13,7 +13,8 @@ class Element {
   addEventListener() {}
 }
 const elements = [], events = new Map();
-const context = {window:{}, BridgeI18n:{language:()=> 'ko', t:text=>text}, AbortController, document:{createElement:tag=>{const element=new Element(tag);elements.push(element);return element;},createTextNode:text=>({textContent:text}),addEventListener:(name,fn)=>events.set(name,fn),querySelectorAll:selector=>elements.filter(element=>selector==='.wb-source-wrap'&&element.className==='wb-source-wrap')}};
+const i18n = require('../web/shared/i18n.js');
+const context = {window:{}, BridgeI18n:i18n, AbortController, document:{createElement:tag=>{const element=new Element(tag);elements.push(element);return element;},createTextNode:text=>({textContent:text}),addEventListener:(name,fn)=>events.set(name,fn),querySelectorAll:selector=>elements.filter(element=>selector==='.wb-source-wrap'&&element.className==='wb-source-wrap')}};
 vm.createContext(context);
 for (const file of ['web/vendor/prism/source-view.min.js', 'web/shared/code-syntax.js', 'web/features/workspace/source-view.js']) {
   vm.runInContext(fs.readFileSync(path.join(root, file), 'utf8'), context, {filename:file});
@@ -77,17 +78,19 @@ test('line numbers follow LF, CRLF and CR without normalizing source', () => {
 });
 
 test('wrap toggle preserves original line rows, highlighting and source text across CRLF tokens', () => {
+  i18n.setLanguage('ko');
   const original = '/* 여러 줄\r\n논평 */\r\nconst long = "' + 'x'.repeat(240) + '";\t// end\r\n';
   const view = sourceView.create({name:'sample.js', text:original}), toggle=view.children[0], {gutter,code}=parts(view);
-  assert.equal(toggle.textContent, '자동 줄 바꿈');assert.equal(view.dataset.wrap, 'false');
+  assert.equal(toggle.textContent, '자동 줄바꿈');assert.equal(view.dataset.wrap, 'false');
   assert.deepEqual(gutter.children.map(row=>row.style.gridRow), ['1','2','3','4']);
   assert.ok(tokens(code).some(node=>node.className?.includes('token comment')));
-  toggle.onclick();assert.equal(view.dataset.wrap, 'true');assert.equal(toggle.attributes['aria-pressed'], 'true');assert.equal(toggle.textContent, '원래 선 너비');
+  toggle.onclick();assert.equal(view.dataset.wrap, 'true');assert.equal(toggle.attributes['aria-pressed'], 'true');assert.equal(toggle.textContent, '원래 줄 너비');
   assert.equal(code.textContent, original);
   toggle.onclick();assert.equal(view.dataset.wrap, 'false');assert.equal(code.textContent, original);
-  context.BridgeI18n.language=()=> 'en';events.get('bridge-language')();assert.equal(toggle.textContent, 'Wrap lines');
+  i18n.setLanguage('zh');events.get('bridge-language')();assert.equal(toggle.textContent, '自动换行');
+  i18n.setLanguage('en');events.get('bridge-language')();assert.equal(toggle.textContent, 'Wrap lines');
   toggle.onclick();assert.equal(toggle.textContent, 'Original line width');assert.equal(code.textContent, original);
-  context.BridgeI18n.language=()=> 'ko';
+  i18n.setLanguage('ko');
 });
 
 test('a CRLF split across Prism tokens still creates one numbered source line', () => {

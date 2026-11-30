@@ -853,7 +853,7 @@ final class BridgeController: UIViewController, WKNavigationDelegate, WKUIDelega
             return "ok"
         }
         if let peer=pendingPeer {
-            if cmd=="failed:"+peer.nonce {rollbackPeer();routeNotice(MobileStrings.text("채널에 일시적으로 연결할 수 없습니다."));return "ok"}
+            if cmd=="failed:"+peer.nonce {rollbackPeer();routeNotice(MobileStrings.text("信道暂不可达"));return "ok"}
         }
         return nil
     }
@@ -876,7 +876,7 @@ final class BridgeController: UIViewController, WKNavigationDelegate, WKUIDelega
             guard !inspect,select else{return}
             if url==address,self.pageReady {view.evaluateJavaScript("window.BridgeChannelLink?.check()",completionHandler:nil)}
             if url != address,let requested=view.url ?? self.requestedRoute {self.moveChannel(address,d,to:url,requested:requested,view:view,failure:failure,current:current)}
-        },exhausted:{if notifyFailure{self.channelUnavailable()}else if forced != nil {self.routeNotice(MobileStrings.text("채널에 일시적으로 연결할 수 없습니다."))}},finished:{
+        },exhausted:{if notifyFailure{self.channelUnavailable()}else if forced != nil {self.routeNotice(MobileStrings.text("信道暂不可达"))}},finished:{
             if inspect,self.inspectionGeneration==screen {self.inspectionGeneration=nil;view.evaluateJavaScript("window.dispatchEvent(new Event('bridge-channel-sample'))",completionHandler:nil)}
         })
         return true
@@ -911,7 +911,7 @@ final class BridgeController: UIViewController, WKNavigationDelegate, WKUIDelega
             progress[next]=ms.map{"\($0) ms"} ?? "○";render()
             guard select else{return}
             if next==address{self.connect(url,address:address)}else{self.moveChannel(address,d,to:next,requested:url,view:nil,failure:false,current:current)}
-        },exhausted:{if targets.contains(address){self.connect(url,address:address)}else{self.routeNotice(MobileStrings.text("채널에 일시적으로 연결할 수 없습니다."))}})
+        },exhausted:{if targets.contains(address){self.connect(url,address:address)}else{self.routeNotice(MobileStrings.text("信道暂不可达"))}})
     }
     @discardableResult
     private func moveChannel(_ address:String,_ d:[String:Any],to next:String,requested:URL,view:WKWebView?,failure:Bool,current:@escaping ()->Bool)->Task<Void,Never>?{
@@ -955,7 +955,7 @@ final class BridgeController: UIViewController, WKNavigationDelegate, WKUIDelega
                 (retained != nil && retained?.name != root.name) || before.count>1 ||
                 before.contains(where:{!known.contains($0.value)}) || source.map({!known.contains($0.value)})==true {
                 if view==nil,addresses(address).contains(address) {connect(requested,address:address)}
-                routeNotice(MobileStrings.text("이 주소의 로그인 바인딩이 변경되었습니다. 다시 확인해 주세요."));return
+                routeNotice(MobileStrings.text("此地址的登录绑定已更改，请重新确认。"));return
             }
             let shared=URL(string:address)?.host==host && GatewayURL.cookiePath(address)==cookie.path
             let expectedSource=shared ? (cookieMatches(cookie,address:address) ? cookie:nil):source
@@ -998,7 +998,7 @@ final class BridgeController: UIViewController, WKNavigationDelegate, WKUIDelega
                 release()
                 OfflineArchive.queue.async { [offlineArchive] in try? offlineArchive.linkRoute(from: address, to: next) }
                 if view==nil || !pageReady {connect(url,address:next);arrivingVia=next}
-                else{origin=next;defaults.set(next,forKey:"active");routeNotice(MobileStrings.text("연결 채널이 전환됨")+" · "+next)}
+                else{origin=next;defaults.set(next,forKey:"active");routeNotice(MobileStrings.text("已切换连接信道")+" · "+next)}
                 return true
             }
             if view==nil || !pageReady {_ = await commit({true});return}
@@ -1407,7 +1407,7 @@ final class BridgeController: UIViewController, WKNavigationDelegate, WKUIDelega
             let count = max(0, row["unread"] as? Int ?? 0)
             let button = UIButton(type: .custom); button.translatesAutoresizingMaskIntoConstraints = false
             button.alpha = row["connected"] as? Bool == false ? 0.5 : 1
-            button.accessibilityLabel = name + (row["connected"] as? Bool == false ? " · " + MobileStrings.text("연결되지 않음") : "") + " · " + MobileStrings.text("읽지 않은 알림") + " " + String(count)
+            button.accessibilityLabel = name + (row["connected"] as? Bool == false ? " · " + MobileStrings.text("未连接") : "") + " · " + MobileStrings.text("읽지 않은 알림") + " " + String(count)
             button.addAction(UIAction { [weak self] _ in self?.openSaved(address, provider: provider) }, for: .touchUpInside)
             let image = UIImageView(image: UIImage(named: provider)); image.contentMode = .scaleAspectFit; image.translatesAutoresizingMaskIntoConstraints = false; button.addSubview(image)
             NSLayoutConstraint.activate([button.widthAnchor.constraint(equalToConstant: 44), button.heightAnchor.constraint(equalToConstant: 44), image.widthAnchor.constraint(equalToConstant: 24), image.heightAnchor.constraint(equalToConstant: 24), image.centerXAnchor.constraint(equalTo: button.centerXAnchor), image.centerYAnchor.constraint(equalTo: button.centerYAnchor)])

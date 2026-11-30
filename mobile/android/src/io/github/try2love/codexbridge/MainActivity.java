@@ -188,7 +188,7 @@ public final class MainActivity extends Activity implements SharedPreferences.On
    out.put("localNetwork",onWifi()).put("probing",inspectionGeneration==generation).put("current",origin).put("rows",rows).put("mode",prefs.getString(preferenceKey("channel-mode",origin),"auto"));
   }catch(Exception ignored){}return out;
  }
- private void changedChannel(String next){android.widget.Toast.makeText(this,L("연결 채널이 전환됨")+" · "+next,android.widget.Toast.LENGTH_SHORT).show();}
+ private void changedChannel(String next){android.widget.Toast.makeText(this,L("已切换连接信道")+" · "+next,android.widget.Toast.LENGTH_SHORT).show();}
  private void refreshRoutes(String address,JSONObject d,String via,DeviceBinding.Credential root){
   String id=d.optString("deviceId");long now=android.os.SystemClock.elapsedRealtime();
   if(now-manifestReads.getOrDefault(id,-90000L)<90000)return;
@@ -269,7 +269,7 @@ public final class MainActivity extends Activity implements SharedPreferences.On
    Peer next=pendingPeer;endPeerWindow();pendingPeer=null;return next.commit.getAsBoolean()?"accepted":"expired";
   }
   if(pendingPeer!=null&&cmd.equals("failed:"+pendingPeer.nonce)){
-   endPeerWindow();rollbackPeer();Toast.makeText(this,L("채널에 일시적으로 연결할 수 없습니다."),Toast.LENGTH_SHORT).show();return "ok";
+   endPeerWindow();rollbackPeer();Toast.makeText(this,L("信道暂不可达"),Toast.LENGTH_SHORT).show();return "ok";
   }
   return null;
  }
@@ -294,7 +294,7 @@ public final class MainActivity extends Activity implements SharedPreferences.On
    if(inspect||!select)return;
    if(url.equals(address)&&pageReady)web.evaluateJavascript("window.BridgeChannelLink?.check()",null);
    if(!url.equals(address))moveChannel(address,d,url,requested,false,current,failure);
-  },()->{if(notifyFailure)channelUnavailable();else if(forced!=null)android.widget.Toast.makeText(this,L("채널에 일시적으로 연결할 수 없습니다."),android.widget.Toast.LENGTH_SHORT).show();},()->{
+  },()->{if(notifyFailure)channelUnavailable();else if(forced!=null)android.widget.Toast.makeText(this,L("信道暂不可达"),android.widget.Toast.LENGTH_SHORT).show();},()->{
    if(inspect&&inspectionGeneration==screen){inspectionGeneration=-1;if(web!=null)web.evaluateJavascript("window.dispatchEvent(new Event('bridge-channel-sample'))",null);}
   });
   return true;
@@ -349,7 +349,7 @@ public final class MainActivity extends Activity implements SharedPreferences.On
    String identity=GatewayChannels.identity(this,prefs,next);
    if((!identity.isEmpty()&&!identity.equals(id))||(retained!=null&&!retained.name.equals(primary.name))||
       (!stored.isEmpty()&&!known.contains(stored))||(!existing.isEmpty()&&!known.contains(existing))||(!sourceCookie.isEmpty()&&!known.contains(sourceCookie))){
-    if(opening&&addresses(address).contains(address))connect(requested);android.widget.Toast.makeText(this,L("이 주소의 로그인 바인딩이 변경되었습니다. 다시 확인해 주세요."),android.widget.Toast.LENGTH_SHORT).show();return;
+    if(opening&&addresses(address).contains(address))connect(requested);android.widget.Toast.makeText(this,L("此地址的登录绑定已更改，请重新确认。"),android.widget.Toast.LENGTH_SHORT).show();return;
    }
    String base=opening?address:pageOrigin;
    if(requested==null||!GatewayURL.sameOrigin(requested,base))return;
@@ -738,7 +738,7 @@ public final class MainActivity extends Activity implements SharedPreferences.On
     String provider=row.optString("id"),name=provider.equals("codex")?"Codex":provider.equals("claude")?"Claude":provider.equals("deepseek")?"DeepSeek Harness":provider.equals("zcode")?"ZCode":provider.equals("antigravity")?"Antigravity":"";if(name.isEmpty())continue;
     long count=Math.max(0,row.optLong("unread"));FrameLayout slot=new FrameLayout(this);ImageButton app=new ImageButton(ui.context);app.setBackgroundColor(android.graphics.Color.TRANSPARENT);app.setScaleType(ImageView.ScaleType.FIT_CENTER);app.setPadding(dp(11),dp(11),dp(11),dp(11));
     if(!clientIcons.containsKey(provider))try(java.io.InputStream input=getAssets().open(provider+".png")){clientIcons.put(provider,android.graphics.BitmapFactory.decodeStream(input));}catch(java.io.IOException ignored){}
-    app.setImageBitmap(clientIcons.get(provider));app.setContentDescription(name+(row.has("connected")&&!row.isNull("connected")&&!row.optBoolean("connected")?" · "+L("연결되지 않음"):"")+" · "+L("읽지 않은 알림")+" "+count);app.setOnClickListener(v->openComputer(entry.getKey(),"/?client="+provider));slot.addView(app,new FrameLayout.LayoutParams(dp(48),dp(48)));
+    app.setImageBitmap(clientIcons.get(provider));app.setContentDescription(name+(row.has("connected")&&!row.isNull("connected")&&!row.optBoolean("connected")?" · "+L("未连接"):"")+" · "+L("읽지 않은 알림")+" "+count);app.setOnClickListener(v->openComputer(entry.getKey(),"/?client="+provider));slot.addView(app,new FrameLayout.LayoutParams(dp(48),dp(48)));
     if(count>0){TextView badge=text(count>99?"99+":String.valueOf(count),10);badge.setPadding(dp(4),0,dp(4),0);badge.setMinWidth(dp(18));badge.setGravity(Gravity.CENTER);badge.setTextColor(0xffffffff);badge.setBackground(background(0xffcf3939,10));badge.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);slot.addView(badge,new FrameLayout.LayoutParams(-2,dp(18),Gravity.TOP|Gravity.START));}
     slot.setAlpha(ComputerNotifications.fresh(entry.getKey())&&(!row.has("connected")||row.isNull("connected")||row.optBoolean("connected"))?1f:.5f);apps.addView(slot,new LinearLayout.LayoutParams(dp(48),dp(48)));
    }

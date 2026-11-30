@@ -8,6 +8,9 @@
   // WKWebView's document-end hook can precede stylesheet readiness on a cold load.
   // Mark the native shell first so navigation can give it ownership of the menu.
   document.documentElement.classList.add('bridge-mobile');
+  const translate = text => typeof BridgeI18n === 'undefined' ? text : BridgeI18n.t(text);
+  const label = (key, korean) => typeof BridgeI18n !== 'undefined' && BridgeI18n.source?.(key)
+    ? BridgeI18n.t(key) : document.documentElement.lang.startsWith('en') ? key : korean;
   // Reuse a same-origin sheet: the gateway intentionally disallows inline styles.
   const layoutRules = [
     '.bridge-mobile .phone-header { min-height: 56px; padding: 4px 64px 4px 16px; }',
@@ -137,7 +140,6 @@
     caption.append(title, hint); option.append(caption, toggle); section.append(legend, option, forget, retry);
     const end = uuDialog.querySelector('.appearance-actions');
     (end?.parentNode || uuDialog).insertBefore(section, end);
-    const label = (ko, en) => document.documentElement.lang.startsWith('en') ? en : ko;
     let timer = 0, timedOut = false;
     function render(action = 'read') {
       const value = state(action);
@@ -145,18 +147,18 @@
       if (ready || unsupported) timedOut = false;
       const unavailable = value.availability === 'unavailable' || timedOut;
       section.hidden = app.hidden;
-      legend.textContent = label('원격 제어', 'Remote control');
-      title.textContent = label("UU Remote 사용", 'Use UU Remote');
-      hint.textContent = ready ? label("UU Remote 4.42 이상이 필요합니다. 처음 사용할 때 UU Remote에서 이 컴퓨터를 선택하세요.",
-        'Requires UU Remote 4.42 or later. Select this computer in UU the first time.')
-        : unsupported ? label("이 컴퓨터에서는 UU Remote를 지원하지 않습니다.", 'UU Remote is unavailable for this computer.')
-        : unavailable ? label("현재 컴퓨터의 원격 제어 상태를 확인할 수 없습니다. 다시 확인하세요.", 'Could not verify remote control for this computer. Check again.')
-        : label("현재 컴퓨터의 원격 제어 상태를 확인 중입니다…", 'Checking remote control for this computer…');
+      legend.textContent = label('Remote control','원격 제어');
+      title.textContent = label('Use UU Remote','UU Remote 사용');
+      hint.textContent = ready ? label('Requires UU Remote 4.42 or later. Select this computer in UU the first time.',
+        'UU Remote 4.42 이상이 필요합니다. 처음 사용할 때 UU Remote에서 이 컴퓨터를 선택하세요.')
+        : unsupported ? label('UU Remote is unavailable for this computer.','이 컴퓨터에서는 UU Remote를 지원하지 않습니다.')
+        : unavailable ? label('Could not verify remote control for this computer. Check again.','현재 컴퓨터의 원격 제어 상태를 확인할 수 없습니다. 다시 확인하세요.')
+        : label('Checking remote control for this computer…','현재 컴퓨터의 원격 제어 상태를 확인 중입니다…');
       toggle.disabled = !ready;
       if (ready) toggle.checked = value.enabled === true;
       forget.disabled = !ready; forget.hidden = !ready || !toggle.checked || !value.bound;
-      forget.textContent = label("UU Remote 기기 연결 해제", 'Unlink UU device');
-      retry.textContent = label("다시 확인", 'Check again'); retry.hidden = ready || unsupported || !unavailable;
+      forget.textContent = label('Unlink UU device','UU Remote 기기 연결 해제');
+      retry.textContent = label('Check again','다시 확인'); retry.hidden = ready || unsupported || !unavailable;
       if (ready || unsupported || unavailable || app.hidden) { clearTimeout(timer); timer = 0; }
       else if (!timer && uuDialog.open) timer = setTimeout(() => { timer = 0; timedOut = true; if (uuDialog.open) render(); }, 8000);
       return value;
@@ -169,23 +171,23 @@
       menu(value) {
         if (app.hidden || !value.supported || !value.enabled) return [];
         const actions = [];
-        if (value.pip) actions.push({mode:'pip', title:label("작은 화면으로 컴퓨터 보기",'View computer in a small window')});
-        actions.push({mode:'full', title:label("컴퓨터 원격 제어",'Control computer')});
+        if (value.pip) actions.push({mode:'pip', title:label('View computer in a small window','작은 화면으로 컴퓨터 보기')});
+        actions.push({mode:'full', title:label('Control computer','컴퓨터 원격 제어')});
         return actions;
       }
     };
     new MutationObserver(() => {
       if (uuDialog.open) render(); else { clearTimeout(timer); timer = 0; }
     }).observe(uuDialog, {attributes:true, attributeFilter:['open']});
-    document.addEventListener('bridge-computer', () => { if (uuDialog.open) render(); });
+    for(const event of ['bridge-computer','bridge-language'])document.addEventListener(event, () => { if (uuDialog.open) render(); });
     if (uuDialog.open) render();
   }
   const account = document.getElementById('accounts-button');
   if (account) {
     const labelAccount = () => {
       if (account.getAttribute('data-i18n') === "계정 및 할당량") {
-        const label = document.documentElement.lang.startsWith('en') ? 'Official account' : '공식 계정';
-        if (account.textContent !== label) account.textContent = label;
+        const caption = label('Official account','공식 계정');
+        if (account.textContent !== caption) account.textContent = caption;
       }
     };
     new MutationObserver(labelAccount).observe(account, { attributes: true, attributeFilter: ['data-i18n'], childList: true });
@@ -194,7 +196,7 @@
   const footer = document.querySelector('.sidebar-foot');
   if (footer && !document.querySelector('.client-navigation')) {
     document.body.appendChild(footer);
-    const home = document.createElement('a'); home.href = 'codexbridge://home'; home.className = 'plain bridge-home'; home.dataset.i18n = "컴퓨터 목록으로 돌아가기"; home.textContent = typeof BridgeI18n !== 'undefined' ? BridgeI18n.t("컴퓨터 목록으로 돌아가기") : "컴퓨터 목록으로 돌아가기";
+    const home = document.createElement('a'); home.href = 'codexbridge://home'; home.className = 'plain bridge-home'; home.dataset.i18n = '컴퓨터 목록으로 돌아가기'; home.textContent = translate(home.dataset.i18n);
     footer.appendChild(home);
   }
   // The native shell only accepts published addresses and verifies the chosen peer again.
@@ -210,21 +212,28 @@
     bound() { bound = true; if (typeof Event === 'function') document.dispatchEvent(new Event('bridge-computer')); },
     mount(dialog) {
       const section=document.createElement('section');section.className='channel-picker-section';
-      const en=document.documentElement.lang.startsWith('en');
       const heading=document.createElement('h3'),modes=document.createElement('div'),options=document.createElement('div');
-      heading.textContent=en?'Connection channels':'연결 채널';
+      const caption=document.createElement('span');
       const refresh=document.createElement('button');refresh.type='button';refresh.className='channel-refresh';
-      refresh.textContent='↻';refresh.title=en?'Refresh channel latency':'새로 고침 채널 지연';refresh.setAttribute('aria-label',refresh.title);
+      refresh.textContent='↻';
       refresh.onclick=()=>{if(navigator.userActivation?.isActive)render('probe');};
-      heading.append(refresh);
-      modes.className='channel-modes';modes.setAttribute('role','group');modes.setAttribute('aria-label',en?'Switching mode':'스위치 모드');
+      heading.append(caption,refresh);
+      modes.className='channel-modes';modes.setAttribute('role','group');
       options.className='client-picker-options channel-options';section.append(heading,modes,options);
       const modeButtons=new Map(), entries=new Map();
-      for(const [value,title] of [['auto',en?'Automatic':'자동 전환'],['manual',en?'Manual':'수동 스위치']]){
-        const button=document.createElement('button');button.type='button';button.textContent=title;
+      for(const value of ['auto','manual']){
+        const button=document.createElement('button');button.type='button';
         button.onclick=()=>{if(navigator.userActivation?.isActive){render('mode:'+value);if(value==='auto')window.BridgeChannelLink?.check('network');}};
         modes.append(button);modeButtons.set(value,button);
       }
+      const relabel=()=>{
+        caption.textContent=label('Connection channels','연결 경로');
+        refresh.title=label('Refresh channel latency','연결 지연 시간 새로고침');
+        refresh.setAttribute('aria-label',refresh.title);
+        modes.setAttribute('aria-label',label('Switching mode','연결 전환 방식'));
+        modeButtons.get('auto').textContent=label('Automatic','자동 전환');
+        modeButtons.get('manual').textContent=label('Manual','수동 전환');
+      };
       function render(action) {
         const state=channelState(action);section.hidden=!state.rows?.length;if(section.hidden)return;
         refresh.disabled=state.probing===true;refresh.setAttribute('aria-busy',String(refresh.disabled));
@@ -248,10 +257,15 @@
         });
       }
       dialog.append(section);
+      relabel();
       render('probe');
       const update = () => render('read');
       window.addEventListener('bridge-channel-sample',update);
-      dialog.addEventListener('close',()=>window.removeEventListener('bridge-channel-sample',update),{once:true});
+      document.addEventListener('bridge-language',relabel);
+      dialog.addEventListener('close',()=>{
+        window.removeEventListener('bridge-channel-sample',update);
+        document.removeEventListener('bridge-language',relabel);
+      },{once:true});
     }
   };
   if (typeof Event === 'function') document.dispatchEvent?.(new Event('bridge-channels-ready'));

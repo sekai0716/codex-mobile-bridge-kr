@@ -15,10 +15,7 @@ const BridgeSourceView = (() => {
     return extensions[extension] || null;
   };
   const wrapLabel = button => {
-    const english = BridgeI18n.language() === 'en';
-    button.textContent = button.dataset.wrap === 'true'
-      ? (english ? 'Original line width' : '원래 선 너비')
-      : (english ? 'Wrap lines' : '자동 줄 바꿈');
+    button.textContent = BridgeI18n.t(button.dataset.wrap === 'true' ? '原始行宽' : '自动换行');
   };
   document.addEventListener('bridge-language', () => document.querySelectorAll('.wb-source-wrap').forEach(wrapLabel));
   const create = ({name, text, location}) => {

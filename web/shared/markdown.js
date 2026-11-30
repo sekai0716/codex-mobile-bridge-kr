@@ -178,7 +178,9 @@
             scroll.className = 'markdown-table';
             scroll.tabIndex = 0;
             scroll.setAttribute('role', 'region');
-            scroll.setAttribute('aria-label', '테이블, 가로로 스크롤 가능');
+            const label='테이블, 가로로 스크롤 가능';
+            scroll.setAttribute('data-i18n-aria-label',label);
+            scroll.setAttribute('aria-label',typeof BridgeI18n==='undefined'?label:BridgeI18n.t(label));
             scroll.append(element);
             parent.append(scroll);
           } else parent.append(element);
