@@ -116,6 +116,21 @@ test('a new chat waits for history and its native owner before sending',async({p
   expect(await page.evaluate(()=>sendControlsFixture.writes[0].text)).toBe('First message');
 });
 
+test('browser tab uses initial authentication while computer details are still loading',async({page})=>{
+  let releaseRefresh, authReads=0;
+  const refresh=new Promise(resolve=>{releaseRefresh=resolve;});
+  await page.route('**/api/auth',async route=>{
+    if(++authReads>1)await refresh;
+    const response=await route.fetch();
+    await route.fulfill({response,json:{...await response.json(),browserSharing:true}});
+  });
+  try{
+    await prepare(page);
+    await page.getByRole('button',{name:'새 탭',exact:true}).click();
+    await expect(page.getByRole('dialog').getByRole('button',{name:'브라우저',exact:true})).toBeVisible();
+  }finally{releaseRefresh();}
+});
+
 test('shared browser opens at readable scale and maps scaled input to the selected frame',async({page})=>{
   await page.route('**/api/auth',async route=>{
     const response=await route.fetch();

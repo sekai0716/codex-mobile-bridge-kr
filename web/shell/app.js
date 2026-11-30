@@ -298,7 +298,6 @@ async function refreshComputer(){
   $('connected-computer').dataset.deviceName=location.host;
   $('computer-name').textContent=location.host;$('connected-computer').title=location.host;
   try{const auth=await api('/api/auth');if(!auth.authenticated||$('app').hidden)return;
-    workbench.browserSharing=auth.browserSharing===true;
     const binding=$('mobile-binding-status');binding.hidden=!auth.trustedDevice;binding.setAttribute('data-i18n','이 전화는 연결되어 있습니다. 데스크톱 게이트웨이의 로그인된 장치에서 연결을 해제하세요.');binding.textContent=t('이 전화는 연결되어 있습니다. 데스크톱 게이트웨이의 로그인된 장치에서 연결을 해제하세요.');
     const name=auth.computer?.name||location.host;$('connected-computer').dataset.deviceName=name;$('computer-name').textContent=name;
     $('connected-computer').title=[name,auth.computer?.platform,location.host].filter(Boolean).join(' · ');
@@ -322,6 +321,8 @@ async function enter(authInfo){
   if(/(?:^|[?&])open=harness(?:&|$)/.test(location.search||'')){history.replaceState(null,'','/');await openHarness();}
   const verified=authInfo?.authenticated?authInfo:await api('/api/auth');
   if(!verified.authenticated)throw Error(t('登录状态暂不可用'));
+  // A direct chat link can show the workbench before the computer details refresh.
+  workbench.browserSharing=verified.browserSharing===true;
   await window.BridgeChatSyncCache?.bind(verified);
   void window.BridgeHistoryTransfer?.connect(api,{open:historyTransferRequested});historyTransferRequested=false;
   $('history-transfer-open').hidden=!window.CodexBridgeNativeOffline;
