@@ -2,6 +2,11 @@
 // Registered UI messages only. Chat text, commands and file names are not language-pack inputs.
 (()=>{
 const messages={
+  "Viewing only. Control requires a connected, idle Codex chat.": "正在查看共享页面。连接到 Codex 聊天并等待当前任务结束后即可操作。",
+  "On the PC, show the detached Codex browser window and select it in the sharing dialog.": "在电脑上显示单独的 Codex 浏览器窗口，然后在共享对话框中选择该窗口。",
+  "Move the Codex browser tab to a new window on the PC first.": "请在电脑上将 Codex 浏览器标签页移至新窗口，或使用“显示窗口”打开已分离的窗口。",
+  "The PC did not confirm browser sharing in time.": "电脑未及时确认浏览器共享。",
+  "Cannot verify the browser window owner.": "无法验证浏览器窗口的所属应用。",
   "桌面客户端": "桌面客户端",
   "Codex 原生共享连接尚未就绪，可在账号管理中查看自动准备状态；不会另起运行时重试写入": "Codex 原生共享连接尚未就绪，可在账号管理中查看自动准备状态；不会另起运行时重试写入",
   "Codex 原生连接尚未就绪，请重新初始化连接": "Codex 原生连接尚未就绪，请重新初始化连接",

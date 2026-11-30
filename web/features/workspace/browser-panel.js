@@ -1,5 +1,7 @@
 'use strict';
 
+const BROWSER_WINDOW_WAIT = 'On the PC, show the detached Codex browser window and select it in the sharing dialog.';
+
 class BrowserPanel {
   constructor(wb, session, tab) {
     this.workbench = wb;
@@ -81,6 +83,10 @@ class BrowserPanel {
     this.up.hidden = this.down.hidden = !this.controlling;
     this.stage.hidden = !this.connected;
   }
+  setStatus(key) {
+    this.status.dataset.i18n = key;
+    this.status.textContent = BridgeI18n.t(key);
+  }
   resize() {
     this.picture.style.width = this.zoom ? (this.width || 0) * this.zoom + 'px' : '100%';
     this.fit.setAttribute('aria-pressed', String(!this.zoom));
@@ -114,6 +120,8 @@ class BrowserPanel {
     if (op === 'start') {
       this.pending = true;
       this.clientId = Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2,'0')).join('');
+      this.setStatus(BROWSER_WINDOW_WAIT);
+      this.paint();
     }
     const clientId = this.clientId;
     try {
@@ -140,12 +148,13 @@ class BrowserPanel {
       if (op === 'text' && result.applied) this.text.value = '';
       if (result.inputUnavailable) this.workbench.notify(BridgeI18n.t('Select an editable field in the shared page.'));
       if (result.inputUnconfirmed) this.workbench.notify(BridgeI18n.t('Check the field before entering the text again.'));
-      this.status.textContent = BridgeI18n.t(this.pending ? 'Select the window on the PC.' : result.stale ? 'Page changed. Try again on the new frame.' :
-        this.controlling ? 'You control this page.' : this.connected ? 'Viewing the shared browser page.' : 'Browser sharing ended.');
+      this.setStatus(this.pending ? BROWSER_WINDOW_WAIT : result.stale ? 'Page changed. Try again on the new frame.' :
+        this.controlling ? 'You control this page.' : !this.connected ? 'Browser sharing ended.' :
+        this.canControl ? 'Viewing the shared browser page.' : 'Viewing only. Control requires a connected, idle Codex chat.');
     } catch (error) {
       if (epoch === this.epoch && !abort.signal.aborted) {
         this.end();
-        this.status.textContent = BridgeI18n.t(error.message);
+        this.setStatus(error.message);
       }
     } finally {
       if (epoch === this.epoch) { this.busy = false; this.paint(); this.schedule(); }
@@ -160,7 +169,7 @@ class BrowserPanel {
     this.frame = null;
     this.picture.removeAttribute('src');
     this.text.value = '';
-    this.status.textContent = BridgeI18n.t('Browser sharing ended.');
+    this.setStatus('Browser sharing ended.');
     this.paint();
   }
   setVisible(visible) { this.visible = visible; if (!visible) this.end(); }

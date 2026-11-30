@@ -117,37 +117,55 @@ test('a new chat waits for history and its native owner before sending',async({p
 });
 
 test('shared browser opens at readable scale and maps scaled input to the selected frame',async({page})=>{
+  await page.route('**/api/auth',async route=>{
+    const response=await route.fetch();
+    await route.fulfill({response,json:{...await response.json(),browserSharing:true}});
+  });
   await prepare(page);
   await page.evaluate(()=>{
     const wb=window.BridgeWorkbench, request=wb.request.bind(wb), canvas=document.createElement('canvas');
     canvas.width=1440;canvas.height=863;
     const jpeg=canvas.toDataURL('image/jpeg').split(',')[1];
     let control=false;
-    window.browserInputs=[];
+    const fixture=window.browserShareFixture={ops:[],inputs:[],approved:false,idle:false};
     wb.request=async(url, body, signal)=>{
       if(!url.includes('/browser?'))return request(url,body,signal);
-      if(body.op==='frame')return {width:1440,height:863,jpeg,frame:'current',control,canControl:true};
-      if(body.op==='click'){window.browserInputs.push(body);return {applied:true};}
+      fixture.ops.push(body.op);
+      if(body.op==='start'||body.op==='status'&&!fixture.approved)return {pending:true};
+      if(body.op==='frame')return {width:1440,height:863,jpeg,frame:'current',control,canControl:fixture.idle};
+      if(body.op==='click'){fixture.inputs.push(body);return {applied:true};}
       if(body.op==='take')control=true;
-      return {active:body.op!=='end',control,canControl:true};
+      return {active:body.op!=='end',control,canControl:fixture.idle};
     };
-    wb.browserSharing=true;wb.browser();
   });
+  await page.getByRole('button',{name:'새 탭',exact:true}).click();
+  await page.getByRole('dialog').getByRole('button',{name:'브라우저',exact:true}).click();
   const panel=page.locator('.wb-browser-share:visible');
+  const status=panel.getByRole('status');
   await panel.getByRole('button',{name:'브라우저 창 공유'}).click();
+  await expect(status).toContainText('공유할 창을 선택하세요.');
   const picture=panel.locator('img');
+  await expect(picture).toBeHidden();
+  await expect.poll(()=>page.evaluate(()=>browserShareFixture.ops.includes('status'))).toBe(true);
+  await page.evaluate(()=>{browserShareFixture.approved=true;});
   await expect(picture).toHaveCSS('width','1440px');
-  await panel.getByRole('button',{name:'제어권 가져오기'}).click();
+  const takeControl=panel.getByRole('button',{name:'제어권 가져오기'});
+  await expect(takeControl).toBeDisabled();
+  await expect(status).toContainText('Codex 작업이 끝나면 조작할 수 있습니다.');
+  await page.evaluate(()=>{browserShareFixture.idle=true;});
+  await expect(takeControl).toBeEnabled();
+  await takeControl.click();
   await panel.getByRole('button',{name:'전체 보기'}).click();
   await page.waitForFunction(()=>BridgeWorkbench.activeBrowser?.frame==='current'&&!BridgeWorkbench.activeBrowser.busy);
   await picture.evaluate(img=>{
     const r=img.getBoundingClientRect();
     img.dispatchEvent(new MouseEvent('click',{bubbles:true,clientX:r.left+r.width*.7,clientY:r.top+r.height*.6}));
   });
-  const [click]=await page.evaluate(()=>window.browserInputs);
+  const [click]=await page.evaluate(()=>browserShareFixture.inputs);
   expect(click.frame).toBe('current');expect(click.x).toBeCloseTo(.7,2);expect(click.y).toBeCloseTo(.6,2);
   await panel.getByRole('button',{name:'공유 종료'}).click();
   await expect(picture).toBeHidden();
+  expect(await page.evaluate(()=>browserShareFixture.ops.filter(op=>op==='start').length)).toBe(1);
 });
 
 test('collaboration shows delivery and reported agent state in live updates and reopened history',async({page})=>{

@@ -77,40 +77,11 @@ class BrowserWindow:
         self.root = self.display.screen().root
         if not self.display.has_extension('Composite'):
             raise ValueError('This desktop cannot capture individual windows.')
+        if not self.display.has_extension('X-Resource'):
+            raise ValueError('Cannot verify the browser window owner.')
         self.display.composite_query_version()
-        windows = self.root.get_full_property(self.atom('_NET_CLIENT_LIST'), 0)
-        choices = []
-        for xid in windows.value if windows else ():
-            w = self.display.create_resource_object('window', int(xid))
-            try:
-                identity = window_identity(w, self.display)
-            except (AttributeError, IndexError, OSError, TypeError, ValueError):
-                continue
-            choices.append((w, identity))
-        if not choices:
-            raise ValueError('Move the Codex browser tab to a new window on the PC first.')
-        args = ['/usr/bin/zenity', '--list', '--title=Codex Bridge',
-                '--text=Share a detached browser page with the paired device for chat ' + thread
-                + '? The device can view this page and request control until sharing ends.',
-                '--column=ID', '--column=Browser window', '--hide-column=1', '--print-column=1', '--']
-        for index, (_, identity) in enumerate(choices):
-            args.extend([str(index), identity[2]])
-        picked = subprocess.run(args, capture_output=True, text=True, timeout=85).stdout.strip()
-        if not picked.isdecimal() or int(picked) >= len(choices):
-            raise ValueError('Sharing was cancelled on the PC.')
-        self.window, self.identity = choices[int(picked)]
-        self.window.change_attributes(event_mask=X.StructureNotifyMask)
-        wid = str(self.window.id)
-        for options in (['-b', 'add,maximized_vert,maximized_horz'], ['-a']):
-            cmd = (['-ir', wid] + options if options[0] == '-b' else ['-ia', wid])
-            subprocess.run(['/usr/bin/wmctrl', *cmd], check=True, timeout=3, stdout=subprocess.DEVNULL)
-        for _ in range(30):
-            states = self.window.get_full_property(self.atom('_NET_WM_STATE'), 0)
-            if states and all(self.atom('_NET_WM_STATE_MAXIMIZED_' + k) in states.value for k in ('VERT','HORZ')):
-                break
-            time.sleep(.1)
-        else:
-            raise ValueError('The selected browser window could not be maximized.')
+        self.window, self.identity = self.pick_window(thread)
+        self.activate_window()
         self.frame = None
         self.drag_active = False
         self.check_window()
@@ -130,6 +101,72 @@ class BrowserWindow:
         self.doc = docs[0]
         self.url = document_url(self.doc)
         self.bounds()
+
+    def wait_for_windows(self, deadline):
+        from Xlib.error import BadWindow
+
+        # Codex can hide a detached window until the user shows it on the PC.
+        client_list = self.atom('_NET_CLIENT_LIST')
+        while time.monotonic() < deadline:
+            windows = self.root.get_full_property(client_list, 0)
+            choices = []
+            for xid in windows.value if windows else ():
+                window = self.display.create_resource_object('window', int(xid))
+                try:
+                    identity = window_identity(window, self.display)
+                except (AttributeError, BadWindow, IndexError, OSError, TypeError, ValueError):
+                    continue
+                choices.append((window, identity))
+            if choices:
+                return choices
+            time.sleep(min(.5, max(0, deadline - time.monotonic())))
+        raise ValueError('Move the Codex browser tab to a new window on the PC first.')
+
+    def pick_window(self, thread):
+        # The gateway expires pending shares after 90 seconds. Reserve time for
+        # window activation and page validation after the local confirmation.
+        deadline = time.monotonic() + 80
+        choices = self.wait_for_windows(deadline)
+        args = ['/usr/bin/zenity', '--list', '--title=Codex Bridge',
+                '--text=Share a detached browser page with the paired device for chat ' + thread
+                + '? The device can view this page and request control until sharing ends.',
+                '--column=ID', '--column=Browser window', '--hide-column=1', '--print-column=1', '--']
+        for index, (_, identity) in enumerate(choices):
+            args.extend([str(index), identity[2]])
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise ValueError('The PC did not confirm browser sharing in time.')
+        try:
+            result = subprocess.run(args, capture_output=True, text=True, timeout=remaining)
+        except subprocess.TimeoutExpired:
+            raise ValueError('The PC did not confirm browser sharing in time.') from None
+        picked = result.stdout.strip()
+        if result.returncode or not picked.isdecimal() or int(picked) >= len(choices):
+            raise ValueError('Sharing was cancelled on the PC.')
+        return choices[int(picked)]
+
+    def activate_window(self):
+        if window_identity(self.window, self.display) != self.identity:
+            raise ValueError('The shared browser window changed or lost focus.')
+        self.window.change_attributes(event_mask=self.X.StructureNotifyMask)
+        wid = str(self.window.id)
+        for args in (['-ir', wid, '-b', 'add,maximized_vert,maximized_horz'], ['-ia', wid]):
+            subprocess.run(['/usr/bin/wmctrl', *args], check=True, timeout=3, stdout=subprocess.DEVNULL)
+        state_atom = self.atom('_NET_WM_STATE')
+        active_atom = self.atom('_NET_ACTIVE_WINDOW')
+        max_states = {self.atom('_NET_WM_STATE_MAXIMIZED_' + axis) for axis in ('VERT', 'HORZ')}
+        # X11 acknowledges the requests before the window manager updates focus.
+        for _ in range(30):
+            states = self.window.get_full_property(state_atom, 0)
+            maximized = states is not None and max_states.issubset(states.value)
+            active = self.root.get_full_property(active_atom, 0)
+            if (maximized and active is not None and len(active.value) and int(active.value[0]) == self.window.id
+                    and self.window.get_attributes().map_state == self.X.IsViewable):
+                return
+            time.sleep(.1)
+        if not maximized:
+            raise ValueError('The selected browser window could not be maximized.')
+        raise ValueError('The shared browser window changed or lost focus.')
 
     def atom(self, name):
         return self.display.intern_atom(name)
