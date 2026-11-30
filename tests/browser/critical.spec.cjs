@@ -98,6 +98,7 @@ test('Git history remains available after an oversized changes list and loads ol
   await ready(page);
   await page.evaluate(readFileSync(path.join(__dirname,'../../web/features/workspace/git-panel.js'),'utf8'));
   const result = await page.evaluate(async () => {
+    BridgeI18n.setLanguage('ko');
     const body = document.createElement('div'); document.body.append(body);
     let statusRequests = 0; const historyRequests = [];
     const workbench = {
@@ -121,6 +122,7 @@ test('Git history remains available after an oversized changes list and loads ol
     await panel.load();
     await wait(() => !!body.querySelector('.wb-history-row'));
     const latestVisibleByDefault = body.querySelector('.wb-history-row')?.textContent.includes('Latest commit') || false;
+    const historyTitle = body.querySelector('.wb-git-heading span').textContent;
     const firstLimit = new URL(historyRequests[0], location.href).searchParams.get('limit');
     body.querySelector('.wb-history-list button:last-child').click(); await wait(() => historyRequests.length === 2);
     await wait(() => body.querySelector('.wb-history-list')?.textContent.includes(BridgeI18n.t('이전 커밋 로드')));
@@ -130,9 +132,9 @@ test('Git history remains available after an oversized changes list and loads ol
     const changeErrorVisible = !!body.querySelector('.wb-status.error');
     body.querySelector('.wb-git-modes button:nth-child(2)').click(); await wait(() => historyRequests.length === 3);
     panel.dispose(); body.remove();
-    return {statusRequests, historyRequests:historyRequests.length, navigationVisible, changeErrorVisible, latestVisibleByDefault, firstLimit, nextLimit};
+    return {statusRequests, historyRequests:historyRequests.length, navigationVisible, changeErrorVisible, latestVisibleByDefault, historyTitle, firstLimit, nextLimit};
   });
-  expect(result).toEqual({statusRequests:1,historyRequests:3,navigationVisible:true,changeErrorVisible:true,latestVisibleByDefault:true,firstLimit:'40',nextLimit:'80'});
+  expect(result).toEqual({statusRequests:1,historyRequests:3,navigationVisible:true,changeErrorVisible:true,latestVisibleByDefault:true,historyTitle:'커밋 기록',firstLimit:'40',nextLimit:'80'});
 });
 
 async function historyCacheFixture(browser,viewport){

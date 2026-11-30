@@ -1,6 +1,11 @@
 {
   "version": 1,
   "android": {
+    "信道暂不可达": {
+      "en": "Connection route is temporarily unreachable.",
+      "ko": "연결 경로에 일시적으로 접속할 수 없습니다.",
+      "zh": "信道暂不可达"
+    },
     "Android가 설치된 UU 원격 앱에서 원격 제어 링크를 열 수 없습니다.": {
       "en": "Android could not open the remote control link in the installed UU Remote app",
       "ko": "설치된 UU Remote 앱에서 원격 제어 링크를 열 수 없습니다.",
@@ -1833,6 +1838,11 @@
     }
   },
   "ios": {
+    "已切换连接信道": {
+      "en": "Connection route switched.",
+      "ko": "연결 경로를 전환했습니다.",
+      "zh": "已切换连接信道"
+    },
     "UU Remote 요청을 처리 중입니다.": {
       "en": "A UU request is already in progress",
       "ko": "UU Remote 요청을 처리 중입니다.",

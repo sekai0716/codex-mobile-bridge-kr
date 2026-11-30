@@ -153,7 +153,8 @@ test('complete transferred history remains readable offline with every intermedi
   await page.evaluate(async()=>{
     const archiveId=JSON.stringify(['codex','local','offline-native']),turn='offline-turn';
     const message=(key,role,order,fields={})=>({key,version:key+'-v',role,order,text:key,row:{key,version:key+'-v',role,order,turnId:turn,turnStatus:'completed',turnCompletionKnown:true,turnStartedAt:1700000000000,turnCompletedAt:1700000002000,...fields}});
-    const entries=[message('offline-question','user',0,{text:'Read my saved history'}),
+    const entries=[message('offline-question','user',0,{text:'Read my saved history',
+      attachments:[{type:'file',name:'用户上传.pdf',path:'/fixture/用户上传.pdf'}]}),
       message('offline-process','activity',.5,{kind:'processPage',processCursor:'capture-epoch.offline-process'}),
       {...message('offline-reasoning','reasoning',1,{kind:'reasoning',truncated:true}),bodyParts:{0:{offset:0,text:'Saved reasoning '.repeat(2000)+'Reasoning end sentinel',next:null}}},
       message('offline-commentary','assistant',2,{phase:'commentary',text:'Saved commentary sentinel'}),
@@ -166,6 +167,7 @@ test('complete transferred history remains readable offline with every intermedi
       offlineNativeCalls.push(action);
       if(action==='list')return {sessions:[{id:archiveId,title:'Complete transferred offline chat',syncedAt:1700000002000}]};
       if(action==='session')return {id:archiveId,title:'Complete transferred offline chat',turns:[{id:turn,content:{messages:Object.fromEntries(entries.map(row=>[row.key,row]))}}],before:null,gaps:false};
+      if(action==='attachment')return new Promise(resolve=>{window.finishMissingAttachment=()=>resolve({});});
       throw Error('Unexpected offline action');
     });
     await loadList(true);
@@ -184,6 +186,14 @@ test('complete transferred history remains readable offline with every intermedi
   const reasoning=messages.locator('details.activity').filter({hasText:'Reasoning end sentinel'});
   await reasoning.locator('summary').click();await expect(reasoning.locator('.activity-body')).toContainText('Reasoning end sentinel');
   expect(await messages.getByRole('button',{name:'加载后续过程',exact:true}).count()).toBe(0);
+  await page.evaluate(()=>BridgeI18n.setLanguage('ko'));
+  const attachment=messages.locator('.timeline-attachments button');
+  await expect(attachment).toHaveText('用户上传.pdf');
+  await attachment.click();
+  await expect(attachment).toHaveText('첨부파일을 불러오는 중…');
+  await page.evaluate(()=>window.finishMissingAttachment());
+  await expect(attachment).toHaveText('이 기기에 저장되지 않은 첨부파일입니다. 인터넷에 연결해 확인하세요.');
+  await expect(attachment).toBeEnabled();
   await page.screenshot({path:info.outputPath('offline-complete-process.png')});
   expect(network).toEqual([]);
 });

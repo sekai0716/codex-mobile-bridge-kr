@@ -26,6 +26,18 @@ test('Live Activity widget strings are translated by the iOS language catalog',(
   assert.ok(keys.length>0);
   for(const key of keys) assert.ok(Object.hasOwn(catalog.ios,key),key);
 });
+test('native connection route notices have Korean and English translations',()=>{
+  assert.deepEqual(catalog.android['信道暂不可达'],{
+    en:'Connection route is temporarily unreachable.',
+    ko:'연결 경로에 일시적으로 접속할 수 없습니다.',
+    zh:'信道暂不可达',
+  });
+  assert.deepEqual(catalog.ios['已切换连接信道'],{
+    en:'Connection route switched.',
+    ko:'연결 경로를 전환했습니다.',
+    zh:'已切换连接信道',
+  });
+});
 test('Android locale table executes saved and OS languages without changing unknown user text',t=>{
   const java=process.env.JAVA_HOME?path.join(process.env.JAVA_HOME,'bin','java'):'java',javac=process.env.JAVA_HOME?path.join(process.env.JAVA_HOME,'bin','javac'):'javac';
   if(spawnSync(javac,['-version']).status!==0){t.skip('JDK required; covered by Android APK build');return;}
@@ -46,6 +58,7 @@ public class LocaleProbe {
   String key=MobileLocaleData.en.keySet().iterator().next();
   if(!MobileLocaleData.text(key,"zh").equals(MobileLocaleData.zh.get(key)))throw new AssertionError("Chinese table");
   if(!MobileLocaleData.text(key,"ko").equals(MobileLocaleData.ko.get(key)))throw new AssertionError("Korean table");
+  if(!MobileLocaleData.text("信道暂不可达","ko-KR").equals("연결 경로에 일시적으로 접속할 수 없습니다."))throw new AssertionError("Korean connection notice");
  }
 }`);
     const compiled=spawnSync(javac,['-encoding','UTF-8','-d',folder,source,path.join(folder,'LocaleProbe.java')],{encoding:'utf8'});assert.equal(compiled.status,0,compiled.stderr);

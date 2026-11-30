@@ -52,3 +52,23 @@ test('desktop connection errors from the gateway use the selected language',()=>
   assert.equal(ui.translateTo(missingConnection,'ko'),'Codex 데스크톱 앱에 연결할 수 없습니다. PC에서 Codex를 열어 주세요.');
   assert.equal(ui.translateTo(missingConnection,'en'),'Unable to connect to the Codex desktop app. Open Codex on your computer.');
 });
+
+test('Git, attachment, account and connection messages use the selected language',()=>{
+  const ui=loadLanguagePacks(),{translate}=require('../desktop/shared/i18n.js');
+  const messages=[
+    ['提交历史','커밋 기록','Commit history'],
+    ['正在读取本机附件…','첨부파일을 불러오는 중…','Loading the saved attachment…'],
+    ['此附件未保存到本机，请联网上看。','이 기기에 저장되지 않은 첨부파일입니다. 인터넷에 연결해 확인하세요.','This attachment is not saved on this device. Connect to view it.'],
+    ['消息内容已变化，请重试','메시지 내용이 바뀌었습니다. 다시 시도하세요.','The message changed. Try again.'],
+    ['官方账号额度','공식 계정 한도','Official account quota'],
+    ['请先发送附件和 Skill，再单独设定目标','첨부파일과 스킬을 먼저 보낸 뒤 목표를 따로 설정하세요.','Send attachments and skills before setting the goal separately.'],
+    ['粘贴浏览器完成授权后的完整回调地址','브라우저에서 인증을 마친 뒤 전체 콜백 주소를 붙여넣으세요.','Paste the full callback URL after authorizing in the browser.'],
+    ['网关操作未完成','게이트웨이 작업을 완료하지 못했습니다.','Gateway action failed'],
+  ];
+  for(const [source,korean,english] of messages){
+    assert.equal(ui.translateTo(source,'ko'),korean);
+    assert.equal(ui.translateTo(source,'en'),english);
+    assert.equal(ui.translateTo(source,'zh'),source);
+  }
+  assert.equal(translate("Error invoking remote method 'start': Error: 网关操作未完成",'ko-KR'),messages.at(-1)[1]);
+});

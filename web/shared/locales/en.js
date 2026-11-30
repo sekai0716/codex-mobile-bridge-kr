@@ -3,6 +3,14 @@
 (()=>{
 const messages={
   "Add": "Add",
+  "提交历史": "Commit history",
+  "正在读取本机附件…": "Loading the saved attachment…",
+  "此附件未保存到本机，请联网上看。": "This attachment is not saved on this device. Connect to view it.",
+  "消息内容已变化，请重试": "The message changed. Try again.",
+  "官方账号额度": "Official account quota",
+  "请先发送附件和 Skill，再单独设定目标": "Send attachments and skills before setting the goal separately.",
+  "粘贴浏览器完成授权后的完整回调地址": "Paste the full callback URL after authorizing in the browser.",
+  "网关操作未完成": "Gateway action failed",
   "Uncategorized": "Uncategorized",
   "等待当前操作结束后自动准备原生侧聊": "Waiting for the current operation to finish before preparing the shared Codex connection.",
   "等待 Codex 启动后自动恢复原生连接": "Waiting for Codex to start before restoring the shared connection.",
