@@ -6,7 +6,7 @@ from pathlib import Path
 
 
 def _rows(commands=False, timeout=15):
-    fields = 'ProcessId,ExecutablePath' + (',CommandLine' if commands else '')
+    fields = 'ProcessId,ParentProcessId,ExecutablePath' + (',CommandLine' if commands else '')
     script = ('[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new(); $s=(Get-Process -Id $PID).SessionId; '
               'Get-CimInstance Win32_Process | Where-Object {$_.SessionId -eq $s -and $_.ExecutablePath} | '
               'Select-Object '+fields+' | ConvertTo-Json -Compress')
@@ -43,6 +43,60 @@ def process_inventory(executables, *, timeout=None):
 
 def processes(matches):
     return [int(row['ProcessId']) for row in _rows() if matches(row['ExecutablePath'])]
+
+
+def activate_existing(executable, pid):
+    """Ask Windows to foreground a window of the same verified GUI generation."""
+    import ctypes
+    from ctypes import wintypes
+    from .zcode_pipe import identity
+    original = identity(pid)
+    if original['image'] != os.path.normcase(str(Path(executable).resolve())):
+        return False
+    user = ctypes.WinDLL('user32', use_last_error=True)
+    visit_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    user.EnumWindows.argtypes = [visit_type, wintypes.LPARAM]
+    user.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    user.IsWindowVisible.argtypes = [wintypes.HWND]
+    user.IsIconic.argtypes = [wintypes.HWND]
+    user.ShowWindowAsync.argtypes = [wintypes.HWND, ctypes.c_int]
+    user.SetForegroundWindow.argtypes = [wintypes.HWND]
+    windows = []
+    @visit_type
+    def visit(hwnd, _):
+        owner = wintypes.DWORD()
+        user.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
+        if owner.value == pid and user.IsWindowVisible(hwnd):
+            windows.append(hwnd)
+        return True
+    user.EnumWindows(visit, 0)
+    if not windows or identity(pid) != original:
+        return False
+    hwnd = windows[0]
+    if user.IsIconic(hwnd):
+        user.ShowWindowAsync(hwnd, 9)  # SW_RESTORE
+    return bool(user.SetForegroundWindow(hwnd))
+
+
+def bundled_cli_processes(application, main_pids):
+    """Read only same-session bundled CLI descendants of the verified GUI generation."""
+    from .codex_quit import _windows_argv
+    if not main_pids:
+        return []
+    rows = {row['ProcessId']: row for row in _rows(commands=True)}
+    parents = {pid for pid in main_pids if pid in rows and Path(rows[pid]['ExecutablePath']) == Path(application)}
+    executable = Path(application).parent / 'resources/codex.exe'
+    result = []
+    for row in rows.values():
+        if Path(row['ExecutablePath']) != executable or not row.get('CommandLine'):
+            continue
+        ancestor, visited = row['ParentProcessId'], set()
+        while ancestor in rows and ancestor not in parents and ancestor not in visited:
+            visited.add(ancestor)
+            ancestor = rows[ancestor]['ParentProcessId']
+        if ancestor in parents:
+            result.append((row['ProcessId'], _windows_argv(row['CommandLine'])[1:]))
+    return result
 
 
 def commands(pids):

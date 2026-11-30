@@ -94,6 +94,8 @@ class DesktopApp:
         if sys.platform == 'win32' and provider in ('codex', 'zcode'):
             from bridge.platforms.windows.codex_quit import stop_codex, stop_zcode
             quit_app = stop_zcode if provider == 'zcode' else stop_codex
+            if provider == 'codex' and expected_identities is not None:
+                return quit_app(self, gui_pids=gui_pids, expected_identities=expected_identities)
             return quit_app(self, gui_pids=gui_pids)
         pids = self.processes()
         if sys.platform == 'linux' and provider == 'codex' and gui_pids is None and pids:
@@ -155,10 +157,12 @@ class DesktopApp:
                 shared = {}
                 environment_unset = ('CODEX_CLI_PATH', 'CMB_CODEX_DESKTOP_CONFIGURATION',
                                      'CODEX_APP_SERVER_WS_URL', 'CODEX_APP_SERVER_FORCE_CLI')
-            if shared or environment_unset or sys.platform == 'linux':
+            if shared or environment_unset or sys.platform in ('linux', 'win32'):
                 wait_stopped(self.home)
             if sys.platform == 'linux' and shared:
                 environment_unset += ('CODEX_SQLITE_HOME', 'CODEX_ELECTRON_USER_DATA_PATH')
+            if sys.platform == 'win32' and shared:
+                environment_unset += ('CODEX_APP_SERVER_WS_URL', 'CMB_CODEX_DESKTOP_SANDBOX')
             environment.update(shared)
         if sys.platform == 'darwin':
             _native().start(self.executable, self.home, environment,
@@ -166,7 +170,12 @@ class DesktopApp:
             return
         if sys.platform == 'win32':
             inherited = {key: value for key, value in os.environ.items() if key not in environment_unset}
-            self.child = self.launch(require_environment=bool(shared or environment_unset), cwd=self.home, env={**inherited, **environment},
+            ordinary = (allow_unprepared and not shared and self.home == (Path.home()/'.codex').resolve()
+                        and not inherited.get('CODEX_ELECTRON_USER_DATA_PATH')
+                        and all(not inherited.get(k) or Path(inherited[k]).resolve() == self.home
+                                for k in ('CODEX_HOME', 'CODEX_SQLITE_HOME')))
+            self.child = self.launch(prefer_registered=ordinary, require_environment=bool(shared or environment_unset),
+                                     cwd=self.home, env={**inherited, **environment},
                                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                      stderr=subprocess.DEVNULL,
                                      creationflags=subprocess.CREATE_NEW_PROCESS_GROUP, close_fds=True)

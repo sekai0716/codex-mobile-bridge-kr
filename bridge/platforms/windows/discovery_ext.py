@@ -282,12 +282,18 @@ def application_execution_alias(executable):
     return next(iter(matches)) if len(matches) == 1 else None
 
 
-def launch_windows_desktop(executable, *, cancelled=None, require_environment=False, **options):
+def launch_windows_desktop(executable, *, cancelled=None, require_environment=False, prefer_registered=False, **options):
     """Preserve direct-launch environments, falling back for protected Store apps."""
     def check_cancelled():
         if cancelled is not None and cancelled.is_set():
             raise ValueError('已取消桌面程序启动')
     check_cancelled()
+    if prefer_registered:
+        from .package_runtime import APP_ID
+        if application_user_model_id(executable) == APP_ID:
+            check_cancelled()
+            explorer = Path(os.environ['SystemRoot'])/'explorer.exe'
+            return subprocess.Popen([str(explorer), 'shell:AppsFolder\\'+APP_ID], **options)
     if require_environment:
         launcher = executable
         if any((folder/'AppxManifest.xml').is_file() for folder in Path(executable).parents):
@@ -297,6 +303,9 @@ def launch_windows_desktop(executable, *, cancelled=None, require_environment=Fa
         check_cancelled()
         # Activate through the alias without making it argv[0]: the native shell
         # uses that name for its window profile and single-instance identity.
+        if options.get('env', {}).get('CMB_CODEX_DESKTOP_SANDBOX') == '1':
+            from .package_runtime import start_registered_gui
+            return start_registered_gui(Path(launcher), executable, options['cwd'], options['env'])
         return subprocess.Popen([str(executable)], executable=str(launcher), **options)
     try:
         return subprocess.Popen([str(executable)], **options)

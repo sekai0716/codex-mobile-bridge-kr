@@ -3,6 +3,7 @@ import json
 import logging
 import socket
 import struct
+import sys
 import threading
 import time
 import uuid
@@ -167,12 +168,13 @@ class DesktopIPC:
                 try:
                     hosted = hosted_endpoint(self.codex_home)
                 except (OSError, ValueError, KeyError, TypeError) as exc:
-                    raise IPCError('原生桌面连接身份无法核验，请在账号管理中检查连接状态。') from exc
-            path = hosted['path'] if hosted else self.original_path
+                    if sys.platform != 'win32' or shared_only:
+                        raise IPCError('原生桌面连接身份无法核验，请在账号管理中检查连接状态。') from exc
             if shared_only and hosted is None:
                 raise IPCError(SHARED_DESKTOP_UNAVAILABLE)
-            identity = endpoint_identity(path)
             if shared_only:
+                path = hosted['path']
+                identity = endpoint_identity(path)
                 if (connected and self.path == path and self.endpoint_identity == identity and
                         self.hosted_generation == hosted['generation']):
                     return
@@ -180,46 +182,64 @@ class DesktopIPC:
                 self.close()
                 with self.lock:
                     generation = self.generation
-            self.path = path
-            self.hosted = hosted is not None
-            self.hosted_generation = hosted['generation'] if hosted else None
             try:
-                if deadline is None:
-                    sock = connect_stream(self.path)
-                else:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        raise IPCError("桌面读取超时；尚未取得实时会话状态。")
-                    sock = connect_stream(self.path, timeout=min(5, remaining))
-            except OSError as exc:
-                raise IPCError("桌面 App 未连接，请打开 Codex App。") from exc
+                first_deadline = deadline
+                if hosted and not shared_only and sys.platform == 'win32' and deadline is not None:
+                    first_deadline = (time.monotonic() + deadline) / 2
+                return self._connect_endpoint(hosted, generation, first_deadline)
+            except (IPCError, OSError, KeyError, TypeError, ValueError):
+                if not hosted or shared_only or sys.platform != 'win32':
+                    raise
+            # Only the read-only connection handshake is retried. The original
+            # pipe never receives the shared adapter's token or any queued write.
             with self.lock:
-                if generation != self.generation or deadline is not None and time.monotonic() >= deadline:
-                    sock.close()
+                if generation != self.generation:
+                    raise IPCError('桌面连接已关闭')
+            self._connect_endpoint(None, generation, deadline)
+
+    def _connect_endpoint(self, hosted, generation, deadline):
+        path = hosted['path'] if hosted else self.original_path
+        identity = endpoint_identity(path)
+        self.path, self.hosted = path, hosted is not None
+        self.hosted_generation = hosted['generation'] if hosted else None
+        try:
+            if deadline is None:
+                sock = connect_stream(self.path)
+            else:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
                     raise IPCError("桌面读取超时；尚未取得实时会话状态。")
-                self.socket = sock
-                self.endpoint_identity = identity
-            threading.Thread(target=self._read_loop, args=(sock,), daemon=True).start()
-            try:
-                params = {"clientType": "codex-mobile-bridge"}
-                if hosted:
-                    params.update({key: hosted[key] for key in ('generation', 'controlToken')})
-                result = self.request("initialize", params, timeout=5, deadline=deadline)
-                if hosted:
-                    try:
-                        current = hosted_endpoint(self.codex_home)
-                    except (OSError, ValueError, KeyError, TypeError) as exc:
-                        raise IPCError('原生桌面连接在握手期间已变化。') from exc
-                    if current != hosted:
-                        raise IPCError('原生桌面连接在握手期间已变化。')
-                with self.lock:
-                    if (generation != self.generation or self.socket is not sock or
-                            deadline is not None and time.monotonic() >= deadline):
-                        raise IPCError("桌面读取超时；尚未取得实时会话状态。")
-                    self.client_id = result["result"]["clientId"]
-            except Exception:
-                self.close()
-                raise
+                sock = connect_stream(self.path, timeout=min(5, remaining))
+        except OSError as exc:
+            raise IPCError("桌面 App 未连接，请打开 Codex App。") from exc
+        with self.lock:
+            if generation != self.generation or deadline is not None and time.monotonic() >= deadline:
+                sock.close()
+                raise IPCError("桌面读取超时；尚未取得实时会话状态。")
+            self.socket = sock
+            self.endpoint_identity = identity
+        threading.Thread(target=self._read_loop, args=(sock,), daemon=True).start()
+        try:
+            params = {"clientType": "codex-mobile-bridge"}
+            if hosted:
+                params.update({key: hosted[key] for key in ('generation', 'controlToken')})
+            result = self.request("initialize", params, timeout=5, deadline=deadline)
+            if hosted:
+                try:
+                    from bridge.clients.codex.desktop_runtime import hosted_endpoint
+                    current = hosted_endpoint(self.codex_home)
+                except (OSError, ValueError, KeyError, TypeError) as exc:
+                    raise IPCError('原生桌面连接在握手期间已变化。') from exc
+                if current != hosted:
+                    raise IPCError('原生桌面连接在握手期间已变化。')
+            with self.lock:
+                if (generation != self.generation or self.socket is not sock or
+                        deadline is not None and time.monotonic() >= deadline):
+                    raise IPCError("桌面读取超时；尚未取得实时会话状态。")
+                self.client_id = result["result"]["clientId"]
+        except Exception:
+            self._disconnect(sock)
+            raise
 
     def _send(self, message):
         data = json.dumps(message, ensure_ascii=False, separators=(",", ":")).encode()

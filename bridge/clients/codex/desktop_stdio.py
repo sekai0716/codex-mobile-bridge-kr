@@ -1,7 +1,7 @@
 """One native Desktop stdio connection, with explicitly enabled Bridge calls.
 
 The App remains the sole initializer; native notifications/approvals reach it.
-Only request IDs are translated; no execution settings or responses are replayed.
+Request IDs are translated. Windows can repair its own CLI path in tool settings.
 """
 import json
 import logging
@@ -19,7 +19,7 @@ METADATA_METHODS = frozenset(('thread/fork', 'thread/list', 'thread/inject_items
 
 
 class DesktopStdio:
-    def __init__(self, write, emit, initialized, *, control_methods=()):
+    def __init__(self, write, emit, initialized, *, control_methods=(), prepare_request=None):
         self.write, self.emit, self.initialized = write, emit, initialized
         self.lock = threading.RLock()
         self.pending = {}
@@ -27,10 +27,13 @@ class DesktopStdio:
         self.closed = False
         self.ready = False
         self.control_methods = frozenset(control_methods)
+        self.prepare_request = prepare_request
         self.server_requests = {}
         self.observer = None
 
     def _send(self, value):
+        if self.prepare_request is not None and 'method' in value:
+            value = self.prepare_request(value)
         data = json.dumps(value, ensure_ascii=False, separators=(',', ':')).encode('utf-8') + b'\n'
         if len(data) > MAX_LINE + 1:
             raise AppServerMessageTooLarge('原生请求超过消息大小限制')

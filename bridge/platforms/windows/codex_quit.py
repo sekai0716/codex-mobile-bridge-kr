@@ -163,8 +163,8 @@ def _observe(executable, original, deadline, reason=PENDING, *, wait=True):
         time.sleep(min(.25, _remaining(deadline)))
 
 
-def stop_codex(app, gui_pids=None):
-    return _stop_menu(app, gui_pids, '--quit')
+def stop_codex(app, gui_pids=None, expected_identities=None):
+    return _stop_menu(app, gui_pids, '--quit', expected_identities=expected_identities)
 
 
 def stop_private_zcode(executable, main_pids, owner, request_quit):
@@ -206,7 +206,7 @@ def stop_zcode(app, gui_pids=None):
         raise ValueError(str(exc).replace('Codex', 'ZCode')) from None
 
 
-def _stop_menu(app, gui_pids, mode):
+def _stop_menu(app, gui_pids, mode, *, expected_identities=None):
     """An uncertain request is never replayed or escalated to termination."""
     if sys.platform != 'win32':
         raise ValueError('此系统不支持 Windows Codex 原生退出组件')
@@ -218,6 +218,9 @@ def _stop_menu(app, gui_pids, mode):
     if pid is None:
         return _observe(executable, original, deadline)
     if gui_pids is not None and set(gui_pids) != {pid}:
+        raise ValueError(CHANGED)
+    if expected_identities is not None and (pid not in expected_identities or
+            expected_identities[pid].get('created') != original['created']):
         raise ValueError(CHANGED)
     helper = helper_path()
     if not helper.is_file():

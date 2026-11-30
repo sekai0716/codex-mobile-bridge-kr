@@ -240,6 +240,10 @@ class Accounts:
     def phase(self, phase, **values):
         with self.lock:
             self.state.update(phase=phase, **values)
+            if self.state.get('operation') == 'desktopRuntime':
+                history = self.state.setdefault('phaseHistory', [])
+                if not history or history[-1]['phase'] != phase:
+                    history.append({'phase': phase, 'time': time.time()})
             private_json(self.root/'switch.json', self.state)
 
     def check_ready(self):
@@ -1193,7 +1197,8 @@ class Accounts:
             with self.gate, self.bridge.account.lock, initialization_lock(self.home):
                 preparation_error = None
                 if automatic:
-                    self.desktop_preparation = {'state': 'checking'}
+                    if 'instance' not in self.desktop_preparation:
+                        self.desktop_preparation = {'state': 'checking'}
                     # Recheck under the shared initialization lock: another
                     # gateway may have prepared this same App in the meantime.
                     try:
@@ -1205,7 +1210,7 @@ class Accounts:
                         prior = preparation(self.home)
                         if prior and prior['state'] == 'pending':
                             record_preparation(self.home, prior['requestId'], complete=True)
-                        self.desktop_preparation = {'state': 'ready', **ordinary_launch()}
+                        self.desktop_preparation = {'state': 'ready', 'route':'shared', **ordinary_launch()}
                         return False
                     prior = preparation(self.home)
                     if prior and prior['state'] == 'pending':
@@ -1224,6 +1229,23 @@ class Accounts:
                             raise
                         preparation_error = exc
                 state, identities = self._desktop_runtime_snapshot(app, descriptor)
+                route = None
+                if sys.platform == 'win32' and state['running'] and identities:
+                    from bridge.clients.codex.windows_recovery import ready_route, restart_notice
+                    route = ready_route(self.home)
+                    instance = self.desktop_preparation.get('instance')
+                    owner = next(iter(identities.values()))
+                    if not automatic and instance and instance != {key: owner[key] for key in ('pid', 'created')}:
+                        raise ValueError('Codex가 다시 시작되었습니다. 현재 창의 연결 상태를 확인해 주세요.')
+                    if route == 'shared' or route == 'direct' and (automatic and not require_shared or instance):
+                        self.desktop_preparation = {'state': 'ready', 'route': route}
+                        if not automatic:
+                            self.phase('complete', error=None)
+                        return False
+                    if automatic:
+                        self.desktop_preparation = restart_notice(self.home, owner,
+                                                                  self.desktop_preparation)
+                        return True
                 if automatic and not state['running'] and not allow_cold_start:
                     self.desktop_preparation = {'state': 'waiting', 'reason': '等待 Codex 启动后自动恢复原生连接'}
                     return True
@@ -1261,11 +1283,42 @@ class Accounts:
                 # This receipt must precede stop/configure/start and live beside
                 # the shared lock, not in a gateway-specific account directory.
                 record_preparation(self.home, self.state['requestId'])
+                windows_sandbox = None
+                windows_servers = []
+                if sys.platform == 'win32' and identities and not preparation_error:
+                    from bridge.platforms.windows.desktop import bundled_cli_processes
+                    from bridge.platforms.windows.discovery_ext import application_user_model_id
+                    from bridge.platforms.windows.package_runtime import APP_ID
+                    from bridge.clients.codex.windows_sandbox import observed_mode, server_mode
+                    from bridge.clients.codex.desktop_runtime import process_identity
+                    if application_user_model_id(app.executable) == APP_ID:
+                        try:
+                            candidates = bundled_cli_processes(app.executable, identities)
+                            windows_sandbox = observed_mode(args for _, args in candidates)
+                            for pid, args in candidates:
+                                if server_mode(args) is not None:
+                                    try:
+                                        owner = process_identity(pid)
+                                    except ProcessLookupError:
+                                        continue
+                                    if Path(owner['image']) == app.executable.parent/'resources/codex.exe':
+                                        windows_servers.append(owner)
+                        except (OSError, ValueError, subprocess.SubprocessError):
+                            pass  # An unavailable sample leaves the native policy unspecified.
                 if state['running']:
+                    final_route = ready_route(self.home) if sys.platform == 'win32' and identities else None
+                    if final_route == 'shared' or final_route == 'direct' and route is None:
+                        self.desktop_preparation = {'state': 'ready', 'route': final_route}
+                        record_preparation(self.home, self.state['requestId'], complete=True)
+                        self.phase('complete', error=None)
+                        return False
                     self.phase('stopping')
                     stop_client(descriptor, state=current,
-                                **({'expected_identities': identities} if sys.platform == 'linux' else {}))
+                                **({'expected_identities': identities} if sys.platform in ('linux','win32') else {}))
                     self.wait_stopped()
+                    if windows_servers:
+                        from bridge.clients.codex.windows_recovery import wait_servers
+                        wait_servers(windows_servers)
                 self.invalidate()
                 if self._desktop_runtime_snapshot(app, descriptor)[0]['running']:
                     raise ValueError('Codex 桌面已被重新启动，请重新初始化连接')
@@ -1273,7 +1326,8 @@ class Accounts:
                     raise ValueError('网关已停止准备，原生连接尚未完成；请在账号管理中重新准备')
                 if not preparation_error:
                     self.phase('applying')
-                    configure(self.home, app.executable, self.runtime)
+                    configure(self.home, app.executable, self.runtime,
+                              **({'windows_sandbox': windows_sandbox} if windows_sandbox is not None else {}))
                 if automatic and (self.bridge.closed.is_set() or cancelled()):
                     raise ValueError('网关已停止准备，尚未启动 Codex；请在账号管理中重新准备')
                 self.phase('starting')
@@ -1283,7 +1337,7 @@ class Accounts:
                 record_preparation(self.home, self.state['requestId'], complete=True)
                 self.phase('complete', error=None)
                 self.desktop_preparation = ({'state': 'failed', 'reason': str(preparation_error)}
-                                            if preparation_error else {'state': 'ready', **ordinary_launch()})
+                                            if preparation_error else {'state': 'ready', 'route':'shared', **ordinary_launch()})
                 return False
         except Exception as exc:
             # Keep a successfully saved configuration available for an explicit

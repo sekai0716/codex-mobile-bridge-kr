@@ -560,7 +560,7 @@ class MetadataClient:
         self.client.close()
 
 
-def serve(config, app, host, arguments, initialize, env=None, dispatcher=None):
+def serve(config, app, host, arguments, initialize, env=None, dispatcher=None, *, prepare_request=None):
     """The App-owned adapter is the sole native stdin holder on both platforms."""
     home = Path(config['home'])
     root = runtime.directory(home)
@@ -617,7 +617,7 @@ def serve(config, app, host, arguments, initialize, env=None, dispatcher=None):
         record['ready'] = True
         runtime._write(active, json.dumps(record))
 
-    router = DesktopStdio(write, emit, initialized, control_methods=CONTROL_METHODS)
+    router = DesktopStdio(write, emit, initialized, control_methods=CONTROL_METHODS, prepare_request=prepare_request)
 
     def publish(thread_id, state):
         validate_stream_state(13, state)
@@ -715,6 +715,9 @@ def serve(config, app, host, arguments, initialize, env=None, dispatcher=None):
         record['runtime'] = runtime.process_identity(child.pid)
         if record['runtime']['parent'] != os.getpid():
             raise ValueError('原生运行时不属于当前桌面适配器')
+        if os.name == 'nt' and env and env.get('CODEX_WINDOWS_REGISTERED_CORE') == '1':
+            from bridge.platforms.windows.package_runtime import verify_packages
+            record['packageFullName'] = verify_packages(config['application'], app['pid'], os.getpid(), child.pid)
         for key in ('app', 'host', 'adapter'):
             if key in record and not runtime.same_desktop_identity(runtime.process_identity(record[key]['pid']),
                                                                   record[key], application=key == 'app'):
