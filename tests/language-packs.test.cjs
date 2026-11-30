@@ -86,3 +86,24 @@ test('history transfer errors and mobile connection controls switch languages wi
     assert.equal(ui.t('/work/连接信道.txt'),'/work/连接信道.txt');
   }
 });
+
+test('gateway diagnostics for shared Codex, Git, terminal and offline delivery use the selected language',()=>{
+  const ui=loadLanguagePacks(),{translate}=require('../desktop/shared/i18n.js');
+  const messages=[
+    ['共享接入仍在使用或退出中，请稍后重试','공유 연결을 사용 중이거나 종료 중입니다. 잠시 후 다시 시도하세요.','The shared connection is in use or shutting down. Try again shortly.'],
+    ['网关程序已变化，请重新初始化 Codex 原生连接','게이트웨이 실행 파일이 변경됐습니다. Codex 데스크톱 연결을 다시 초기화하세요.','The gateway executable has changed. Initialize the native Codex connection again.'],
+    ['无法读取 Git 仓库位置','Git 저장소 경로를 확인할 수 없습니다.','Could not determine the Git repository location.'],
+    ['终端已关闭，请重新打开','터미널이 닫혔습니다. 다시 여세요.','The terminal is closed. Open it again.'],
+    ['此接入暂不支持离线投递','이 연결에서는 오프라인 메시지 전송을 아직 지원하지 않습니다.','This connection does not support offline message delivery yet.'],
+  ];
+  for(const [source,korean,english] of messages){
+    assert.equal(ui.translateTo(source,'ko'),korean);
+    assert.equal(ui.translateTo(source,'en'),english);
+    assert.equal(ui.translateTo(source,'zh'),source);
+    assert.equal(translate("Error invoking remote method 'accounts': Error: "+source,'ko-KR'),korean);
+  }
+  const source='Codex 原生共享连接尚未就绪，可在账号管理中查看自动准备状态；不会另起运行时重试写入';
+  assert.match(ui.translateTo(source,'ko'),/계정 관리.*전송을 다시 시도하지 않았습니다\./);
+  assert.equal(ui.translateTo(source,'zh'),source);
+  assert.equal(ui.translateTo('echo "终端已关闭，请重新打开"','ko'),'echo "终端已关闭，请重新打开"');
+});

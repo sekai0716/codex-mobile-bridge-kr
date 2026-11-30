@@ -230,6 +230,45 @@ test('login status follows language changes without resetting attempts or creden
   await expect(page.locator('#login-button')).toBeDisabled();
 });
 
+test('Codex recovery reasons and transfer controls follow the selected language', async ({page}) => {
+  const source='网关程序已变化，请重新初始化 Codex 原生连接';
+  await page.route(url=>url.pathname==='/api/accounts',route=>route.fulfill({json:{
+    accounts:[], switch:{phase:'idle'}, current:{status:'checking'},
+    desktopRuntime:{supported:true,configured:true,preparation:{state:'failed',reason:source}},
+  }}));
+  await ready(page,'session-menu');
+  await expect(page.locator('#bootstrap-status')).toBeHidden();
+  expect(await page.evaluate(()=>openCurrentAccounts())).toBe(true);
+  const runtime=page.locator('#accounts-content .accounts-native-runtime .account-muted');
+  const desktopMarkup=readFileSync(path.join(__dirname,'../../desktop/index.html'),'utf8');
+  for(const [language,reason,desktop,close,guide,notification] of [
+    ['ko','게이트웨이 실행 파일이 변경됐습니다. Codex 데스크톱 연결을 다시 초기화하세요.','데스크톱 앱','닫기','온라인 가이드','알림 닫기'],
+    ['en','The gateway executable has changed. Initialize the native Codex connection again.','Desktop app','Close','Online guide','Dismiss notification'],
+    ['zh',source,'桌面客户端','关闭','在线指引','关闭通知'],
+  ]){
+    await page.evaluate(language=>{
+      const selector=document.getElementById('phone-language');
+      selector.value=language;
+      selector.dispatchEvent(new Event('change'));
+    },language);
+    await expect(runtime).toContainText(reason);
+    await expect(page.locator('#desktop-backend')).toHaveAttribute('aria-label',desktop);
+    for(const id of ['transfer-usage-dialog','transfer-clear-dialog']){
+      await expect(page.locator('button[data-close="'+id+'"]')).toHaveAttribute('aria-label',close);
+    }
+    const native=await page.evaluate(markup=>{
+      const root=new DOMParser().parseFromString(markup,'text/html');
+      BridgeI18n.apply(root);
+      return {
+        guides:[...root.querySelectorAll('a')].filter(node=>node.getAttribute('href')?.startsWith('https://'))
+          .map(node=>node.textContent.trim()).filter(text=>['在线指引','온라인 가이드','Online guide'].includes(text)),
+        toast:root.querySelector('#toast-close').getAttribute('aria-label'),
+      };
+    },desktopMarkup);
+    expect(native).toEqual({guides:[guide,guide,guide],toast:notification});
+  }
+});
+
 test('shared composer preserves complete loading and unsupported slots', async ({page}, testInfo) => {
   await ready(page);await page.evaluate(()=>BridgeFeatures.load('chat'));
   await page.evaluate(readFileSync(path.join(__dirname,'shared-composer-loading.browser.js'),'utf8'));
