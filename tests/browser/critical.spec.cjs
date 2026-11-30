@@ -568,6 +568,7 @@ for (const [name, file, invoke] of [
   ['agent manual model and reasoning settings', 'agent-model-settings', 'runAgentModelSettingsChecks'],
   ['chat history, list entry and scroll position', 'desktop-history', 'runDesktopHistoryBrowserChecks'],
   ['shared chat reading state across refreshes', 'chat-reading-state', 'runChatReadingStateChecks'],
+  ['activity groups preserve command previews, detail loading and reading state', 'chat-reading-state', 'runChatActivityGroupChecks'],
   ['native turn process folding preserves messages and reading state', 'turn-fold', 'runTurnFoldBrowserChecks'],
   ['account-scoped drafts and late send acknowledgement', 'persistent-drafts', 'runPersistentDraftTests'],
   ['API form labels, layout and upstream model selection', 'api-form', 'runApiFormBrowserChecks'],

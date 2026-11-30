@@ -1,12 +1,18 @@
 // Production renderer with native-shaped synthetic rows; no model or account calls.
 async function runTurnFoldBrowserChecks(){
   await BridgeFeatures.load('chat');
-  const checks=[],check=(value,label)=>{if(!value)throw Error(label);checks.push(label);};
+  const checks=[],detailReads=[],frame=()=>new Promise(requestAnimationFrame),check=(value,label)=>{if(!value)throw Error(label);checks.push(label);};
   const root=document.createElement('div');root.style.cssText='position:fixed;inset:80px 0 0;z-index:40;background:var(--page)';
   const viewport=document.createElement('div'),container=document.createElement('div'),older=document.createElement('button'),newer=document.createElement('button');
   viewport.style.cssText='height:100%;overflow:auto;padding:16px';viewport.append(container);root.append(viewport,older,newer);document.body.append(root);
   const timeline=new ChatTimeline({url:action=>'/synthetic/'+action+'?',elements:{viewport,container,older,newer},
-    renderMeta(){},renderText:(node,text)=>renderMarkdown(node,text,[]),status(){},request:async()=>{throw Error('Unexpected history/detail request');}});
+    renderMeta(){},renderText:(node,text)=>renderMarkdown(node,text,[]),status(){},request:async raw=>{
+      const url=new URL(raw,location.href),version=url.searchParams.get('version');
+      if(url.pathname!=='/synthetic/detail'||url.searchParams.get('key')!=='fold-fixture.command-status')
+        throw Error('Unexpected history/detail request');
+      detailReads.push(version);
+      return {version,offset:0,text:'git status --short\nFull output '+version,next:null,files:[]};
+    }});
   let sequence=0;
   const start=1700000000000,rows=[
     {key:'input',role:'user',text:'Initial question'},
@@ -74,6 +80,58 @@ async function runTurnFoldBrowserChecks(){
     check(container.querySelectorAll('.chat-turn-completion').length===1&&visible('progress')&&visible('tool'),'backfill enriches the existing expanded native turn');
     apply(complete,true);
     check(!visible('tool'),'a new conversation does not inherit the old expansion');
+
+    const commands=rows.flatMap(row=>row.key==='tool'?[
+      {...row,key:'command-status',text:'git status --short\nstatus output'},
+      {...row,key:'command-diff',order:row.order+.1,text:'git diff --stat\ndiff output'},
+    ]:[row]);
+    apply(commands,true);
+    const group=container.querySelector('details.activity-group');
+    check(group&&!group.open&&group.querySelector('.activity-group-count').textContent==='2',
+      'a running native turn groups consecutive commands into one collapsed list');
+    check(group.querySelector('.activity-group-label').textContent===BridgeI18n.t('Ran commands'),
+      'a command-only group keeps its localized heading');
+    group.firstElementChild.click();
+    check(group.open&&[...group.querySelectorAll('details.activity > summary')].map(item=>item.textContent).join('|')===
+      'git status --short|git diff --stat','opening the list reveals the literal first line of each command');
+    check(node('progress').parentElement===container&&node('supplement').parentElement===container,
+      'the group leaves commentary and user messages in the transcript');
+    check(!detailReads.length,'opening a native group does not fetch command output');
+    node('command-status').firstElementChild.click();
+    await frame();await frame();
+    check(detailReads.join() === 'v1'&&node('command-status').textContent.includes('Full output v1'),
+      'opening a command loads only its own output');
+    timeline.following=true;
+    const groupedComplete=commands.map(row=>({...row,turnStatus:'completed',turnCompletedAt:start+125000}));
+    apply(groupedComplete);
+    control=container.querySelector('.chat-turn-completion');
+    check(group===container.querySelector('details.activity-group')&&getComputedStyle(group).display==='none'&&
+      visible('answer'),'native completion hides the group but keeps the final answer visible');
+    const groupedUpdated=groupedComplete.map(row=>row.key==='command-status'?{...row,version:'v2',truncated:true}:row);
+    apply(groupedUpdated);
+    await frame();await frame();
+    check(detailReads.join() === 'v1','a folded turn defers changed output inside its open group');
+    control.click();
+    apply(groupedUpdated);
+    await frame();await frame();
+    check(group===container.querySelector('details.activity-group')&&group.open&&getComputedStyle(group).display!=='none',
+      'reopening a completed turn restores its command list and retains its disclosure state');
+    check(detailReads.join() === 'v1,v2'&&node('command-status').textContent.includes('Full output v2'),
+      'reopening the turn fetches the updated output of the already open command once');
+
+    const groupedFailure=commands.filter(row=>!['supplement','answer'].includes(row.key))
+      .map(row=>({...row,turnStatus:'failed',turnError:'Grouped failure evidence'}));
+    apply(groupedFailure,true);
+    outcome=container.querySelector('.chat-turn-outcome');
+    check(outcome.textContent==='Grouped failure evidence'&&outcome.previousElementSibling.matches('details.activity-group'),
+      'a failed native turn keeps its outcome beside the last group');
+    apply(groupedComplete.filter(row=>row.key!=='command-diff'),true);
+    check(!visible('command-status'),'a single command remains folded before an older row arrives');
+    apply(groupedComplete);
+    container.querySelector('.chat-turn-completion').click();
+    container.querySelector('details.activity-group > summary').click();
+    check(node('command-status').getBoundingClientRect().height>0&&node('command-diff').getBoundingClientRect().height>0,
+      'a row moved into a group does not retain the old per-row fold');
     return {passed:checks.length,checks};
   }finally{timeline.dispose();root.remove();}
 }

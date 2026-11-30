@@ -101,11 +101,12 @@ function chatFinalAnswer(row){
 }
 // Use native turn and answer identities. Missing evidence keeps the flat rows visible.
 function chatTurnProcessRow(row){
-  return !row.fileSummary&&(row.role==='user'&&row.interaction==='response'||row.role==='activity'||chatActivityKind(row)==='reasoning'||
+  return !row.fileSummary&&(row.role==='user'&&row.interaction==='response'||row.role==='activity'||row.role==='fileChanges'||chatActivityKind(row)==='reasoning'||
     row.role==='assistant'&&row.phase==='commentary');
 }
-function chatNodesWithTurnCompletions(container,nodes,rows,{viewport,following=true,onDisclosure,live=false}={}){
+function chatNodesWithTurnCompletions(container,nodes,rows,{viewport,following=true,onDisclosure,live=false,activityGroupFor}={}){
   const turns=new Map(),nodeByKey=new Map(nodes.map(node=>[node.dataset.key,node])),managed=new Set();
+  const nodeForKey=key=>nodeByKey.get(key)||activityGroupFor?.(key);
   for(const [index,row] of rows.entries()){
     const key=String(row.key??row.id??index);
     if(row.turnId===undefined||row.turnId===null||row.turnId==='history'||row.turnCompletionKnown===false&&row.turnStatus!=='inProgress')continue;
@@ -140,11 +141,14 @@ function chatNodesWithTurnCompletions(container,nodes,rows,{viewport,following=t
     control.classList.toggle('chat-turn-locator',locate);
     if(control.__chatAnswer!==turn.answerKey||running)control.__chatProcessOpen=undefined;
     control.__chatAnswer=turn.answerKey;
-    const processNodes=process.map(({key})=>nodeByKey.get(key)).filter(Boolean);
+    const processNodes=[...new Set(process.map(({key})=>nodeForKey(key)).filter(Boolean))];
     for(const node of processNodes)managed.add(node);
     let outcome;
     if(stopped&&!turn.answerKey&&process.length){
-      const tail=process.findLast(({row,key})=>row.kind!=='syncProcessPage'&&!nodeByKey.get(key)?.hidden)||process.at(-1);
+      const tail=process.findLast(({row,key})=>{
+        const node=nodeForKey(key);
+        return row.kind!=='syncProcessPage'&&node&&!node.hidden;
+      })||process.at(-1);
       const error=turn.rows.findLast(({row})=>row.role==='error'&&row.text?.slice(0,500)===turn.error);
       const native=error&&nodeByKey.get(error.key),key='turn-outcome:'+turn.id;
       outcome=native||existing.get(key)||document.createElement('p');
@@ -154,7 +158,7 @@ function chatNodesWithTurnCompletions(container,nodes,rows,{viewport,following=t
         if(outcome.textContent!==text)outcome.textContent=text;
       }
       outcome.classList.add('chat-turn-outcome');outcomes.add(outcome);managed.add(outcome);
-      after.set(tail.key,outcome);
+      after.set(nodeForKey(tail.key)?.dataset.key??tail.key,outcome);
     }
     const selected=document.getSelection?.();
     const selecting=selected&&!selected.isCollapsed&&processNodes.some(node=>(existing.get(node.dataset.key)||node).contains(selected.anchorNode));
@@ -178,7 +182,9 @@ function chatNodesWithTurnCompletions(container,nodes,rows,{viewport,following=t
       if(control.getAttribute('aria-label')!==label)control.setAttribute('aria-label',label);
     };
     const toggle=open=>{
-      control.__chatProcessOpen=open;control.__chatRetained=false;update();onDisclosure?.(turn.id,open);
+      control.__chatProcessOpen=open;control.__chatRetained=false;update();
+      if(open)for(const node of processNodes)node.ontoggle?.();
+      onDisclosure?.(turn.id,open);
     };
     control.__chatCollapse=()=>toggle(false);
     control.onclick=()=>{
@@ -188,7 +194,8 @@ function chatNodesWithTurnCompletions(container,nodes,rows,{viewport,following=t
     update();
     chatTurnClocks(control,running&&live?()=>{label=chatTurnCompletionLabel(turn,{live:true})||runningLabel;update();}:null);
     if(finished&&foldable&&!control.__chatProcessOpen)onDisclosure?.(turn.id,false);
-    if(process.length)before.set(process[0].key,control);else after.set(turn.last,control);
+    if(processNodes.length)before.set(processNodes[0].dataset.key,control);
+    else after.set(nodeForKey(turn.last)?.dataset.key??turn.last,control);
   }
   for(const node of nodes){
     if(!managed.has(node))node.classList?.remove('chat-process-collapsed');
@@ -360,11 +367,11 @@ function chatActivityGroupKind(row){
     default:return null;
   }
 }
-function groupChatActivityRows(rows){
+function groupChatActivityRows(rows,{includeReasoning=false}={}){
   const units=[];let pending=[];
   const flush=()=>{if(pending.length){units.push({kind:pending.length>1?'group':'standalone',rows:pending});pending=[];}};
   for(const row of rows){
-    if(row.kind==='reasoning'||row.kind==='automaticApprovalReview'&&(row.reviewLinked||row.approvalReview?.status==='approved'))continue;
+    if(row.kind==='reasoning'&&!includeReasoning||row.kind==='automaticApprovalReview'&&(row.reviewLinked||row.approvalReview?.status==='approved'))continue;
     if(!chatActivityGroupKind(row)){flush();units.push({kind:'standalone',rows:[row]});continue;}
     if(pending.length&&(pending[0].turnId!==row.turnId||(chatActivityGroupKind(pending[0])==='images')!==(chatActivityGroupKind(row)==='images')))flush();
     pending.push(row);
@@ -389,11 +396,11 @@ class ChatActivityGroups {
   clear(){this.groups.clear();this.members.clear();this.previous.clear();}
   anchorNode(key){const group=this.groups.get(key);return group&&!group.node.hidden?group.summary:null;}
   rows(key){return this.groups.get(key)?.rows;}
-  sync(container,entries){
+  sync(container,entries,{includeReasoning,arrange}={}){
     const byKey=new Map(entries.map(entry=>[entry.row.key,entry])),reading=new Map();
     for(const {row,node} of entries)reading.set(node,captureChatActivityState(this.previous.get(row.key)||node));
     const groups=new Map(),members=new Map(),nodes=[];
-    for(const unit of groupChatActivityRows(entries.map(entry=>entry.row))){
+    for(const unit of groupChatActivityRows(entries.map(entry=>entry.row),{includeReasoning})){
       const items=unit.rows.map(row=>byKey.get(row.key));
       if(unit.kind==='standalone'){nodes.push(items[0].node);continue;}
       let group=unit.rows.map(row=>this.members.get(row.key)).find(group=>group&&!groups.has(group.node.dataset.key));
@@ -409,11 +416,19 @@ class ChatActivityGroups {
         node.open=items.some(({row,node})=>this.members.get(row.key)?.node.open??reading.get(node)?.open);
         summary.addEventListener('click',()=>this.onDisclosure(summary));
         // 접힌 동안 바뀐 출력은 목록을 다시 펼쳐 실제로 드러날 때 읽는다.
-        node.addEventListener('toggle',()=>{if(node.open&&node.isConnected)for(const child of body.children)child.ontoggle?.();});
+        node.ontoggle=()=>{
+          if(node.open&&node.isConnected&&!node.hidden&&!node.classList.contains('chat-process-collapsed')){
+            for(const child of body.children)child.ontoggle?.();
+          }
+        };
         group={node,summary,body,label,count};
       }
       group.rows=unit.rows;groups.set(group.node.dataset.key,group);
-      for(const {row} of items)members.set(row.key,group);
+      for(const {row,node} of items){
+        members.set(row.key,group);
+        // Native turn visibility now belongs to the whole group.
+        node.classList.remove('chat-process-collapsed');
+      }
       const visible=items.filter(({node})=>!node.hidden),labels={...chatCommandLabels,files:'Edited files',web:'Searched the web',tools:'Tool activity',images:'Viewed images',review:'Automatic approval review'};
       const types=[...new Set(visible.flatMap(({row})=>{
         const kind=chatActivityGroupKind(row);
@@ -440,7 +455,8 @@ class ChatActivityGroups {
       if(heading.textContent!==text)heading.textContent=text;
       decorateChatActivity(node,row,heading,command);
     }
-    syncChatMessageNodes(container,nodes);
+    const ordered=arrange?arrange(nodes,key=>members.get(key)?.node):nodes;
+    syncChatMessageNodes(container,ordered);
     // 분할·병합 중 다른 컨테이너로 옮긴 행도 새 레이아웃에서 복원한다.
     for(const [node,state] of reading)restoreChatActivityState(node,state);
     this.groups=groups;this.members=members;this.previous=new Map(entries.map(({row,node})=>[row.key,node]));

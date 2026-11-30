@@ -353,13 +353,15 @@ class ChatTimeline {
     const rows=ordered.filter(row=>(row.kind!=='reasoning'||this.syncTarget?.offline)&&
       !(row.kind==='automaticApprovalReview'&&(row.reviewLinked||row.approvalReview?.status==='approved')));
     const entries=rows.map(row=>({row,node:this.nodes.get(row.key).node}));
-    if(this.sync||rows.some(row=>row.turnId&&row.turnId!=='history'&&row.turnStatus&&row.turnCompletionKnown!==false)){
-      this.activityGroups.clear();
-      syncChatMessageNodes(this.container,chatNodesWithTurnCompletions(this.container,entries.map(entry=>entry.node),rows,this.foldOptions()));
-    }else{
-      for(const {node} of entries)node.classList.remove('chat-process-collapsed');
-      this.activityGroups.sync(this.container,entries);
-    }
+    const foldTurns=this.sync||rows.some(row=>row.turnId&&row.turnId!=='history'&&row.turnStatus&&row.turnCompletionKnown!==false);
+    this.activityGroups.sync(this.container,entries,{
+      includeReasoning:this.syncTarget?.offline&&this.showReasoning,
+      arrange:(nodes,activityGroupFor)=>{
+        if(foldTurns)return chatNodesWithTurnCompletions(this.container,nodes,rows,{...this.foldOptions(),activityGroupFor});
+        for(const node of nodes)node.classList.remove('chat-process-collapsed');
+        return nodes;
+      },
+    });
   }
   agentName(agent){return agent.nickname||this.agentNames.get(agent.id)||agent.taskName||'';}
   agentLabel(agent){
@@ -566,7 +568,8 @@ class ChatTimeline {
       // 숨겨진 항목과 이미 온전한 요약은 기본 펼침 때문에 다시 조회하지 않는다.
       content.ontoggle=()=>{
         const group=node.closest('.activity-group');
-        if(content.open&&(!computerUse||node.open)&&(!group||group.open)&&this.rowVisible(row)&&!this.details.has(row.key)&&
+        if(content.open&&(!computerUse||node.open)&&(!group||group.open)&&!node.closest('.chat-process-collapsed')&&
+          this.rowVisible(row)&&!this.details.has(row.key)&&
           (row.truncated||!this.sync&&!row.computerUse))load();
       };
     }

@@ -159,7 +159,8 @@ test('complete transferred history remains readable offline with every intermedi
       {...message('offline-reasoning','reasoning',1,{kind:'reasoning',truncated:true}),bodyParts:{0:{offset:0,text:'Saved reasoning '.repeat(2000)+'Reasoning end sentinel',next:null}}},
       message('offline-commentary','assistant',2,{phase:'commentary',text:'Saved commentary sentinel'}),
       message('offline-choice','user',3,{interaction:'response',text:'Saved choice sentinel'}),
-      message('offline-tool','activity',4,{kind:'commandExecution',title:'Saved command',text:'Saved tool output sentinel'}),
+      message('offline-tool','activity',4,{kind:'commandExecution',title:'Saved command',text:'git status --short\nSaved tool output sentinel'}),
+      message('offline-tool-next','activity',4.5,{kind:'commandExecution',title:'Saved command',text:'git diff --stat\nSaved diff output'}),
       message('offline-final','assistant',5,{forkable:true,text:'Offline final answer sentinel'})];
     for(const entry of entries)entry.text=entry.row.text;
     window.offlineNativeCalls=[];
@@ -181,7 +182,12 @@ test('complete transferred history remains readable offline with every intermedi
   await fold.click();
   await expect(messages.getByText('Saved commentary sentinel',{exact:true})).toBeVisible();
   await expect(messages.getByText('Saved choice sentinel',{exact:true})).toBeVisible();
-  const tool=messages.locator('details.activity').filter({hasText:'Saved tool output sentinel'});
+  const group=messages.locator('details.activity-group');
+  await expect(group).toBeVisible();
+  await expect(group).not.toHaveAttribute('open','');
+  await group.locator(':scope > summary').click();
+  await expect(group.locator('details.activity > summary')).toHaveText(['git status --short','git diff --stat']);
+  const tool=group.locator('details.activity').filter({hasText:'Saved tool output sentinel'});
   await tool.locator('summary').click();await expect(tool.locator('.activity-body')).toContainText('Saved tool output sentinel');
   const reasoning=messages.locator('details.activity').filter({hasText:'Reasoning end sentinel'});
   await reasoning.locator('summary').click();await expect(reasoning.locator('.activity-body')).toContainText('Reasoning end sentinel');
