@@ -6,7 +6,8 @@ import os
 from pathlib import Path
 
 from . import local_service
-from .discovery_ext import application_user_model_id
+from .discovery_ext import application_execution_alias, application_user_model_id
+from .package_runtime import APP_ID
 
 
 KEY = 'CODEX_CLI_PATH'
@@ -90,6 +91,18 @@ def bundled_cli(application, relative=None):
         if resolved.is_relative_to(root) and resolved.is_file():
             return str(resolved)
     raise ValueError('调用 App 的原生 Codex CLI 不可用')
+
+
+def registered_cli(application, configured_cli):
+    """Resolve the native CLI for a helper that has no Desktop resources of its own."""
+    application = Path(application).resolve()
+    if application_user_model_id(application) == APP_ID:
+        alias = application_execution_alias(application)
+        native = application.parent/'resources/codex.exe'
+        if (alias and alias.name.casefold() == 'chatgpt-desktop.exe' and native.is_file()
+                and native.resolve().is_relative_to(application.parent) and native.samefile(configured_cli)):
+            return str(native.resolve())
+    raise ValueError('Windows에 등록된 Codex 앱과 공식 CLI 경로를 확인할 수 없습니다.')
 
 
 def selected_application(application, record):

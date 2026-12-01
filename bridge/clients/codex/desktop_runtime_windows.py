@@ -70,6 +70,7 @@ class MetadataClient:
 def ordinary_run(configuration, arguments):
     """Validate the immutable dispatcher and the caller before sharing stdio."""
     from bridge.platforms.windows import codex_launch
+    from bridge.platforms.windows.package_runtime import APP_ID, FAMILY
     from .desktop_runtime import initialization_lock
     path = Path(configuration).resolve()
     config = _read(path)
@@ -86,12 +87,17 @@ def ordinary_run(configuration, arguments):
         raise ValueError('普通启动分派器身份已变化')
     parent = process_identity(dispatcher['parent'])
     selected_app = codex_launch.selected_application(parent['image'], record)
-    # The immutable dispatcher can be checked from PowerShell without starting
-    # Desktop. Only the read-only version query may use the registered GUI here.
-    standalone_version = (not selected_app and arguments in (['--version'], ['-V'])
-                          and Path(record['dispatcher']).resolve() == helper.resolve())
-    source_app = config['application'] if standalone_version else parent['image']
-    cli = codex_launch.bundled_cli(source_app, record.get('cliRelative'))
+    standalone = not selected_app and Path(record['dispatcher']).resolve() == helper.resolve()
+    family = config.get('sandboxFamily') if selected_app else None
+    if standalone and record.get('applicationUserModelId') == APP_ID:
+        # Computer Use and other Desktop helpers can launch a second app-server
+        # from a Node process. Its directory does not contain the packaged CLI.
+        cli = codex_launch.registered_cli(config['application'], config['cli'])
+        family = FAMILY
+    else:
+        version_probe = standalone and arguments in (['--version'], ['-V'])
+        source_app = config['application'] if version_probe else parent['image']
+        cli = codex_launch.bundled_cli(source_app, record.get('cliRelative'))
     if selected_app and record.get('cliRelative') is None:
         from bridge.platforms.windows.discovery import cached_runtime_candidates
         candidates=cached_runtime_candidates(record['cli'])
@@ -100,7 +106,7 @@ def ordinary_run(configuration, arguments):
     sqlite_home = Path(os.environ.get('CODEX_SQLITE_HOME') or current_home).resolve()
     if current_home != home or sqlite_home != home or not selected_app:
         paths = WindowsToolPaths({**config, 'cli': cli}, dispatcher)
-        env = paths.environment(os.environ, config.get('sandboxFamily') if selected_app else None)
+        env = paths.environment(os.environ, family)
         return subprocess.call([cli, *arguments], env=env, stdin=sys.stdin, stdout=sys.stdout,
                                stderr=sys.stderr, creationflags=subprocess.CREATE_NO_WINDOW)
     from .desktop_runtime import desktop_owner

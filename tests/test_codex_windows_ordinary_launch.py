@@ -11,6 +11,7 @@ from unittest.mock import Mock, patch
 from bridge.clients.codex import desktop_runtime as runtime
 from bridge.clients.codex import desktop_runtime_windows as windows
 from bridge.platforms.windows import codex_launch
+from bridge.platforms.windows.package_runtime import APP_ID, FAMILY
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -77,6 +78,44 @@ class WindowsOrdinaryLaunchTests(unittest.TestCase):
             self.assertEqual(windows.ordinary_run(path, ['app-server','--new-feature']),17)
             self.assertEqual(call.call_args.args[0],[str(self.cli),'app-server','--new-feature'])
             share.assert_not_called()
+
+    def test_packaged_dispatcher_forwards_auxiliary_callers_to_registered_cli(self):
+        self.parent = {**self.parent, 'image': str(self.home/'cua_node/bin/node.exe')}
+        record = {**self.record, 'applicationUserModelId': APP_ID}
+        inherited = {'CODEX_CLI_PATH': str(self.helper), 'CODEX_APP_RUNTIME_CLI_PATH': str(self.helper),
+                     'CMB_CODEX_DESKTOP_CONFIGURATION': 'desktop-only'}
+        path = self.invoke(record=record, environment=inherited)
+        alias = self.home/'WindowsApps/chatgpt-desktop.exe'
+        with patch.object(codex_launch, 'application_user_model_id',
+                          side_effect=lambda exe: APP_ID if Path(exe) == self.application else ''), \
+             patch.object(codex_launch, 'application_execution_alias', return_value=alias), \
+             patch.object(windows.subprocess, 'CREATE_NO_WINDOW', 0, create=True), \
+             patch.object(windows.subprocess, 'call', return_value=27) as forward, \
+             patch.object(windows, 'run') as share:
+            for args in (['app-server', '--listen', 'stdio://'], ['sandbox', '--help'], ['exec-server'], ['--help'], ['--version']):
+                with self.subTest(args=args):
+                    self.assertEqual(windows.ordinary_run(path, args), 27)
+                    self.assertEqual(forward.call_args.args[0], [str(self.cli), *args])
+                    opts = forward.call_args.kwargs
+                    self.assertIs(opts['stdin'], windows.sys.stdin)
+                    self.assertIs(opts['stdout'], windows.sys.stdout)
+                    self.assertIs(opts['stderr'], windows.sys.stderr)
+                    self.assertEqual(opts['env']['CODEX_CLI_PATH'], str(self.cli))
+                    self.assertEqual(opts['env']['CODEX_APP_RUNTIME_CLI_PATH'], str(self.cli))
+                    self.assertEqual(opts['env']['CODEX_WINDOWS_SANDBOX_PACKAGE_FAMILY'], FAMILY)
+                    self.assertNotIn('CMB_CODEX_DESKTOP_CONFIGURATION', opts['env'])
+            share.assert_not_called()
+
+    def test_auxiliary_lookup_rejects_changed_registration_or_native_path(self):
+        other = self.home/'unrelated.exe'
+        other.write_bytes(b'other')
+        for identity, alias, expected in ((APP_ID, None, self.cli), ('Other!App', self.home/'chatgpt-desktop.exe', self.cli),
+                                          (APP_ID, self.home/'chatgpt-desktop.exe', other)):
+            with self.subTest(identity=identity, alias=alias, expected=expected), \
+                 patch.object(codex_launch, 'application_user_model_id', return_value=identity), \
+                 patch.object(codex_launch, 'application_execution_alias', return_value=alias):
+                with self.assertRaisesRegex(ValueError, '공식 CLI'):
+                    codex_launch.registered_cli(self.application, expected)
 
     def test_selected_app_uses_the_verified_dispatcher_chain(self):
         path = self.invoke()
