@@ -15,7 +15,8 @@ from .app_server import (AppServerUnavailable, AppServerUnknownResult, AppServer
 
 MAX_LINE = 64 * 1024 * 1024
 METADATA_METHODS = frozenset(('thread/fork', 'thread/list', 'thread/inject_items', 'thread/name/set',
-                              'thread/read', 'thread/backgroundTerminals/list', 'thread/delete'))
+                              'thread/read', 'thread/backgroundTerminals/list', 'thread/delete',
+                              'mcpServerStatus/list'))
 
 
 class DesktopStdio:
@@ -101,6 +102,14 @@ class DesktopStdio:
     def request_packet(self, method, params, timeout=90):
         if method not in METADATA_METHODS | self.control_methods or not isinstance(params, dict):
             raise AppServerRequestNotSent('此连接仅支持原生聊天元数据操作')
+        if method == 'mcpServerStatus/list':
+            # 해당 채팅의 기존 MCP 연결을 사용한다. 원본의 기본 상세 수준은 리소스까지 조회한다.
+            scope = (params.get('threadId'), params.get('serverName'))
+            if (not all(isinstance(value, str) and value.strip() for value in scope)
+                    or params.get('environmentId') is not None
+                    or params.get('detail') not in (None, 'toolsAndAuthOnly')):
+                raise AppServerRequestNotSent('原生元数据操作不受支持')
+            params = {**params, 'detail': 'toolsAndAuthOnly'}
         future = Future()
         with self.lock:
             if self.closed or not self.ready:

@@ -184,6 +184,8 @@ class HostedSessionTests(unittest.TestCase):
             params = message.get('params') or {}
             if method == 'initialize': value = {'codexHome': self.temp.name}
             elif method == 'thread/loaded/list': value = {'data': ['t'], 'nextCursor': None}
+            elif method == 'mcpServerStatus/list':
+                value = {'data': [{'name': params['serverName'], 'tools': {'js': {'name': 'js'}}}], 'nextCursor': None}
             elif method == 'thread/read': value = {'thread': copy.deepcopy(self.thread)}
             elif method == 'thread/turns/list': value = {'data': copy.deepcopy(list(reversed(self.turns[-params['limit']:]))),
                 'nextCursor': 'older' if len(self.turns) > params['limit'] else None}
@@ -625,6 +627,31 @@ class HostedSessionTests(unittest.TestCase):
         self.assertTrue(observed)
         self.assertTrue(all(row and row['turnId'] == 'quota-turn' and row['owner'] == owner for row in observed))
         self.assertFalse(any(m.get('method') in ('thread/resume', 'thread/start', 'turn/start') for m in self.writes))
+
+    def test_hosted_metadata_lists_tools_for_a_thread_without_allowing_tool_execution(self):
+        follower = _Follower(Mock(), 'owner', 'token', 'generation', self.sessions)
+        self.addCleanup(follower.close)
+        client = follower.handle({'type': 'request', 'method': 'initialize',
+                                  'params': {'controlToken': 'token', 'generation': 'generation'}})
+
+        def request(method, params):
+            return follower.handle({'type': 'request', 'method': 'native-metadata', 'sourceClientId': client['clientId'],
+                                    'params': {'method': method, 'params': params}})
+
+        scope = {'threadId': 't', 'serverName': 'node_repl', 'limit': 1}
+        method = 'mcpServerStatus/list'
+        before = len(self.writes)
+        for query in (scope, {**scope, 'detail': 'toolsAndAuthOnly'}):
+            reply = request(method, query)
+            self.assertIn('js', reply['result']['data'][0]['tools'])
+            self.assertEqual(self.writes[-1]['params'], {**scope, 'detail': 'toolsAndAuthOnly'})
+
+        for fields in ({'threadId': ''}, {'serverName': None}, {'detail': 'full'}, {'environmentId': 'other'}):
+            with self.subTest(fields=fields), self.assertRaises(AppServerRequestNotSent):
+                request(method, {**scope, **fields})
+        with self.assertRaises(AppServerRequestNotSent):
+            request('mcpServer/tool/call', {'threadId': 't', 'server': 'node_repl', 'tool': 'js'})
+        self.assertEqual([call['method'] for call in self.writes[before:]], [method, method])
 
     def test_metadata_preserves_native_errors_and_explicit_not_sent_results(self):
         client = MetadataClient(self.temp.name)
