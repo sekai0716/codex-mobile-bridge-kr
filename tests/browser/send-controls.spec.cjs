@@ -537,6 +537,75 @@ for (const theme of ['dark','light']) {
   });
 }
 
+test('reselecting reply text at the bottom keeps the viewport and quotes the last selection once', async ({page}) => {
+  const rows = Array.from({length:16}, (_,index) => ({
+    key:'quote-drag-'+index, order:index+3, role:'assistant', kind:'agentMessage', version:1,
+    text:index===15 ? 'First quote sample\n\nSecond quote sample' : 'Earlier reply '+index,
+  }));
+  await prepare(page, rows);
+  const viewport = page.locator('#timeline');
+  const body = page.locator('#messages [data-key="quote-drag-15"] .message-body');
+  const button = page.locator('#composer .composer-quote-selection');
+  const settle = () => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  const position = () => viewport.evaluate(node => ({height:node.clientHeight, top:node.scrollTop}));
+  const selected = () => page.evaluate(() => getSelection().toString());
+  await expect(body).toBeVisible();
+  await viewport.evaluate(node => { node.scrollTop=node.scrollHeight; });
+  await settle();
+  const bottom = await position();
+  expect(bottom.top).toBeGreaterThan(0);
+
+  for (const [index, label] of ['First quote sample','Second quote sample'].entries()) {
+    const point = await body.getByText(label,{exact:true}).evaluate(node => {
+      const range=document.createRange();
+      range.selectNodeContents(node);
+      const {left,right,top,height}=range.getBoundingClientRect();
+      return {left:left+.1, right:right-.1, y:top+height/2};
+    });
+    await page.mouse.move(point.left,point.y);
+    await page.mouse.down();
+    await settle();
+    await page.mouse.move(point.right,point.y,{steps:10});
+    await settle();
+    expect(await button.isVisible()).toBe(index===1);
+    expect(await position()).toEqual(bottom);
+    await page.mouse.up();
+    await expect(button).toBeVisible();
+    await expect.poll(selected).toBe(label);
+    await settle();
+    expect(await position()).toEqual(bottom);
+    await viewport.evaluate(node => { node.scrollTop=node.scrollHeight; });
+    await settle();
+  }
+  await button.click();
+  await expect(page.locator('#composer .composer-quote summary')).toHaveText(['Second quote sample']);
+});
+
+test('keyboard selection stays quotable with the upper toolbar hidden or the input collapsed', async ({page}) => {
+  await prepare(page,[{key:'keyboard-quote',order:3,role:'assistant',kind:'agentMessage',version:1,text:'Keyboard selection'}]);
+  const form=page.locator('#composer');
+  const button=form.locator('.composer-quote-selection');
+  const paragraph=page.locator('#messages [data-key="keyboard-quote"] .message-body p');
+  await page.evaluate(()=>{
+    const layout=composerToolbar.layout;
+    composerToolbar.preferences.update({layout:{...layout,topLeft:[],topRight:[],
+      bottomLeft:[...layout.bottomLeft,...layout.topLeft,...layout.topRight]}});
+    composerToolbar.sync();
+  });
+  await expect(form.locator('.toolbar-top')).toBeHidden();
+  await paragraph.click();
+  await paragraph.evaluate(node=>getSelection().setBaseAndExtent(node.firstChild,0,node.firstChild,2));
+  await expect(form.locator('.toolbar-bottom .composer-quote-selection')).toBeVisible();
+  await page.keyboard.press('Shift+ArrowRight');
+  await expect.poll(()=>page.evaluate(()=>getSelection().toString())).toBe('Key');
+  await page.evaluate(()=>composerToolbar.setCollapsed(true));
+  await expect(form.locator('.toolbar-top .composer-quote-selection')).toBeVisible();
+  await button.focus();
+  await button.press('Enter');
+  await page.evaluate(()=>composerToolbar.setCollapsed(false));
+  await expect(form.locator('.composer-quote summary')).toHaveText(['Key']);
+});
+
 test('desktop composer choices fit above compact controls and keep keyboard selection',async({page},testInfo)=>{
   await page.setViewportSize({width:2350,height:460});await prepare(page);
   await page.locator('[data-open-appearance]:visible').first().click();

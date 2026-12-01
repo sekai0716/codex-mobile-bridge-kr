@@ -58,6 +58,7 @@ class ComposerToolbar {
     this.frame = ComposerUI.node('div', 'composer-frame');
     this.body.before(this.frame);
     this.frame.append(this.tools, this.body);
+    this.quoteAction = this.tools.querySelector('.composer-quote-selection');
     this.moreButton = ComposerUI.button('工具面板', 'more');
     this.moreButton.classList.add('toolbar-more');
     this.moreButton.setAttribute('aria-expanded', 'false');
@@ -76,6 +77,7 @@ class ComposerToolbar {
         this.bottom.insertBefore(group, this.actions);
       }
     }
+    if (this.quoteAction) this.tools.insertBefore(this.quoteAction, this.groups.topRight);
     this.bottomPin = ComposerUI.node('div', 'toolbar-pin');
     this.bottomScroll = ComposerUI.node('div', 'toolbar-group toolbar-bottom-scroll');
     this.bottomScroll.append(this.groups.bottomLeft, this.groups.bottomRight);
@@ -614,6 +616,11 @@ class ComposerToolbar {
       !this.collapsed &&
         !['topLeft', 'topRight'].some((key) => this.layout[key].some((id) => this.shown(id))),
     );
+    // 위 도구줄을 모두 숨긴 배치에서는 보이는 아래 도구줄에 같은 버튼을 둔다.
+    const quoteRow = this.tools.hidden ? this.bottom : this.tools;
+    if (this.quoteAction && this.quoteAction.parentElement !== quoteRow) {
+      quoteRow.insertBefore(this.quoteAction, this.tools.hidden ? this.actions : this.groups.topRight);
+    }
     this.syncBottomLayout();
   }
   syncBottomLayout() {

@@ -9,7 +9,7 @@ window.runComposerQuoteLayoutChecks=async function(Quotes=ComposerQuotes){
   const original=document.querySelector(provider==='codex'?'#composer':'.ds-composer');
   check(!!original,provider+' production composer exists');
   const marker=document.createComment('composer test');original.replaceWith(marker);
-  const form=original.cloneNode(true);form.querySelectorAll('.composer-quotes,.composer-quote-actions,.composer-quote-selection').forEach(node=>node.remove());
+  const form=original.cloneNode(true);form.querySelectorAll('.composer-quotes,.composer-quote-selection').forEach(node=>node.remove());
   const tools=form.querySelector('.composer-tools');for(const button of tools.children)button.hidden=false;
   const reminder=tools.querySelector('#notify-button');if(reminder)reminder.textContent='提醒已开';
   const permission=form.querySelector('#permissions-button,.ds-permissions');permission.textContent='帮我批准';
@@ -22,18 +22,21 @@ window.runComposerQuoteLayoutChecks=async function(Quotes=ComposerQuotes){
   const quotes=new Quotes({messages,input,container,scope:()=>scope,onChange:()=>changes++,onPrompt(){}});
   try{
    await settle();
+   const originalHeight=form.getBoundingClientRect().height;
    const text=messages.querySelector('.message-body').firstChild,range=document.createRange(),selection=getSelection();range.setStart(text,0);range.setEnd(text,13);selection.removeAllRanges();selection.addRange(range);quotes.capture();
    check(!quotes.action.hidden&&quotes.root.hidden,provider+' selection action does not create an empty preview row');
    const actionBox=quotes.action.getBoundingClientRect();
    check(!container.hidden,provider+' quote selection keeps the input visible');
-   check(actionBox.top>=tools.getBoundingClientRect().bottom&&actionBox.width<tools.clientWidth,provider+' selection action occupies a separate row');
+   const toolbarBox=tools.getBoundingClientRect();
+   check(tools.contains(quotes.action)&&actionBox.top>=toolbarBox.top-1&&actionBox.bottom<=toolbarBox.bottom+1,provider+' action stays within toolbar bounds '+[actionBox.top,actionBox.bottom,toolbarBox.top,toolbarBox.bottom]);
+   check(form.getBoundingClientRect().height===originalHeight,provider+' selection preserves composer height '+[originalHeight,form.getBoundingClientRect().height]);
    check(actionBox.right<=innerWidth,provider+' action fits viewport');
    const originalStyle=form.style.cssText,selectedAction=quotes.action,selectedSnapshot=quotes.snapshot;
    quotes.action.focus();form.style.width=(tools.clientWidth+(tools.clientWidth>720?8:-8))+'px';form.style.marginLeft=form.style.marginRight='0px';await settle();
    check(document.activeElement===selectedAction&&quotes.snapshot?.text===selectedSnapshot.text&&input.value==='Existing draft',provider+' same-mode pane resize preserves quote focus selection and draft');
    if(innerWidth>=1000){
-    form.style.width='700px';await settle();check(quotes.action.parentElement===quotes.selectionRow&&!quotes.selectionRow.hidden,provider+' narrower pane moves action into compact slot');
-    form.style.width='900px';await settle();check(quotes.action.parentElement===quotes.selectionRow&&!quotes.selectionRow.hidden,provider+' wider pane retains separate quote action row');
+    form.style.width='700px';await settle();check(tools.contains(quotes.action)&&!quotes.action.hidden,provider+' narrower pane keeps quote in the toolbar');
+    form.style.width='900px';await settle();check(tools.contains(quotes.action)&&!quotes.action.hidden,provider+' wider pane keeps quote in the toolbar');
     check(quotes.action===selectedAction&&quotes.snapshot?.text===selectedSnapshot.text&&input.value==='Existing draft'&&!quotes.quotes.length,provider+' mode crossing preserves selection identity and draft without adding quotes');
    }
    form.style.cssText=originalStyle;await settle();
@@ -47,7 +50,14 @@ window.runComposerQuoteLayoutChecks=async function(Quotes=ComposerQuotes){
    check(summary.getBoundingClientRect().right<=innerWidth,provider+' collapsed preview fits viewport');
    summary.click();check(details.open&&full.textContent===multiline&&full.getBoundingClientRect().height>0,provider+' full quote remains expandable');
    input.focus();check(quotes.action.hidden&&quotes.quotes[0].text===multiline,provider+' input focus hides action while retaining quote');
-  }finally{quotes.layoutObserver?.disconnect();quotes.reset();root.remove();marker.replaceWith(original);getSelection().removeAllRanges();}
+   selection.removeAllRanges();selection.addRange(range);quotes.capture();
+   messages.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true,pointerType:'mouse',pointerId:9,button:0}));
+   window.dispatchEvent(new Event('blur'));
+   check(quotes.action.hidden&&!quotes.snapshot,provider+' interrupted drag clears the old quote selection');
+   messages.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true,pointerType:'touch',pointerId:10,button:0}));
+   quotes.capture();
+   check(!quotes.action.hidden&&quotes.snapshot?.text==='Selected repl',provider+' touch selection is available before pointer release');
+  }finally{quotes.reset();root.remove();marker.replaceWith(original);getSelection().removeAllRanges();}
  }
  return results;
 };

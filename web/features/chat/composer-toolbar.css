@@ -31,6 +31,12 @@
 .custom-composer .toolbar-top {
   margin: 0;
 }
+.custom-composer .toolbar-top > .plain {
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .custom-composer .toolbar-bottom {
   padding-top: 4px;
 }
