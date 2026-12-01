@@ -10,7 +10,7 @@ import uuid
 from concurrent.futures import Future, TimeoutError
 
 from bridge.clients.codex.ipc_json import FrameReader
-from bridge.clients.codex.transport import connect_stream, endpoint_identity
+from bridge.clients.codex.transport import WINDOWS_DESKTOP_PIPE, connect_stream, endpoint_identity
 
 
 KNOWN_STREAM_VERSIONS = frozenset((11, 13))
@@ -162,13 +162,16 @@ class DesktopIPC:
                 return
             with self.lock:
                 generation = self.generation
+            # A failed relay may only fall back to the official Desktop's local pipe.
+            direct_fallback = (sys.platform == 'win32' and not shared_only and
+                               str(self.original_path).casefold() == WINDOWS_DESKTOP_PIPE)
             hosted = None
             if self.codex_home is not None:
                 from bridge.clients.codex.desktop_runtime import hosted_endpoint
                 try:
                     hosted = hosted_endpoint(self.codex_home)
                 except (OSError, ValueError, KeyError, TypeError) as exc:
-                    if sys.platform != 'win32' or shared_only:
+                    if not direct_fallback:
                         raise IPCError('原生桌面连接身份无法核验，请在账号管理中检查连接状态。') from exc
             if shared_only and hosted is None:
                 raise IPCError(SHARED_DESKTOP_UNAVAILABLE)
@@ -184,11 +187,11 @@ class DesktopIPC:
                     generation = self.generation
             try:
                 first_deadline = deadline
-                if hosted and not shared_only and sys.platform == 'win32' and deadline is not None:
+                if hosted and direct_fallback and deadline is not None:
                     first_deadline = (time.monotonic() + deadline) / 2
                 return self._connect_endpoint(hosted, generation, first_deadline)
             except (IPCError, OSError, KeyError, TypeError, ValueError):
-                if not hosted or shared_only or sys.platform != 'win32':
+                if not hosted or not direct_fallback:
                     raise
             # Only the read-only connection handshake is retried. The original
             # pipe never receives the shared adapter's token or any queued write.

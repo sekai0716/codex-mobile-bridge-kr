@@ -6,9 +6,12 @@ from bridge.platforms.posix.transport import connect_stream as connect_unix_stre
 from bridge.platforms.windows.transport import WindowsPipe
 
 
+WINDOWS_DESKTOP_PIPE = r'\\.\pipe\codex-ipc'
+
+
 def ipc_endpoint(codex_home):
     if os.name == 'nt':
-        return r'\\.\pipe\codex-ipc'
+        return WINDOWS_DESKTOP_PIPE
     return str(Path(codex_home) / 'ipc/ipc.sock')
 
 

@@ -192,7 +192,7 @@ class WindowsRelayTests(unittest.TestCase):
         self.assertEqual(other.read_bytes(),data)
 
     def test_failed_shared_route_allows_only_an_independent_handshake(self):
-        client=ipc.DesktopIPC('original',codex_home=self.root)
+        client=ipc.DesktopIPC(r'\\.\pipe\codex-ipc',codex_home=self.root)
         with patch.object(ipc.sys,'platform','win32'), \
              patch.object(runtime,'hosted_endpoint',return_value={'path':'relay','generation':'g','controlToken':'private'}), \
              patch.object(client,'_connect_endpoint',side_effect=[ipc.IPCError('relay unavailable'),None]) as connect:
@@ -205,6 +205,10 @@ class WindowsRelayTests(unittest.TestCase):
             self.assertIsNone(connect.call_args.args[0])
             with self.assertRaises(ipc.IPCError): client.connect(shared_only=True)
             self.assertEqual(connect.call_count,1)
+            custom = ipc.DesktopIPC(r'\\.\pipe\custom', codex_home=self.root)
+            with patch.object(custom, '_connect_endpoint') as custom_connect:
+                with self.assertRaises(ipc.IPCError): custom.connect()
+                custom_connect.assert_not_called()
 
     def test_repeated_open_only_activates_the_existing_verified_window(self):
         from bridge.clients import lifecycle
