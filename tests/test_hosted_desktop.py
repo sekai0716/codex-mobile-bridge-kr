@@ -14,9 +14,11 @@ from unittest.mock import Mock
 
 from bridge.clients.codex import desktop_runtime as runtime
 from bridge.clients.codex.desktop_stdio import DesktopStdio
-from bridge.clients.codex.app_server import AppServerRequestNotSent, AppServerUnavailable, AppServerUnknownResult
+from bridge.clients.codex.app_server import (AppServerRequestNotSent, AppServerUnavailable, AppServerUnknownResult,
+                                            AppServerUnsupported)
 from bridge.clients.codex.desktop_host import HostedSessions, CONTROL_METHODS, _Follower, MetadataClient
 from bridge.clients.codex.ipc import DesktopIPC, IPCError, validate_stream_state
+from bridge.features.sessions.model import permission_mode
 
 
 class HostedOwnerTests(unittest.TestCase):
@@ -204,6 +206,7 @@ class HostedSessionTests(unittest.TestCase):
                 self.items = []
                 value = {'thread': copy.deepcopy(self.thread)}
             elif method == 'turn/steer': value = {'turnId': params['expectedTurnId']}
+            elif method == 'thread/settings/update': value = {}
             else: raise AssertionError(method)
             self.router.from_native({'id': message['id'], 'result': value})
         self.router = DesktopStdio(write, self.app.append, lambda value: None, control_methods=CONTROL_METHODS)
@@ -419,6 +422,47 @@ class HostedSessionTests(unittest.TestCase):
         self.assertEqual(sent[0]['params']['threadId'], 't')
         self.assertNotIn('modelProvider', sent[0]['params'])
         self.assertNotIn('cwd', sent[0]['params'])
+
+    def test_desktop_permission_presets_are_confirmed_by_the_native_event(self):
+        state = self.sessions.attach('t')
+        for mode, profile, approval, reviewer, sandbox in (
+                ('ask', ':workspace', 'on-request', 'user', 'workspaceWrite'),
+                ('auto-review', ':workspace', 'on-request', 'auto_review', 'workspaceWrite'),
+                ('full-access', ':danger-full-access', 'never', 'user', 'dangerFullAccess')):
+            with self.subTest(mode=mode):
+                settings = {'permissions': profile, 'approvalPolicy': approval, 'approvalsReviewer': reviewer}
+                descriptor = {'id': profile, 'extends': None}
+                desktop_settings = {**settings, 'activePermissionProfile': descriptor}
+                start = len(self.writes)
+                result = self.sessions.call('t', 'thread-follower-update-thread-settings',
+                                            {'threadSettings': desktop_settings})
+                sent = [m['params'] for m in self.writes[start:] if m.get('method') == 'thread/settings/update']
+                self.assertEqual(sent, [{'threadId': 't', **settings}])
+                self.assertEqual(desktop_settings['activePermissionProfile'], descriptor)
+                self.assertEqual(result, {'applied': True})
+                self.assertEqual(permission_mode(self.sessions.states['t']), permission_mode(state))
+                self.router.from_native({'method': 'thread/settings/updated', 'params': {'threadId': 't',
+                    'threadSettings': {'activePermissionProfile': descriptor, 'sandboxPolicy': {'type': sandbox},
+                                       'approvalPolicy': approval, 'approvalsReviewer': reviewer}}})
+                state = self.sessions.refresh('t')
+                self.assertEqual(permission_mode(state), mode)
+
+    def test_desktop_permission_profile_must_match_the_requested_native_preset(self):
+        self.sessions.attach('t')
+        settings = {'permissions': ':workspace', 'approvalPolicy': 'on-request', 'approvalsReviewer': 'user'}
+        for descriptor in (None, ':workspace', {}, {'id': ':danger-full-access'},
+                           {'id': ':workspace', 'extends': ':custom'}, {'id': ':workspace', 'extra': True}):
+            with self.subTest(descriptor=descriptor), self.assertRaises(AppServerRequestNotSent):
+                self.sessions.call('t', 'thread-follower-update-thread-settings',
+                                   {'threadSettings': {**settings, 'activePermissionProfile': descriptor}})
+        with self.assertRaises(AppServerRequestNotSent):
+            self.sessions.call('t', 'thread-follower-update-thread-settings', {'threadSettings': {
+                'model': 'original-model', 'activePermissionProfile': {'id': ':workspace'}}})
+        for extra in ({'cwd': '/other'}, {'approvalPolicy': 'never'}):
+            with self.subTest(extra=extra), self.assertRaises(AppServerUnsupported):
+                self.sessions.call('t', 'thread-follower-update-thread-settings', {'threadSettings': {
+                    **settings, 'activePermissionProfile': {'id': ':workspace'}, **extra}})
+        self.assertFalse(any(m.get('method') == 'thread/settings/update' for m in self.writes))
 
     def test_native_edit_preserves_attachments_and_reverts_only_the_confirmed_turn(self):
         self.items.insert(0, {'turnId': 'turn', 'item': {'type': 'userMessage', 'id': 'user',

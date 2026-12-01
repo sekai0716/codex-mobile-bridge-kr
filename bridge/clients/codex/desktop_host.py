@@ -226,6 +226,17 @@ class HostedSessions(CliSessions):
                 raise AppServerRequestNotSent('原生聊天控制格式已变化，操作未发送，请更新 Bridge') from exc
 
     def call(self, thread_id, desktop_method, params, timeout=30):
+        if desktop_method == 'thread-follower-update-thread-settings':
+            settings = params.get('threadSettings')
+            if isinstance(settings, dict) and 'activePermissionProfile' in settings:
+                # Desktop echoes the selected profile. The native update accepts only its ID.
+                native = settings.copy()
+                profile = native.pop('activePermissionProfile')
+                profile_id = native.get('permissions')
+                if (not isinstance(profile_id, str) or
+                        profile not in ({'id': profile_id}, {'id': profile_id, 'extends': None})):
+                    raise AppServerRequestNotSent('선택한 데스크톱 권한 프로필을 확인할 수 없습니다.')
+                params = {**params, 'threadSettings': native}
         if desktop_method != 'thread-follower-edit-last-user-turn':
             return super().call(thread_id, desktop_method, params, timeout)
         self._check_joined_identity(thread_id)
