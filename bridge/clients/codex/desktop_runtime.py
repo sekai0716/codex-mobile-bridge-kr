@@ -191,13 +191,13 @@ def record_preparation(home, request_id, *, complete=False):
         'requestId': request_id, 'state': 'complete' if complete else 'pending'}))
 
 
-def configure(home, application, cli):
+def configure(home, application, cli, *, windows_sandbox=None):
     """Called only after the lifecycle owner has verified idle and normal exit."""
     if sys.platform not in SUPPORTED_PLATFORMS:
         raise ValueError('此系统尚未验证 Codex 共享接入')
     # GUI exit precedes the adapter's cooperative proxy/native shutdown.
     with exclusive_lock(home, 'runtime', timeout=35):
-        _configure(home, application, cli)
+        _configure(home, application, cli, windows_sandbox=windows_sandbox)
 
 
 def wait_stopped(home, *, timeout=35):
@@ -210,7 +210,7 @@ def wait_stopped(home, *, timeout=35):
             require_inactive(_read(active))
 
 
-def _configure(home, application, cli):
+def _configure(home, application, cli, *, windows_sandbox=None):
     root = private_directory(directory(home))
     active = root / 'active.json'
     if active.exists() or active.is_symlink():
@@ -221,6 +221,8 @@ def _configure(home, application, cli):
              'application': os.path.normcase(str(Path(application).resolve())), 'cli': str(Path(cli).resolve())}
     if sys.platform == 'win32':
         value.update(launcher_settings(application))
+        if isinstance(windows_sandbox, bool):
+            value['windowsSandboxService'] = windows_sandbox
         _write(root / 'settings.json', json.dumps(value))
         return
     if sys.platform == 'linux':
@@ -253,10 +255,13 @@ def launcher_settings(application):
     from bridge.platforms.windows.discovery_ext import application_user_model_id, application_execution_alias
     identity = application_user_model_id(application)
     packaged = any((parent / 'AppxManifest.xml').is_file() for parent in Path(application).parents)
-    if packaged and not identity:
+    from bridge.platforms.windows.package_runtime import APP_ID
+    if packaged and identity != APP_ID:
         raise ValueError('无法核验 Codex 安装包身份；尚未改变原生连接设置')
-    if packaged and application_execution_alias(application) is None:
-        raise ValueError('无法核验 Codex 应用启动别名；尚未改变原生连接设置')
+    if packaged:
+        alias = application_execution_alias(application)
+        if alias is None or alias.name.casefold() != 'chatgpt-desktop.exe':
+            raise ValueError('无法核验 Codex 应用启动别名；尚未改变原生连接设置')
     return {'launcher': str(Path(sys.executable).resolve()), 'sandboxFamily': identity.split('!')[0]}
 
 
@@ -285,8 +290,11 @@ def launch_environment(home, application):
         launcher = Path(value['launcher'])
         if not launcher.is_file() or launcher.resolve() != Path(sys.executable).resolve():
             raise DesktopRuntimeOutdated('网关程序已变化，请重新初始化 Codex 原生连接')
-        return {'CODEX_CLI_PATH': str(launcher), 'CMB_CODEX_DESKTOP_CONFIGURATION': str(directory(home) / 'settings.json'),
-                'CODEX_APP_SERVER_WS_URL': '', 'CODEX_APP_SERVER_FORCE_CLI': '0'}
+        env = {'CODEX_CLI_PATH': str(launcher), 'CMB_CODEX_DESKTOP_CONFIGURATION': str(directory(home) / 'settings.json'),
+               'CODEX_APP_SERVER_FORCE_CLI': '0'}
+        if isinstance(value.get('windowsSandboxService'), bool):
+            env['CMB_CODEX_DESKTOP_SANDBOX'] = '1' if value['windowsSandboxService'] else '0'
+        return env
     root = directory(home)
     launcher = root / 'codex-cli'
     if sys.platform == 'linux' and value.get('transport') != 'desktop-stdio':
@@ -577,22 +585,41 @@ def hosted_endpoint(home):
 def server_arguments(arguments, socket_path):
     """Select only the Desktop stdio server, preserving every native override."""
     args = list(arguments)
-    try:
-        i = args.index('app-server')
-    except ValueError:
+    i = 0
+    while i < len(args) and args[i] != 'app-server':
+        token = args[i]
+        if token in ('-c', '--config'):
+            if i + 1 >= len(args) or '=' not in args[i+1]:
+                return None
+            i += 2
+        elif token in ('--plugin-mcp-launch-cwd', '--mcp-launch-cwd'):
+            i += 4
+        elif token.startswith(('--config=', '-c=')) and '=' not in token.partition('=')[2]:
+            return None
+        elif not token.startswith('-') or token in ('--help', '-h', '--version', '-V'):
+            return None
+        else:
+            i += 1
+            if '=' not in token and i < len(args) and not args[i].startswith('-') and args[i] != 'app-server':
+                i += 1
+    if i >= len(args):
         return None
     # Keep global feature/config additions before the unchanged subcommand.
     # One-shot native invocations never consume a Desktop initialize message.
-    if any(token in ('--help', '-h', '--version', '-V') for token in args[:i]):
-        return None
     result = args[:i + 1]
     i += 1
     auxiliary_position = True
     while i < len(args):
         token = args[i]
-        if token in ('-c', '--config') and i + 1 < len(args):
+        if token in ('-c', '--config'):
+            if i + 1 >= len(args) or '=' not in args[i + 1]:
+                return None
             result.extend(args[i:i + 2]); i += 2
-        elif token.startswith('--config=') or token == '--analytics-default-enabled':
+        elif token.startswith(('--config=', '-c=')):
+            if '=' not in token.partition('=')[2]:
+                return None
+            result.append(token); i += 1
+        elif token == '--analytics-default-enabled':
             result.append(token); i += 1
         elif token in ('--plugin-mcp-launch-cwd', '--mcp-launch-cwd'):
             if i + 3 >= len(args):

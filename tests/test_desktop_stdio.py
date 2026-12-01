@@ -24,7 +24,8 @@ class WindowsAuxiliaryCommandTests(unittest.TestCase):
         config = {'version': 1, 'home': str(home), 'launcher': sys.executable,
                   'cli': 'native.exe', 'sandboxFamily': 'OpenAI.Codex_fixture'}
         configuration = windows_runtime.directory(home) / 'settings.json'
-        env = {'CMB_CODEX_DESKTOP_CONFIGURATION': str(configuration), 'CODEX_HOME': str(home)}
+        env = {'CMB_CODEX_DESKTOP_CONFIGURATION': str(configuration), 'CODEX_HOME': str(home),
+               'CODEX_CLI_PATH': sys.executable, 'CODEX_APP_RUNTIME_CLI_PATH': sys.executable}
         with patch.dict(sys.modules, {'msvcrt': SimpleNamespace(setmode=Mock())}), \
              patch.object(windows_runtime, '_read', return_value=config), \
              patch.object(windows_runtime.os, 'O_BINARY', 0, create=True), \
@@ -39,7 +40,8 @@ class WindowsAuxiliaryCommandTests(unittest.TestCase):
                 with self.subTest(arguments=args):
                     self.assertEqual(windows_runtime.run(str(configuration), args), 23)
                     call.assert_called_with(['native.exe', *args],
-                        env={'CODEX_HOME': str(home), 'CODEX_WINDOWS_SANDBOX_PACKAGE_FAMILY': 'OpenAI.Codex_fixture'},
+                        env={'CODEX_HOME': str(home), 'CODEX_WINDOWS_SANDBOX_PACKAGE_FAMILY': 'OpenAI.Codex_fixture',
+                             'CODEX_CLI_PATH': 'native.exe', 'CODEX_APP_RUNTIME_CLI_PATH': 'native.exe'},
                         stdin=windows_runtime.sys.stdin, stdout=windows_runtime.sys.stdout,
                         stderr=windows_runtime.sys.stderr,
                         creationflags=0x08000000)

@@ -42,6 +42,12 @@ macOS arm64 Test 从独立 r4 目录运行，8788 已自动切换；切换前后
 
 初始化一次后，Windows 原图标和受支持 Linux 菜单启动可以自动加载原有共享连接；手动初始化在最外层保留。代价是一个 Windows 用户环境变量、私有分派组件或 Linux 用户菜单覆盖，均不改原 App 内容。后续只增加功能且保留现有底层接口的版本不依赖版本或缓存名白名单；移除 CLI override、改变初始化身份、关键控制结构或打包布局时仍需重新适配。
 
+## Windows 原生工具的 CLI 路径
+
+Desktop 保留 GUI 的共享分派器。原生 app-server 以随当前注册包提供的 CLI 启动，子进程不继承 Bridge 的配置入口。辅助 CLI 和桌面管理的 Node REPL、Computer Use、Artifact Session 只修复仍指向本次 Bridge 的路径。用户指定的其他工具路径保留。独立更新的 Computer Use 清单只允许把本 Bridge 路径改回已核验的包内 CLI。
+
+Windows 注册沙箱的采样限于同一会话、所选 GUI 的原生服务子树。没有样本或同优先级样本冲突时保留未知状态。已确认的注册模式通过系统执行别名启动，并在共享准备完成前核对 GUI、中继和原生 CLI 的包全名。直接 IPC 和共享管道的探测只执行握手；未知结果的操作不重发。
+
 ## 历史笔记核对
 
 - [macOS 普通启动](2026-11-22-codex-ordinary-launch.md)：部分重叠，保留 macOS 决策与原验证，本篇补齐 Windows/Linux。

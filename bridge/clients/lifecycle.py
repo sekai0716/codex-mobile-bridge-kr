@@ -308,7 +308,12 @@ def launch_client(descriptor, *, allow_native_relaunch=False, allow_unprepared_c
         return launch_profile(descriptor, allow_native_relaunch=allow_native_relaunch)
     if descriptor.get('id') == 'deepseek':
         return launch_deepseek(descriptor)
-    if inspect_client(descriptor)['running']:
+    current = inspect_client(descriptor)
+    if current['running']:
+        if (allow_unprepared_codex and sys.platform == 'win32' and descriptor['id'] == 'codex' and not current.get('unknown')
+                and len(current.get('mainPids', [])) == 1):
+            from bridge.platforms.windows.desktop import activate_existing
+            activate_existing(descriptor['executable'], current['mainPids'][0])
         return {'running': True, 'launched': False}
     app = _app(descriptor, launching=True)
     if descriptor['id'] == 'codex':

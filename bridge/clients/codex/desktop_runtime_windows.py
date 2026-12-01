@@ -19,6 +19,7 @@ from .desktop_runtime import (VERSION, _read, _write, directory, exclusive_lock,
                               process_identity, require_inactive, server_arguments, verify_record)
 from .desktop_runtime_host import _forward_input
 from .desktop_stdio import DesktopStdio, MAX_LINE, METADATA_METHODS
+from .windows_tool_paths import WindowsToolPaths
 
 
 NAME = 'codex-desktop'
@@ -84,8 +85,13 @@ def ordinary_run(configuration, arguments):
     if hashlib.sha256(helper.read_bytes()).hexdigest() != helper.parent.name:
         raise ValueError('普通启动分派器身份已变化')
     parent = process_identity(dispatcher['parent'])
-    cli = codex_launch.bundled_cli(parent['image'], record.get('cliRelative'))
     selected_app = codex_launch.selected_application(parent['image'], record)
+    # The immutable dispatcher can be checked from PowerShell without starting
+    # Desktop. Only the read-only version query may use the registered GUI here.
+    standalone_version = (not selected_app and arguments in (['--version'], ['-V'])
+                          and Path(record['dispatcher']).resolve() == helper.resolve())
+    source_app = config['application'] if standalone_version else parent['image']
+    cli = codex_launch.bundled_cli(source_app, record.get('cliRelative'))
     if selected_app and record.get('cliRelative') is None:
         from bridge.platforms.windows.discovery import cached_runtime_candidates
         candidates=cached_runtime_candidates(record['cli'])
@@ -93,7 +99,8 @@ def ordinary_run(configuration, arguments):
     current_home = Path(os.environ.get('CODEX_HOME') or Path(os.environ['USERPROFILE'])/'.codex').resolve()
     sqlite_home = Path(os.environ.get('CODEX_SQLITE_HOME') or current_home).resolve()
     if current_home != home or sqlite_home != home or not selected_app:
-        env = {k:v for k,v in os.environ.items() if k != 'CMB_CODEX_DESKTOP_CONFIGURATION'}
+        paths = WindowsToolPaths({**config, 'cli': cli}, dispatcher)
+        env = paths.environment(os.environ, config.get('sandboxFamily') if selected_app else None)
         return subprocess.call([cli, *arguments], env=env, stdin=sys.stdin, stdout=sys.stdout,
                                stderr=sys.stderr, creationflags=subprocess.CREATE_NO_WINDOW)
     from .desktop_runtime import desktop_owner
@@ -115,6 +122,35 @@ def ordinary_run(configuration, arguments):
     return run(configuration, arguments, dispatcher=dispatcher)
 
 
+def _desktop_initialize(message):
+    if not isinstance(message, dict) or message.get('method') != 'initialize' or type(message.get('id')) not in (int, str):
+        return False
+    params = message.get('params')
+    client = params.get('clientInfo') if isinstance(params, dict) else None
+    return isinstance(client, dict) and client.get('name') == 'Codex Desktop'
+
+
+def _forward_auxiliary(cli, arguments, env, first, source):
+    child = subprocess.Popen([cli, *arguments], env=env, stdin=subprocess.PIPE,
+                             stdout=sys.stdout, stderr=sys.stderr, creationflags=subprocess.CREATE_NO_WINDOW)
+
+    def feed():
+        try:
+            with child.stdin as sink:
+                sink.write(first)
+                sink.flush()
+                read = getattr(source, 'read1', source.read)
+                while block := read(64 * 1024):
+                    sink.write(block)
+                    sink.flush()
+        except BrokenPipeError:
+            pass  # A one-shot native caller may finish without consuming the rest.
+
+    # A native exit must reach Desktop even if it still holds its input pipe open.
+    threading.Thread(target=feed, daemon=True).start()
+    return child.wait()
+
+
 def run(configuration, arguments, *, dispatcher=None):
     from bridge.platforms.windows import local_service as native
     import msvcrt
@@ -126,51 +162,63 @@ def run(configuration, arguments, *, dispatcher=None):
     if (config.get('version') != VERSION or path != directory(home) / 'settings.json'
             or Path(config['launcher']).resolve() != Path(sys.executable).resolve()):
         raise ValueError('原生共享连接配置不匹配')
-    env = dict(os.environ)
-    env.pop('CMB_CODEX_DESKTOP_CONFIGURATION', None)
-    # Desktop's override bootstrap removes this variable. Preserve the exact
-    # registered package identity instead of weakening its native sandbox.
-    if config.get('sandboxFamily'):
-        env['CODEX_WINDOWS_SANDBOX_PACKAGE_FAMILY'] = config['sandboxFamily']
+    paths = WindowsToolPaths(config, dispatcher)
     cli = config['cli']
+    family = config.get('sandboxFamily')
+    from bridge.platforms.windows.package_runtime import APP_ID, FAMILY, verify_packages
+    if family == FAMILY:
+        bundled = Path(config['application']).parent / 'resources/codex.exe'
+        if not bundled.is_file() or not bundled.samefile(cli):
+            raise ValueError('Codex 앱 관리에서 현재 패키지의 resources/codex.exe를 선택하세요.')
     if server_arguments(arguments, Path('unused.sock')) is None:
         # Windows CRT process overlay can crash before forwarding startup output.
-        return subprocess.call([cli, *arguments], env=env, stdin=sys.stdin, stdout=sys.stdout,
+        return subprocess.call([cli, *arguments], env=paths.environment(os.environ, family), stdin=sys.stdin, stdout=sys.stdout,
                                stderr=sys.stderr, creationflags=subprocess.CREATE_NO_WINDOW)
+    first = sys.stdin.buffer.readline(MAX_LINE + 2)
+    try:
+        initialize = json.loads(first) if len(first) <= MAX_LINE + 1 else None
+    except (ValueError, UnicodeError):
+        initialize = None
+    if not _desktop_initialize(initialize):
+        return _forward_auxiliary(cli, arguments, paths.environment(os.environ, family), first, sys.stdin.buffer)
     from .desktop_runtime import desktop_owner
-    parent = process_identity(dispatcher['parent'] if dispatcher else os.getppid())
-    app, host = desktop_owner(parent, config['application'])
+    try:
+        parent = process_identity(dispatcher['parent'] if dispatcher else os.getppid())
+        app, host = desktop_owner(parent, config['application'])
+    except (OSError, ValueError):
+        # Another caller may identify its client as Desktop. It still owns
+        # its native stdio stream and never acquires the Desktop relay.
+        return _forward_auxiliary(cli, arguments, paths.environment(os.environ, family), first, sys.stdin.buffer)
+    env = paths.environment(os.environ, family, main=True)
     if (Path(env.get('CODEX_HOME', '')).resolve() != home
             or Path(env.get('CODEX_SQLITE_HOME') or home).resolve() != home):
         raise ValueError('原生共享连接与当前 App 或配置目录不匹配')
-    first = sys.stdin.buffer.readline(MAX_LINE + 2)
-    if len(first) > MAX_LINE + 1:
-        raise ValueError('原生初始化消息过大')
-    try:
-        initialize = json.loads(first)
-    except (ValueError, UnicodeError):
-        initialize = None
-    if not (isinstance(initialize, dict) and initialize.get('method') == 'initialize'
-            and initialize.get('params', {}).get('clientInfo', {}).get('name') == 'Codex Desktop'):
-        # This launcher can also be used by an auxiliary native CLI caller.
-        child = subprocess.Popen([cli, *arguments], env=env, stdin=subprocess.PIPE,
-                                 stdout=sys.stdout, stderr=sys.stderr, bufsize=0,
-                                 creationflags=subprocess.CREATE_NO_WINDOW)
-        try:
-            child.stdin.write(first)
-            for line in sys.stdin.buffer:
-                child.stdin.write(line)
-        finally:
-            child.stdin.close()
-        return child.wait()
+    # Use the native command's last explicit setting. A cold launch with no
+    # observation leaves the vendor's sandbox configuration alone.
+    from .windows_sandbox import KEY, server_mode
+    _, command_mode, explicit = server_mode(arguments)
+    registered = command_mode if explicit else not dispatcher and os.environ.get('CMB_CODEX_DESKTOP_SANDBOX') == '1'
+    env.pop('CODEX_WINDOWS_REGISTERED_CORE', None)
+    if family == FAMILY:
+        from bridge.platforms.windows.discovery_ext import application_user_model_id
+        if application_user_model_id(config['application']) != APP_ID:
+            raise ValueError('Windows에 등록된 공식 Codex 앱을 확인할 수 없습니다.')
+        owners = (app['pid'], os.getpid()) if registered else (app['pid'],)
+        verify_packages(config['application'], *owners)
+        paths.managed_manifest = True
+    if registered and family == FAMILY:
+        env['CODEX_WINDOWS_REGISTERED_CORE'] = '1'
+        if not explicit:
+            arguments = [*arguments, '-c', KEY+'=true']
     with exclusive_lock(home, 'runtime'):
+        paths.repair_manifest()
         if host is not None:
             from .desktop_host import serve
-            return serve(config, app, host, arguments, initialize, env, dispatcher=dispatcher)
-        return _serve(config, app, arguments, initialize, env, native, dispatcher=dispatcher)
+            return serve(config, app, host, arguments, initialize, env, dispatcher=dispatcher, prepare_request=paths.request)
+        return _serve(config, app, arguments, initialize, env, native, dispatcher=dispatcher, prepare_request=paths.request)
 
 
-def _serve(config, app, arguments, initialize, env, native, *, dispatcher=None):
+def _serve(config, app, arguments, initialize, env, native, *, dispatcher=None, prepare_request=None):
     root = directory(config['home'])
     active = root / 'active.json'
     if active.exists():
@@ -209,7 +257,7 @@ def _serve(config, app, arguments, initialize, env, native, *, dispatcher=None):
         record['ready'] = True
         _write(active, json.dumps(record))
 
-    router = DesktopStdio(write, emit, initialized)
+    router = DesktopStdio(write, emit, initialized, prepare_request=prepare_request)
 
     def handle(connection):
         try:
@@ -290,6 +338,9 @@ def _serve(config, app, arguments, initialize, env, native, *, dispatcher=None):
         record['runtime'] = process_identity(child.pid)
         if record['runtime']['parent'] != os.getpid() or record['runtime']['image'] != os.path.normcase(config['cli']):
             raise ValueError('原生运行时子进程身份不匹配')
+        if env.get('CODEX_WINDOWS_REGISTERED_CORE') == '1':
+            from bridge.platforms.windows.package_runtime import verify_packages
+            record['packageFullName'] = verify_packages(config['application'], app['pid'], os.getpid(), child.pid)
         _write(active, json.dumps(record))
         endpoint = '\\\\.\\pipe\\cmb-rpc-' + NAME + '-' + secrets.token_hex(16)
         listener = native.listener(endpoint)

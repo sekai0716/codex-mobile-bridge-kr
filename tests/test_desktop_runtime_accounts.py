@@ -34,6 +34,7 @@ class DesktopRuntimeAccountsTests(unittest.TestCase):
             'settings': patch.object(desktop_runtime, 'settings', return_value=None),
             'validate_runtime': patch.object(desktop_runtime, 'validate_runtime'),
             'launcher_settings': patch.object(desktop_runtime, 'launcher_settings', return_value={}),
+            'windows_route': patch('bridge.clients.codex.windows_recovery.ready_route', return_value=None),
             'configure': patch.object(desktop_runtime, 'configure'),
             'ordinary_launch': patch.object(desktop_runtime, 'enable_ordinary_launch', return_value=True),
             'connect': patch.object(desktop_runtime, 'connect', return_value=Mock()),
@@ -490,6 +491,22 @@ class DesktopRuntimeAccountsTests(unittest.TestCase):
             self.run_initialization()
         self.assertEqual(self.manager.state['phase'], 'complete')
         self.assertEqual(order, ['normal-quit', 'exited', 'configure', 'start', 'ready'])
+
+    def test_windows_recovered_direct_pipe_and_replaced_owner_cancel_a_pending_restart(self):
+        self.mocks['identity'].return_value = {'pid': 41, 'image': os.path.normcase(str(self.app.executable)), 'created': 12345, 'session': 1, 'parent': 10}
+        self.mocks['windows_route'].side_effect = [None, 'direct', None]
+        self.mocks['inspect'].side_effect = [self.running] * 3
+        with patch.object(accounts_module, 'sys', SimpleNamespace(platform='win32')), \
+             patch('bridge.platforms.windows.codex_daemon_env.read_process_environment', return_value=({'CODEX_HOME': str(self.home)}, None)), \
+             patch('bridge.platforms.windows.desktop.commands', return_value={41: str(self.app.executable)}):
+            self.run_initialization()
+            self.assertEqual(self.manager.desktop_preparation, {'state':'ready', 'route':'direct'})
+            self.manager.desktop_preparation = {'state':'waiting', 'instance':{'pid':41, 'created':12344}}
+            self.value['requestId'] = str(uuid.uuid4())
+            self.run_initialization()
+        self.assertEqual(self.manager.state['phase'], 'failed')
+        self.mocks['stop'].assert_not_called()
+        self.app.start.assert_not_called()
 
     def test_windows_unconfirmed_quit_never_configures_or_launches_a_second_app(self):
         self.mocks['identity'].return_value = {'pid': 41, 'image': os.path.normcase(str(self.app.executable)), 'created': 12345, 'session': 1, 'parent': 10}

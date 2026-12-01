@@ -47,10 +47,15 @@ class CodexLauncher {
         } finally { Marshal.FreeHGlobal(buffer); }
     }
 
-    static int Run(string executable, IEnumerable<string> arguments) {
+    static int Run(string executable, IEnumerable<string> arguments, string nativeOverride = null) {
         var info = new ProcessStartInfo(executable, String.Join(" ", arguments.Select(Quote)));
         info.UseShellExecute = false; info.CreateNoWindow = true;
         info.EnvironmentVariables.Remove("CMB_CODEX_DESKTOP_CONFIGURATION");
+        info.EnvironmentVariables.Remove("CMB_CODEX_DESKTOP_SANDBOX");
+        if (nativeOverride != null)
+            foreach (var key in new[] {"CODEX_CLI_PATH", "CODEX_APP_RUNTIME_CLI_PATH"})
+                if (String.Equals(info.EnvironmentVariables[key], nativeOverride, StringComparison.OrdinalIgnoreCase))
+                    info.EnvironmentVariables[key] = executable;
         // .NET Framework only sets STARTF_USESTDHANDLES when a stream is
         // redirected. Without it, a no-window child can lose the App's pipes.
         // Keep stdin/stdout on their original byte handles; drain stderr as
@@ -93,7 +98,7 @@ class CodexLauncher {
                 foreach (string relative in new[] { @"resources\codex.exe", @"resources\codex-cli\bin\codex.exe" }) {
                     string native = Path.Combine(folder, relative);
                     if (File.Exists(native) && !String.Equals(native, own, StringComparison.OrdinalIgnoreCase))
-                        return Run(native, args);
+                        return Run(native, args, own);
                 }
             }
             throw new IOException("Codex bundled executable is unavailable");
