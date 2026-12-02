@@ -161,6 +161,7 @@ class LiveSession:
         self.notification_connecting = False
         self.activity_only = False
         self.touched = time.monotonic()
+        self.sidebar_touched = None
         self.condition = threading.Condition(threading.RLock())
         self.attach_lock = threading.Lock()
         self.activation_lock = threading.Lock()
@@ -171,6 +172,7 @@ class LiveSession:
         self.tool_image_cache = image_cache if image_cache is not None else TOOL_IMAGE_CACHE
         self.timeline.image_cache = self.tool_image_cache
         self.sync_timeline = Timeline(self.tool_image_cache)
+        self.last_timeline_sync = False
         self.tool_images = {}
         self.tool_images_sequence = -1
 
@@ -264,6 +266,36 @@ class LiveSession:
                 and self.state and ordered_turns(self.state)):
             return
         self.changed()
+
+    def release_idle_views(self):
+        # Preserve the most recently served projection for a quick reopen. The
+        # other projection and old incremental versions can be rebuilt locally.
+        with self.condition:
+            if (time.monotonic() - self.touched <= 300 or self.viewers or self.watched
+                    or self.runtime != 'desktop' or self.origin != 'desktop'
+                    or self.history_refreshing or self.sync_history_lock.locked()
+                    or self.connecting or self.activating or self.discovering or self.native_attaching
+                    or self.notification_connecting or self.owner_probe_inflight or self.approval_claims):
+                return
+            current, other = ((self.sync_timeline, self.timeline) if self.last_timeline_sync
+                              else (self.timeline, self.sync_timeline))
+            if other.sequence == -1 and len(current.versions) <= 1:
+                return
+            state = self.state or {}
+            if ((state.get('threadRuntimeStatus') or {}).get('type') != 'idle'
+                    or (state.get('threadGoal') or state.get('goal') or {}).get('status') == 'active'
+                    or state.get('requests') or any(turn.get('status') == 'inProgress' for turn in ordered_turns(state))
+                    or self.pending_requests()):
+                return
+            if other.sequence != -1:
+                if self.last_timeline_sync:
+                    self.timeline = Timeline(self.tool_image_cache)
+                else:
+                    self.sync_timeline = Timeline(self.tool_image_cache)
+            # An old incremental client receives the usual reset page.
+            # Current cursors, rows, details and epoch remain valid.
+            while len(current.versions) > 1:
+                current.versions.popitem(last=False)
 
     def pending_requests(self):
         if self.runtime == 'cli-observer':
@@ -3237,7 +3269,7 @@ class Bridge:
                     session.activity_only = True
                     session.origin = self.origins.get(identifier, "desktop")
                     session.access = self._access(session.origin, session)
-                session.touched = time.monotonic()
+                session.sidebar_touched = time.monotonic()
                 sessions.append(session)
             pending = [s for s in sessions if not s.connected and time.monotonic() >= s.retry_at]
             if pending and not self.activity_following:
@@ -3633,11 +3665,10 @@ class Bridge:
         uuid.UUID(thread_id)
         with self.lock:
             session = self.live.get(thread_id)
-        if session is None:
-            with self.lock:
-                session = self.live.setdefault(thread_id, LiveSession(thread_id, question_skips=self.question_skips))
+            if session is None:
+                session = self.live[thread_id] = LiveSession(thread_id, question_skips=self.question_skips)
+            session.touched = time.monotonic()
         self._load_session_origin(session)
-        session.touched = time.monotonic()
         if background:
             if attach:
                 self._refresh_async(session, force)
@@ -4455,6 +4486,7 @@ class Bridge:
             queued = [(k, dict(v)) for k, v in self.submissions.items() if k.startswith(session.id + ":") and v["status"] == "queued"]
         with session.condition:
             idle = session.connected and (session.state or {}).get('threadRuntimeStatus', {}).get('type') == 'idle'
+        has_queued = bool(queued)
         if queued and idle:
             for paused_key, paused in queued:
                 if paused.get('cliRelease'):
@@ -4478,11 +4510,19 @@ class Bridge:
                     self._attach(session, timeout=0)
             else:
                 self._refresh_async(session)
-        elif session.viewers == 0 and not queued and not session.watched and time.monotonic() - session.touched > 300:
+        elif session.viewers == 0 and not has_queued and not session.watched and time.monotonic() - session.touched > 300:
+            # A list refresh keeps the owner follower alive, without extending
+            # the lifetime of the closed chat's presentation caches.
             with self.lock:
-                if session.viewers != 0 or session.watched:
+                if (self.live.get(session.id) is not session or session.viewers or session.watched
+                        or time.monotonic() - session.touched <= 300):
                     return
-                self.live.pop(session.id, None)
+                sidebar_active = session.sidebar_touched is not None and time.monotonic() - session.sidebar_touched <= 300
+                if not sidebar_active:
+                    del self.live[session.id]
+            if sidebar_active:
+                session.release_idle_views()
+                return
             if (session.connected or session.discovering) and session.runtime != "cli":
                 try:
                     self.ipc.follow(session.id, session.owner, False, host=self.native_host)
@@ -5181,6 +5221,7 @@ class Bridge:
                     session.set_history(saved)
         with session.condition:
             session.access = self._access(session.origin, session)
+            session.last_timeline_sync = bool(sync_mode)
             projection = session.sync_timeline if sync_mode else session.timeline
             authoritative_view = self._overlay_native_goal(session, thread_id, session.timeline_view(conversation, sync_history=bool(sync_mode)))
             authoritative_view['access'] = dict(session.access)
