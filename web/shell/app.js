@@ -473,16 +473,22 @@ function sessionAccess(access){
 }
 function currentAccess(){return sessionAccess(window.OfflineChatReader?.enabled?{source:'history'}:state?.access||listRows.find(row=>row.id===currentId&&row.host===currentHost)?.access);}
 function sourceLabel(access){return access?.runtime==='wsl'?'WSL':access?.source==='cli'?'CLI':access?.source==='ide'?'VS Code':access?.source==='unknown'?t('其他来源'):'APP';}
-function knownChatTitle(value){return typeof value==='string'&&value.trim()&&value!=='未命名聊天'?value:'';}
+function knownChatTitle(chat){
+  // 이름이 저장된 채팅은 원문을 보존하고, 서버가 제목 대신 보낸 기본 표식만 제외한다.
+  const title=chat?.title;
+  if(typeof title==='string'&&title.trim()&&title!=='未命名聊天'&&title!=='이름없는 채팅')return title;
+  return typeof chat?.name==='string'&&chat.name.trim()?chat.name:'';
+}
+function displayChatTitle(chat){return knownChatTitle(chat)||t('未命名聊天');}
 function renderChatTitle(view=state){
-  const title=knownChatTitle(view?.title)||knownChatTitle(listRows.find(row=>row.id===currentId&&row.host===currentHost)?.title);
+  const title=knownChatTitle(view)||knownChatTitle(listRows.find(row=>row.id===currentId&&row.host===currentHost));
   const label=title||t(!view?'正在连接…':view.loadingHistory?'正在读取聊天…':'未命名聊天');
   if($('chat-title').textContent!==label)$('chat-title').textContent=label;
 }
 function renderList(){
   if(currentId&&isCodexClient(clientNavigation.provider))renderChatTitle();
   const displayedRows=listRows.map(row=>pinRow(row));
-  const stamp=JSON.stringify([$('list-mode').value,currentId,currentHost,listHasMore,BridgeI18n.locale(),availableSources,listRows.length?null:[listComplete,listReadFinished],displayedRows.map(row=>[row.id,row.host,row.title,row.projectKey,row.projectName,row.hostLabel,row.recency,row.lastUserInputAt,row.bridgePinned,row.pinPending,row.archived,row.access,row.orphanedSideChat])]);
+  const stamp=JSON.stringify([$('list-mode').value,currentId,currentHost,listHasMore,BridgeI18n.locale(),availableSources,listRows.length?null:[listComplete,listReadFinished],displayedRows.map(row=>[row.id,row.host,row.name,row.title,row.projectKey,row.projectName,row.hostLabel,row.recency,row.lastUserInputAt,row.bridgePinned,row.pinPending,row.archived,row.access,row.orphanedSideChat])]);
   if(stamp===listRenderStamp&&$('sessions').children.length){renderActivity();return;}
   listRenderStamp=stamp;
   const scrollTop=$('sessions').scrollTop;
@@ -508,7 +514,7 @@ function renderList(){
     }
     const button=el('button','session'+(chat.id===currentId&&chat.host===currentHost?' selected':''));
     button.dataset.id=chat.id;button.dataset.host=chat.host;
-    button.append(el('strong','',chat.title));
+    button.append(el('strong','',displayChatTitle(chat)));
     button.append(el('span','session-source',sourceLabel(sessionAccess(chat.access))||t('기타 소스')));
     const meta=el('small');meta.append(el('span','',(chat.orphanedSideChat?t('侧边聊天（主聊天不可用）')+' · ':'')+projectLabel),el('time','',chatListTime(chat.lastUserInputAt)));
     if(chat.pinPending)button.append(el('span','session-source',t('동기화 보류 중인 고정 환경설정')));
@@ -533,8 +539,8 @@ function sessionMenuContext(chat,provider='codex'){
     desktopSessions.provider===provider&&desktopSessions.sid===chat.id;
   const detail=current()?(provider==='codex'?state:desktopSessions.state):null;
   const view={...chat,...detail},access=sessionAccess(view.access),caps=view.capabilities||{},nativeId=view.nativeId||(ClientIdentity.family(provider)==='claude'?null:chat.id);
-  if (view.temporary) return {title:view.title, subtitle:t('임시 보조 채팅'), isCurrent,
-    source:{title:view.attachedParent?.title||t('메인 채팅'),open:()=>openChat(view.parentId,identity.host)}};
+  if (view.temporary) return {title:knownChatTitle(view), subtitle:t('임시 보조 채팅'), isCurrent,
+    source:{title:view.attachedParent?displayChatTitle(view.attachedParent):t('메인 채팅'),open:()=>openChat(view.parentId,identity.host)}};
   const ensure=async()=>{
     if(!isCurrent())throw Error('연결 또는 계정이 변경되었습니다. 채팅 메뉴를 다시 엽니다.');
     if(!current()){
@@ -544,7 +550,7 @@ function sessionMenuContext(chat,provider='codex'){
     }
     if(!isCurrent()||!current())throw Error('채팅이 바뀌었습니다. 채팅 메뉴를 다시 엽니다.');
   };
-  const context={title:view.title,subtitle:[clientNavigation.clients.find(client=>client.id===provider)?.name||provider,view.hostLabel||t('이 컴퓨터')].join(' · '),
+  const context={title:knownChatTitle(view),subtitle:[clientNavigation.clients.find(client=>client.id===provider)?.name||provider,view.hostLabel||t('이 컴퓨터')].join(' · '),
     isCurrent,sessionId:nativeId,pinned:sessionPins.value(identity,chat.bridgePinned),archived:!!view.archived,
     pin:pinned=>{sessionPins.set(identity,pinned);toast(t('이 기기에 저장되었습니다. 동기화 대기 중'));},
     link:provider==='codex'?window.BridgeSessionLinks.text(identity):null,
@@ -635,8 +641,8 @@ function sessionMenuContext(chat,provider='codex'){
       return result;
     };
   }
-  if(view.forkedFrom)context.source={title:view.forkedFrom.title,open:()=>openChat(view.forkedFrom.id,view.forkedFrom.host)};
-  if(view.attachedParent?.available)context.source={title:view.attachedParent.title,open:()=>openChat(view.attachedParent.id,view.attachedParent.host)};
+  if(view.forkedFrom)context.source={title:displayChatTitle(view.forkedFrom),open:()=>openChat(view.forkedFrom.id,view.forkedFrom.host)};
+  if(view.attachedParent?.available)context.source={title:displayChatTitle(view.attachedParent),open:()=>openChat(view.attachedParent.id,view.attachedParent.host)};
   return context;
 }
 window.openCodexSessionMenu=button=>{
@@ -994,7 +1000,13 @@ $('new-chat-form').onsubmit=async event=>{
     await openChat(result.id,result.host);
   }catch(e){
     if($('new-chat-dialog').open&&!stillCurrent())return;
-    if($('new-chat-dialog').open)$('new-chat-error').textContent=t(e.message)+t('; 결과가 불확실한 경우 중복 채팅을 피하기 위해 다시 시도하기 전에 목록을 새로 고치십시오.');
+    if($('new-chat-dialog').open){
+      const detail=el('span','',t(e.message)),hint=el('span');
+      detail.dataset.i18n=e.message;
+      hint.dataset.i18n='如果不确定聊天是否已创建，请先刷新聊天列表，再决定是否重试。';
+      hint.textContent=t(hint.dataset.i18n);
+      $('new-chat-error').replaceChildren(detail,el('br'),hint);
+    }
     else toast(t('채팅이 생성되었지만 아직 연결되지 않았습니다.')+t(e.message));
   }finally{
     creatingChat=false;setLanguageBusy();$('new-chat-submit').textContent=t(kind==='desktop'?'생성 및 열기':'채팅 만들기');
@@ -2194,7 +2206,8 @@ $('phone-language').onchange=()=>{
   BridgeI18n.setLanguage($('phone-language').value);BridgeI18n.apply();if(typeof accountsPanel!=="undefined")accountsPanel?.render();renderSourceFilter();renderList();
   $('new-chat-help').textContent=t($('new-chat-type').value==='cli'?'여기에서 채팅을 생성하려면 기존 CLI 프로젝트 폴더를 선택하세요.':'기존 프로젝트를 선택하거나 프로젝트 없음을 선택하여 독립적인 채팅을 만듭니다. 데스크톱 앱에서 이 채팅이 열립니다.');
   $('new-chat-submit').textContent=t($('new-chat-type').value==='desktop'?'생성 및 열기':'채팅 만들기');
-  for(const id of ['login-error','send-error','model-error','skills-error','new-chat-error','notify-error','pushplus-error','toast'])$(id).textContent=t($(id).textContent);
+  if(!$('new-chat-error').childElementCount)$('new-chat-error').textContent=t($('new-chat-error').textContent);
+  for(const id of ['login-error','send-error','model-error','skills-error','notify-error','pushplus-error','toast'])$(id).textContent=t($(id).textContent);
   for(const option of $('new-chat-project').options){const project=newChatProjects.find(p=>p.key===option.value);option.textContent=project?project.name:t(option.value==='__directory__'?'다른 폴더를 선택하세요…':'프로젝트 없음');}
   for(const option of $('new-chat-entry').options){const environment=newChatEnvironments.find(row=>row.key===option.value);if(environment?.host==='local')option.textContent=(environment.name||environment.hostLabel||'이 컴퓨터').replace('이 컴퓨터',t('이 컴퓨터'));}
   if($('model-select').querySelector('[value=__custom__]'))$('model-select').querySelector('[value=__custom__]').textContent=t('커스텀 모델…');

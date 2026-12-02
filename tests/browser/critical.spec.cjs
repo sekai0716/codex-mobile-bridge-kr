@@ -785,6 +785,34 @@ for(const surface of ['code','cowork','deepseek']){
  });
 }
 
+test('new chat folder error follows the language while the dialog is open',async({page})=>{
+  await ready(page);
+  await page.evaluate(async()=>{
+    $('new-chat-type').replaceChildren(new Option('Codex App','desktop'));
+    $('new-chat-project').replaceChildren(new Option('Project','test-key'));
+    $('new-chat-dialog').showModal();
+    const previous=api;
+    try{
+      api=async url=>{
+        if(url==='/api/projects/trust')throw Error('项目目录已变化，请重新选择目录');
+        throw Error('Unexpected request: '+url);
+      };
+      await $('new-chat-form').onsubmit({preventDefault(){}});
+    }finally{api=previous;}
+  });
+  const message=page.locator('#new-chat-error span');
+  for(const [language,expected] of [
+    ['ko',['프로젝트 폴더가 변경되었습니다. 폴더를 다시 선택해 주세요.','채팅이 만들어졌는지 확실하지 않으면 다시 시도하기 전에 채팅 목록을 새로고침해 주세요.']],
+    ['en',['The project folder has changed. Select it again.','If you’re unsure whether the chat was created, refresh the chat list before trying again.']],
+    ['zh',['项目目录已变化，请重新选择目录','如果不确定聊天是否已创建，请先刷新聊天列表，再决定是否重试。']],
+  ]){
+    await page.evaluate(lang=>{
+      const select=$('phone-language');select.value=lang;select.dispatchEvent(new Event('change'));
+    },language);
+    await expect(message).toHaveText(expected);
+  }
+});
+
 test('Codex project trust cancellation prevents creation and confirmation stays scoped',async({page})=>{
  await ready(page);
  const result=await page.evaluate(async()=>{
@@ -877,11 +905,14 @@ test('Codex chat header uses the same host title when history is still unnamed',
       const afterStale=$('chat-title').textContent;
       renderState(detail('比列表更新的原生名称'));
       const afterNative=$('chat-title').textContent;
-      return {initial,afterHistory,afterList,afterStale,afterNative};
+      BridgeI18n.setLanguage('ko');
+      persisted='未命名聊天';await loadList(true);renderState(detail('未命名聊天'));
+      const unnamed=[$('sessions').querySelector('.session strong').textContent,$('chat-title').textContent];
+      return {initial,afterHistory,afterList,afterStale,afterNative,unnamed};
     }finally{chatTimeline?.dispose();chatTimeline=null;api=old;}
   });
   expect(titles).toEqual({initial:'自动生成的标题',afterHistory:'自动生成的标题',
-    afterList:'列表收到更新后的名称',afterStale:'列表收到更新后的名称',afterNative:'比列表更新的原生名称'});
+    afterList:'列表收到更新后的名称',afterStale:'列表收到更新后的名称',afterNative:'比列表更新的原生名称',unnamed:['제목 없는 채팅','제목 없는 채팅']});
 });
 
 test('lost send response reconciles once and preserves newer composer edits', async ({page}) => {

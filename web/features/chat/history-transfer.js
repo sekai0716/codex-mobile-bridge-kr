@@ -64,7 +64,7 @@
     const reasons = {manual:'已暂停',network:'等待 Wi-Fi',offline:'等待连接网关',space:'空间不足，已暂停',error:'传输中断，点击继续'};
     const finished=task.state==='completed',preparing=task.state==='preparing',ready=task.state==='ready',failed=task.state==='prepare-error';
     status.textContent=label(finished?'传输完成':preparing?'正在准备会话':ready?'准备完成，等待开始':failed?'准备失败':task.state==='running'?'正在传输':reasons[task.reason]||'已暂停');
-    current.textContent=task.title||label('本地数据传输');current.title=current.textContent;
+    current.textContent=task.title?displayChatTitle(task):label('本地数据传输');current.title=current.textContent;
     const done=(task.processedBytes??task.downloadedBytes??0)+(task.currentBytes||0),total=task.fullBytes||task.expectedBytes||0;
     amount.textContent=preparing?(task.preparingSessions||0)+' / '+(task.sessionCount||'—')+' '+label('个会话'):size(Math.min(done,total))+' / '+size(total);
     const now=Date.now();
@@ -154,7 +154,7 @@
           count.textContent = label('已选择') + ' ' + selected.size + ' ' + label('个');
           next.disabled = loading || !selected.size;
         };
-        const text = node('span'), name = node('strong'); name.textContent = session.title;
+        const text = node('span'), name = node('strong'); name.textContent = displayChatTitle(session);
         const detail = node('small'); detail.textContent = source(session);
         text.append(name, detail); line.append(input, text); list.append(line);
       }

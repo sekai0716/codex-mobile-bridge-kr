@@ -1,7 +1,7 @@
 'use strict';
 const test=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('node:vm'),path=require('node:path');
 const source=fs.readFileSync(path.join(__dirname,'../web/shell/app.js'),'utf8');
-const code=source.slice(source.indexOf('function renderList(){'),source.indexOf('async function loadList('));
+const code=source.slice(source.indexOf('function knownChatTitle('),source.indexOf('async function loadList('));
 function fixture(){
  const nodes=new Map(),timers=new Map(),requests=[],dialogs=[],copies=[];let timer=0;
  const node=(tag='',cls='',textContent='')=>({tag,cls,textContent,dataset:{},classList:{add(){}},children:[],events:{},scrollTop:0,isConnected:true,append(...items){this.children.push(...items);},replaceChildren(...items){this.children=items;},addEventListener(name,run){this.events[name]=run;},setAttribute(){},focus(){this.focused=true;},showModal(){this.open=true;},close(){this.open=false;this.events.close?.();},remove(){this.isConnected=false;}});
@@ -17,6 +17,21 @@ function fixture(){
  const row=(id,recency,pinned=false)=>({id,host:'local',title:id,projectKey:'p',projectName:'Project',hostLabel:'Local',recency,bridgePinned:pinned,access:{}});
  return {context,$,node,row,requests,dialogs,copies,fireTimers(){const work=[...timers.values()];timers.clear();work.forEach(fn=>fn());}};
 }
+test('untitled rows localize only the fallback and leave editable names and stored rows intact',()=>{
+ const ui=fixture(),i18n=require('../web/shared/i18n.js');
+ const row={...ui.row('untitled',1),title:'未命名聊天'},legacy={...ui.row('legacy',2),title:'이름없는 채팅'};
+ const named={...ui.row('named',3),title:'未命名聊天',name:'未命名聊天'};
+ const chinese={...ui.row('custom',4),title:'设置'};
+ ui.context.listRows=[row,legacy,named,chinese];
+ for(const [lang,label] of [['ko','제목 없는 채팅'],['en','Untitled chat'],['zh','未命名聊天']]){
+   ui.context.t=key=>i18n.translateTo(key,lang);ui.context.BridgeI18n.locale=()=>lang;
+   ui.context.renderList();
+   assert.deepEqual(ui.$('sessions').children.map(item=>item.children[0].textContent),['设置','未命名聊天',label,label]);
+   assert.equal(ui.context.sessionMenuContext(row).title,'');
+   assert.equal(ui.context.sessionMenuContext(named).title,'未命名聊天');
+   assert.equal(row.title,'未命名聊天');
+ }
+});
 test('native organization preserves host and expected assignment and rejects stale authentication',async()=>{
  const ui=fixture(),chat={...ui.row('native',1),host:'remote'};
  const context=ui.context.sessionMenuContext(chat);

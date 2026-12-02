@@ -315,10 +315,10 @@ class SessionMenu {
   }
   render(view='main'){
     if(view!=='cli-network')this.clearCliNetwork();
-    const c=this.context,box=this.box;this.clearDrag?.();this.view=view;box.replaceChildren();box.append(this.node('div','sm-handle'));
+    const c=this.context,box=this.box,titleLabel=c.title||this.t('未命名聊天');this.clearDrag?.();this.view=view;box.replaceChildren();box.append(this.node('div','sm-handle'));
     if(view!=='main')this.row('채팅 메뉴로 돌아가기','back',()=>this.back());
     else{
-      const head=this.node('div','sm-head'),line=this.node('div','sm-name'),title=this.node('strong','',c.title),close=this.node('button','sm-icon');
+      const head=this.node('div','sm-head'),line=this.node('div','sm-name'),title=this.node('strong','',titleLabel),close=this.node('button','sm-icon');
       close.type='button';close.setAttribute('aria-label',this.t('닫기'));close.append(this.icon('close'));close.onclick=()=>this.close();
       line.append(title);
       if(c.rename){const edit=this.node('button','sm-icon');edit.type='button';edit.setAttribute('aria-label',this.t('채팅 이름 바꾸기'));edit.append(this.icon('pencil'));edit.onclick=()=>this.render('rename');line.append(edit);}
@@ -344,7 +344,7 @@ class SessionMenu {
       box.append(this.node('h3','sm-heading',this.t('이 채팅을 영구적으로 삭제하시겠습니까?')),this.node('p','sm-explanation',c.subtitle||''));
       this.loadDeletion(c,box);
     }else if(view==='archive'){
-      box.append(this.node('h3','sm-heading',this.t('중지하고 보관하시겠습니까?')),this.node('p','sm-explanation',c.title),this.node('p','sm-explanation',c.subtitle||''),this.node('p','sm-explanation',this.t('이 채팅과 하위 작업을 중지한 후 중지되면 보관처리하세요. 기록은 유지됩니다. 완료되지 않은 작업은 수동으로 계속해야 합니다.')));
+      box.append(this.node('h3','sm-heading',this.t('중지하고 보관하시겠습니까?')),this.node('p','sm-explanation',titleLabel),this.node('p','sm-explanation',c.subtitle||''),this.node('p','sm-explanation',this.t('이 채팅과 하위 작업을 중지한 후 중지되면 보관처리하세요. 기록은 유지됩니다. 완료되지 않은 작업은 수동으로 계속해야 합니다.')));
       const actions=this.node('div','sm-confirm-actions'),confirm=this.node('button','primary',this.t('아카이브 확인')),cancel=this.node('button','primary',this.t('취소'));
       confirm.type=cancel.type='button';confirm.onclick=()=>this.execute(c.archive,confirm);cancel.onclick=()=>this.render();
       actions.append(confirm,cancel);box.append(actions);

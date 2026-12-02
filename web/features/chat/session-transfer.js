@@ -88,7 +88,7 @@
         const family=item.provider.split(':')[0],host=item.hostLabel||item.host;
         source.textContent=[providers[family]||family,methods[item.method],host==='local'?label('此电脑'):host].filter(Boolean).join(' · ');
         source.title=source.textContent;amount.textContent=bytes(item.bytes);
-        amount.title=Number(item.bytes).toLocaleString()+' B';chat.textContent=item.title||item.sessionId;chat.title=chat.textContent;
+        amount.title=Number(item.bytes).toLocaleString()+' B';chat.textContent=item.title?displayChatTitle(item):item.sessionId;chat.title=chat.textContent;
       }
       viewport.append(table);list.append(viewport);
     }catch(error){list.replaceChildren(textNode('p',error.message));}

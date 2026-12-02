@@ -45,13 +45,14 @@ class SideChatPanel {
   }
   syncTabTitles() {
     // 생성 응답에 제목이 없어도 같은 채팅 ID의 실제 목록 제목을 반영한다.
-    const titles = new Map(this.chats.map(chat => [chat.id, chat.title]));
+    const titles = new Map(this.chats.map(chat => [chat.id, chat]));
     let changed = false;
     for (const tab of this.session.files) {
       if (!tab.chatId) continue;
-      const title = titles.get(tab.chatId);
-      if (typeof title !== 'string' || !title || tab.name === title) continue;
-      tab.name = title;
+      const chat = titles.get(tab.chatId);
+      if (!chat?.title || (tab.name === chat.title && tab.explicitChatName === chat.name)) continue;
+      tab.name = chat.title;
+      tab.explicitChatName = chat.name;
       changed = true;
     }
     if (changed && this.workbench.current === this.session) this.workbench.paintTabs(this.session);
@@ -61,9 +62,10 @@ class SideChatPanel {
     const n = (...args) => this.workbench.node(...args), scroll = this.list.scrollTop;
     this.list.replaceChildren(); this.status.textContent = '';
     for (const chat of this.chats) {
-      const row = n('div', 'wb-agent-card wb-side-chat-row'), title = chat.title || '이름없는 채팅';
-      const open = this.workbench.button('', () => this.open(chat), title);
-      open.append(this.workbench.raw(n('strong', '', title)));
+      const row = n('div', 'wb-agent-card wb-side-chat-row'), title = knownChatTitle(chat), label = title || '未命名聊天';
+      const open = this.workbench.button('', () => this.open(chat), label), name = n('strong', '', label);
+      if (title) { this.workbench.raw(open); this.workbench.raw(name); }
+      open.append(name);
       if (chat.archived) open.append(n('small', '', '보관됨'));
       const more = chat.temporary ? this.workbench.button('완료', () => this.end(chat), '일상적인 채팅 종료') :
         this.workbench.button('⋯', () => this.workbench.openSessionMenu?.(chat, more), '채팅 메뉴');

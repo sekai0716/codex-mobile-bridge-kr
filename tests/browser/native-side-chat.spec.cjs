@@ -7,7 +7,9 @@ test('native side chat creation keeps the same request after an uncertain respon
  const parent='12345678-1234-4234-9234-123456789010',creations=[];
  await context.route('**/*',route=>new URL(route.request().url()).origin===baseURL?route.continue():route.abort());
  await page.route(url=>url.pathname==='/api/sessions/'+parent+'/side-chat',route=>{
-   if(route.request().method()==='GET')return route.fulfill({json:{parentId:parent,chats:[]}});
+   if(route.request().method()==='GET')return route.fulfill({json:{parentId:parent,chats:[
+     {id:'untitled',title:'未命名聊天'},{id:'named',title:'设置',name:'设置'},
+   ]}});
    creations.push(route.request().postDataJSON());
    return route.fulfill({status:409,json:{code:'side_chat_creation_unknown',
      error:'The side chat creation result is unknown. Refresh the side chat list to check.'}});
@@ -21,10 +23,15 @@ test('native side chat creation keeps the same request after an uncertain respon
    BridgeWorkbench.open(parent,'local');BridgeWorkbench.sideChat();
  },parent);
  const panel=page.locator('.workbench-panel'),create=panel.locator('.wb-toolbar button').first();
+ const childTitles=panel.locator('.wb-side-chat-row strong');
+ await expect(childTitles).toHaveText(['제목 없는 채팅','设置']);
+ await expect(panel.getByRole('button',{name:'제목 없는 채팅',exact:true})).toHaveAttribute('title','제목 없는 채팅');
  await create.click();
  const alert=panel.getByRole('alert');
  await expect(alert).toContainText('생성 결과를 확인하지 못했습니다');
  await page.evaluate(()=>BridgeI18n.setLanguage('en'));
+ await expect(childTitles).toHaveText(['Untitled chat','设置']);
+ await expect(panel.getByRole('button',{name:'Untitled chat',exact:true})).toHaveAttribute('title','Untitled chat');
  await expect(alert).toContainText('creation result is unknown');
  await create.click();
  expect(creations).toHaveLength(2);expect(creations[1]).toEqual(creations[0]);

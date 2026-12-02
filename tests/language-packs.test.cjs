@@ -53,6 +53,19 @@ test('desktop connection errors from the gateway use the selected language',()=>
   assert.equal(ui.translateTo(missingConnection,'en'),'Unable to connect to the Codex desktop app. Open Codex on your computer.');
 });
 
+test('project folder and creation result errors have distinct localized messages',()=>{
+  const ui=loadLanguagePacks();
+  for(const [source,expected] of [
+    ['当前目录已变化，请刷新后新建','현재 폴더가 변경되었습니다. 새로고침한 뒤 폴더를 만들어 주세요.'],
+    ['文件夹已存在，请刷新后选择','이미 있는 폴더입니다. 새로고침한 뒤 해당 폴더를 선택해 주세요.'],
+    ['聊天已创建，但模型或思考强度尚未确认，请检查原会话；不会重复创建','채팅을 만들었습니다. 새로 만들 필요 없이 기존 채팅에서 모델과 추론 강도를 확인해 주세요.'],
+  ]){
+    assert.equal(ui.translateTo(source,'ko'),expected);
+    assert.equal(ui.translateTo(source,'zh'),source);
+    assert.match(ui.translateTo(source,'en'),/^[A-Za-z]/);
+  }
+});
+
 test('Git, attachment, account and connection messages use the selected language',()=>{
   const ui=loadLanguagePacks(),{translate}=require('../desktop/shared/i18n.js');
   const messages=[

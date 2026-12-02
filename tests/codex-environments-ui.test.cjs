@@ -41,6 +41,28 @@ function fixture({native=true,listSource='all',host='local',wslSupported=true}={
 }
 const project=(entry,key)=>({key,name:key,cwd:'/home/'+key,host:entry,hostLabel:entry===ubuntu?'Ubuntu':'Debian',type:'cli'});
 
+test('new chat shows the gateway folder error and retry advice in the selected language',async()=>{
+ const ui=fixture({listSource:'desktop'}),i18n=require('./helpers/language-packs.cjs').loadLanguagePacks();
+ ui.context.t=i18n.t;
+ const source='项目目录已变化，请重新选择目录';
+ ui.setHandler(async url=>{if(url.startsWith('/api/projects'))return {projects:[]};throw new Error(source);});
+ for(const [lang,detail,hint] of [
+  ['ko','프로젝트 폴더가 변경되었습니다. 폴더를 다시 선택해 주세요.','채팅이 만들어졌는지 확실하지 않으면 다시 시도하기 전에 채팅 목록을 새로고침해 주세요.'],
+  ['zh',source,'如果不确定聊天是否已创建，请先刷新聊天列表，再决定是否重试。'],
+  ['en','The project folder has changed. Select it again.','If you’re unsure whether the chat was created, refresh the chat list before trying again.'],
+ ]){
+  i18n.setLanguage(lang);
+  await ui.$('new-chat').onclick();
+  await ui.$('new-chat-form').onsubmit({preventDefault(){}});
+  const [message,breakNode,advice]=ui.$('new-chat-error').children;
+  assert.equal(message.textContent,detail);
+  assert.equal(breakNode.tagName,'BR');
+  assert.equal(advice.textContent,hint);
+  assert.equal(i18n.translateTo(message.dataset.i18n,'zh'),source);
+  assert.equal(i18n.translateTo(advice.dataset.i18n,'ko'),'채팅이 만들어졌는지 확실하지 않으면 다시 시도하기 전에 채팅 목록을 새로고침해 주세요.');
+ }
+});
+
 test('WSL new-chat picker chooses a registered environment and keeps its project and session routes',async()=>{
  const ui=fixture({listSource:'wsl',host:debian});ui.setHandler(async(url,body)=>url.startsWith('/api/projects')?{projects:[project(debian,'debian-project')]}:{id:'created',host:debian});
  await ui.$('new-chat').onclick();assert.equal(ui.$('new-chat-type').value,'wsl');assert.equal(ui.$('new-chat-entry').value,debian);assert.equal(ui.$('new-chat-entry-label').hidden,false);
