@@ -36,7 +36,7 @@ function releaseTray(){iconTheme.dispose();officialRemote?.dispose();snapshotWor
 function officialService(){
   if(!officialRemote){
     const {OfficialRemote}=require('./features/zcode-official/controller.cjs');
-    officialRemote=new OfficialRemote({electron:require('electron'),profile:dataDir,
+    officialRemote=new OfficialRemote({electron:require('electron'),profile:dataDir,translate:t,
       localServiceWorker:workerFor({packaged:app.isPackaged,resources:process.resourcesPath,root,dataDir}),rendererPath:app.isPackaged?
       path.join(process.resourcesPath,'gateway/_internal/bridge/clients/zcode/renderer.mjs'):path.join(root,'bridge/clients/zcode/renderer.mjs')});
   }

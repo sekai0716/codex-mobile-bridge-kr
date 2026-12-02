@@ -78,7 +78,7 @@ class GitPanel {
       if (this.mode === 'history') { await this.history(controller); return; }
       const result = await this.workbench.request(this.statusUrl({version:pageVersion}), undefined, controller.signal);
       if (controller.signal.aborted) return;
-      if (!result.available) { status.textContent = result.message; return; }
+      if (!result.available) { status.textContent = BridgeI18n.t(result.message); return; }
       this.state = result;this.offset=result.offset||0;
       const counts=this.counts(result);
       const branch = result.branch === '(detached)' ? BridgeI18n.t('分离 HEAD · ') + result.commit.slice(0, 8) : result.branch;

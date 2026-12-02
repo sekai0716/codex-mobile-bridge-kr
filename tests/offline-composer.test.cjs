@@ -49,6 +49,17 @@ function gateway() {
   };
   return tracker;
 }
+test('renaming a chat to the existing fallback updates its origin without changing queued text',async()=>{
+ const native=archive(), api=gateway(), first=device(native);
+ first.store.bind(auth,api.request);
+ await first.store.observe(route,{...meta,title:'未命名聊天',titleIsDefault:true});
+ await first.store.enqueue(route,body('未命名聊天'));
+ await first.store.observe(route,{...meta,title:'未命名聊天',titleIsDefault:false});
+ const cold=device(native,true),record=await cold.store.get(route);
+ assert.equal(record.title,'未命名聊天');assert.equal(record.titleIsDefault,false);
+ assert.equal(record.outbox[0].body.text,'未命名聊天');
+});
+
 test('hot and cold archives preserve queued A and independent draft B, across a second gateway view', async () => {
   const native = archive(), gatewayApi = gateway(), first = device(native);
   first.store.bind(auth,gatewayApi.request);

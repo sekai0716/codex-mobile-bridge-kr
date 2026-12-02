@@ -110,6 +110,16 @@ class AntigravityAnnotationTests(unittest.TestCase):
         self.assertTrue(by_cid[cid_fts]['archived'])
         self.assertFalse(by_cid[cid_override]['archived'])
 
+    def test_only_generated_chat_titles_are_marked_for_translation(self):
+        store = AntigravityStore(self.directory / 'scratch', home=self.home)
+        row = {'conversation_id': CID}
+        generated = store._row_to_summary('app', self.root, row)
+        self.assertEqual((generated['titleKey'], generated['titleArg']), ('Chat {id}', CID[:8]))
+        for source in ({'title': generated['title']}, {'preview': generated['title']}):
+            named = store._row_to_summary('app', self.root, {**row, **source})
+            self.assertEqual(named['title'], generated['title'])
+            self.assertNotIn('titleKey', named)
+
     def test_offline_capabilities_disable_rename_and_archive_writes(self):
         adapter = Antigravity(self.directory, home=self.home)
         self.addCleanup(adapter.close)

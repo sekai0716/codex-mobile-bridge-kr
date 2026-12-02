@@ -66,7 +66,7 @@ class MessageManagement {
         if(blockedReason!==this.editor.blockedReason||baseVersion!==this.editor.baseVersion){const updated={...this.editor,blockedReason,baseVersion};await this.persistEditor(updated);this.editor=updated;}
       }
       this.render();return true;
-    }catch(error){if(valid())this.status.textContent=error.message||String(error);}
+    }catch(error){if(valid())this.status.textContent=this.t(error.message||String(error));}
     finally{if(this.refreshing===request)this.refreshing=null;}
   }
   // Background state must not replace an actively edited list or its scroll position.
@@ -74,7 +74,7 @@ class MessageManagement {
   persistEditor(value){const target=this.cloneValue(this.target),snapshot=this.cloneValue(value);this.editorSave=Promise.resolve(this.editorSave).catch(()=>{}).then(async()=>{await this.saveEditor(target,snapshot,this.persistedEditor??null);this.persistedEditor=this.cloneValue(snapshot);});return this.editorSave;}
   async action(callback){
     if(this.busy||this.drag)return;this.busy=true;this.closeButton.disabled=true;this.refreshButton.disabled=true;this.content.inert=true;this.status.textContent='';
-    try{await callback();return true;}catch(error){this.status.textContent=error.message||String(error);return false;}
+    try{await callback();return true;}catch(error){this.status.textContent=this.t(error.message||String(error));return false;}
     finally{this.busy=false;this.closeButton.disabled=false;this.refreshButton.disabled=false;this.content.inert=false;}
   }
   render(){
@@ -160,7 +160,7 @@ class MessageManagement {
     else if(unavailable)this.empty(section,'저장하기 전에 대기열을 새로 고칩니다. 수정사항이 유지되었습니다.');
     const names=this.editor.body.attachmentNames;if(this.editor.body.attachments?.length){const files=this.node('small');files.textContent=names?.length?names.join(' · '):this.t('원본 첨부 파일이 유지됩니다.');section.append(files);}
     this.editInput=this.node('textarea');this.editInput.value=this.editor.body.text;this.editInput.setAttribute('aria-label',this.t('대기 중인 메시지 편집'));this.editInput.maxLength=100000;
-    this.editInput.addEventListener('input',()=>{this.editor.body.text=this.editInput.value;this.persistEditor(this.editor).catch(error=>{this.status.textContent=error.message||String(error);});});
+    this.editInput.addEventListener('input',()=>{this.editor.body.text=this.editInput.value;this.persistEditor(this.editor).catch(error=>{this.status.textContent=this.t(error.message||String(error));});});
     const save=this.button('저장',()=>this.submitEditor());save.disabled=unavailable;
     section.append(this.editInput,save,this.button('수정사항 취소',()=>this.discardEditor()));
   }

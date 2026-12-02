@@ -40,5 +40,6 @@
     };
   };
   install();
-  document.addEventListener('DOMContentLoaded', install, { once: true });
+  // 문서 시작 시 주입한 호스트에서는 언어팩이 로드된 뒤 저장된 웹 언어를 동기화한다.
+  document.addEventListener('DOMContentLoaded', () => { syncLanguage(); install(); }, { once: true });
 })();

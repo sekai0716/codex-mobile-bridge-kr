@@ -30,6 +30,7 @@ public final class MobileEventTests {
   final ServerSocket socket=FixtureTLS.socket();
   final ExecutorService workers=Executors.newCachedThreadPool();
   final List<String> targets=new CopyOnWriteArrayList<>();
+  final List<JSONObject> registrations=new CopyOnWriteArrayList<>();
   final List<Integer> responseBytes=new CopyOnWriteArrayList<>();
   volatile String stream="fixture-stream";volatile int cursor=200,status=200,unread=-1;volatile boolean enabled=true,longPoll;
   synchronized void advance(int value){cursor=value;notifyAll();}
@@ -41,6 +42,16 @@ public final class MobileEventTests {
    ByteArrayOutputStream raw=new ByteArrayOutputStream();int c;while((c=client.getInputStream().read())!=-1){raw.write(c);byte[] b=raw.toByteArray();int n=b.length;if(n>=4&&b[n-4]==13&&b[n-3]==10&&b[n-2]==13&&b[n-1]==10)break;}
    String headers=raw.toString("UTF-8"),target=headers.split(" ")[1];targets.add(target);
    check(headers.toLowerCase(Locale.ROOT).contains("origin: "+origin()),"Origin header retained");check(headers.contains(EventClient.USER_AGENT),"Native user agent retained");
+   if(target.equals("/api/auth")||target.equals("/api/mobile/push")){
+    JSONObject reply=new JSONObject().put("authenticated",true).put("csrf","fixture");
+    if(target.equals("/api/mobile/push")){
+     check(headers.toLowerCase(Locale.ROOT).contains("x-csrf-token: fixture"),"Push registration uses the gateway session");
+     int size=Arrays.stream(headers.split("\r\n")).filter(h->h.toLowerCase(Locale.ROOT).startsWith("content-length:"))
+         .mapToInt(h->Integer.parseInt(h.substring(h.indexOf(':')+1).trim())).findFirst().orElseThrow();
+     registrations.add(new JSONObject(new String(client.getInputStream().readNBytes(size),StandardCharsets.UTF_8)));
+    }
+    writeResponse(client,reply);return;
+   }
    if(slow.compareAndSet(true,false)){received.countDown();release.await(5,TimeUnit.SECONDS);}
    long after=target.contains("?after=")?Long.parseLong(target.split("\\?after=")[1].split("&")[0]):0;
    synchronized(this){
@@ -52,10 +63,13 @@ public final class MobileEventTests {
    JSONArray summary=new JSONArray().put(new JSONObject().put("provider","claude").put("kind",responseCursor%2==0?"request":"completion").put("sequence",responseCursor));
    JSONObject value=new JSONObject().put("clients",new JSONArray().put(new JSONObject().put("id","claude").put("enabled",true).put("unread",enabled?(unread<0?responseCursor:unread):0))).put("summary",summary).put("streamId",stream).put("cursor",responseCursor).put("events",events).put("enabled",enabled);
    if(longPoll)value.put("longPoll",60).put("revision",String.format("%032x",responseCursor));
+   writeResponse(client,value);
+  }catch(Exception ignored){}}
+  void writeResponse(Socket client,JSONObject value)throws IOException {
    byte[] body=value.toString().getBytes(StandardCharsets.UTF_8);
    String head="HTTP/1.1 "+status+" OK\r\nContent-Type: application/json\r\nContent-Length: "+body.length+"\r\nConnection: close\r\n\r\n";
    client.getOutputStream().write(head.getBytes(StandardCharsets.UTF_8));client.getOutputStream().write(body);responseBytes.add(body.length);
-  }catch(Exception ignored){}}
+  }
   public synchronized void close()throws Exception {socket.close();notifyAll();if(release!=null)release.countDown();workers.shutdownNow();}
  }
  static void check(boolean v,String message){if(!v)throw new AssertionError(message);}
@@ -90,6 +104,21 @@ public final class MobileEventTests {
   until(()->receiver.status()==expected,"Reception status reaches "+expected);
  }
  public static void main(String[] args)throws Exception {
+  try(Gateway gateway=new Gateway()){
+   App pushApp=new App();pushApp.prefs.putString("active",gateway.origin());
+   EventClient.register(pushApp,"device-token","ko");
+   check(gateway.targets.isEmpty(),"Disabled push does not register");
+   pushApp.prefs.putBoolean("nativePushEnabled",true);
+   for(String language:List.of("ko","zh","en"))EventClient.register(pushApp,"device-token",language);
+   String device=pushApp.prefs.getString("pushDeviceID","");
+   check(!device.isEmpty()&&gateway.registrations.size()==3,"Language changes reuse a registered device");
+   for(int i=0;i<3;i++){
+    JSONObject payload=gateway.registrations.get(i);
+    check(payload.getString("language").equals(List.of("ko","zh","en").get(i))
+        &&payload.getString("deviceId").equals(device)&&payload.getString("token").equals("device-token")
+        &&payload.getString("kind").equals("fcm")&&payload.optBoolean("sourceIcon"),"FCM registration delivers the selected language");
+   }
+  }
   App app=new App();Prefs prefs=app.prefs;prefs.putBoolean("alerts",true);
   try(Gateway first=new Gateway();Gateway second=new Gateway()){
    String address=first.origin();prefs.values.put("origins",Set.of(address));

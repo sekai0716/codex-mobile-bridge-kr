@@ -121,7 +121,7 @@
       sourcePanel.hidden = false; canvas.hidden = true; controls.hidden = true;
       clearPointers(); sourceButton.setAttribute('aria-pressed', 'true'); sourceButton.textContent = t('다이어그램 보기');
       status.textContent = '';
-    } catch (error) { if (current === generation) status.textContent = error.message || t('소스를 로드할 수 없습니다. 다시 시도해 보세요.'); }
+    } catch (error) { if (current === generation) status.textContent = t(error.message || '소스를 로드할 수 없습니다. 다시 시도해 보세요.'); }
     finally { if (current === generation) sourceButton.disabled = false; }
   }
   function relabel() {

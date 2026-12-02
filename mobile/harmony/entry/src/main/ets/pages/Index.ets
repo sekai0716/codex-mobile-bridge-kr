@@ -7,6 +7,7 @@ import { ComputerStore } from '../services/ComputerStore';
 import { GatewayUrl } from '../services/GatewayUrl';
 import { DocumentGuard } from '../services/DocumentGuard';
 import { NativeBridge } from '../services/NativeBridge';
+import { NativeLocale } from '../services/NativeLocale';
 import { NativePreferences } from '../services/NativePreferences';
 import { WebScriptLoader } from '../services/WebScriptLoader';
 import { AttachmentDownload, DownloadState } from '../services/AttachmentDownload';
@@ -30,6 +31,7 @@ struct Index {
   @State activeOrigin: string = '';
   @State webUrl: string = '';
   @State inWeb: boolean = false;
+  @State language: string = NativeLocale.language('');
   @State ready: boolean = false;
   @State opening: boolean = false;
   @State scanning: boolean = false;
@@ -47,7 +49,7 @@ struct Index {
   private archive: OfflineArchive = new OfflineArchive(this.database);
   private store: ComputerStore = new ComputerStore();
   private prefs: NativePreferences = new NativePreferences();
-  private notifications: TaskNotifications = new TaskNotifications();
+  private notifications: TaskNotifications = new TaskNotifications((key: string): string => this.t(key));
   private guard: DocumentGuard = new DocumentGuard();
   private token: string = util.generateRandomUUID();
   private controller: webview.WebviewController = new webview.WebviewController();
@@ -82,9 +84,11 @@ struct Index {
     this.offline.authorized = (account, base, cookie) => { this.notifications.configure(account, base, cookie); this.alertsEnabled = this.notifications.enabled(); };
     this.offline.unauthorized = () => { this.notifications.detach(); this.alertsEnabled = false; };
     this.network.start().catch(() => {});
+    this.prefs.languageChanged = (value: string): void => { this.language = value; };
     this.bridge.offline = value => this.offline.enqueue(value);
     this.bridge.systemBars = (top, _bottom, current) => { SystemBars.apply(context, top, current).catch(() => {}); };
     Promise.all([this.store.init(context), this.prefs.init(context), this.notifications.init(context), archive]).then(() => {
+      this.language = NativeLocale.language(this.prefs.read('language'));
       this.addresses = this.store.list();
       this.ready = true;
     }).catch(() => { this.errorText = '无法读取本机配置或离线存储'; });
@@ -95,8 +99,10 @@ struct Index {
     this.guard.foreground = false; this.downloads.cancel(); this.offline.detach(); this.network.stop(); this.notifications.detach();
   }
 
-  private toast(message: string): void {
-    this.getUIContext().getPromptAction().showToast({ message, duration: 2200 });
+  private t(key: string): string { return NativeLocale.text(key, this.language); }
+
+  private toast(key: string): void {
+    this.getUIContext().getPromptAction().showToast({ message: this.t(key), duration: 2200 });
   }
 
   private async connect(raw: string): Promise<void> {
@@ -107,9 +113,9 @@ struct Index {
       const origin = GatewayUrl.origin(target.split('#')[0]);
       if (this.webUrl && (origin !== this.activeOrigin || target.includes('#pair='))) {
         const confirmed = await this.getUIContext().getPromptAction().showDialog({
-          title: '打开另一地址或重新配对',
-          message: '这会重新加载工作台，当前页面的未发送内容可能丢失。是否继续？',
-          buttons: [{ text: '取消', color: '#64748B' }, { text: '继续', color: '#2563EB' }]
+          title: this.t('打开另一地址或重新配对'),
+          message: this.t('这会重新加载工作台，当前页面的未发送内容可能丢失。是否继续？'),
+          buttons: [{ text: this.t('取消'), color: '#64748B' }, { text: this.t('继续'), color: '#2563EB' }]
         }).then(result => result.index === 1).catch(() => false);
         if (!confirmed) { return; }
       }
@@ -125,7 +131,7 @@ struct Index {
       }
       const previousOrigin = this.activeOrigin;
       const script = WebScriptLoader.load(getContext(this) as common.UIAbilityContext, this.token,
-        this.prefs.read('language') || 'zh', origin);
+        this.language, origin);
       this.scripts = [{ script, scriptRules: ['*'] }];
       this.activeOrigin = origin;
       this.guard.navigate(origin);
@@ -184,14 +190,14 @@ struct Index {
   }
   private async browse(account: ArchiveAccount): Promise<void> {
     if (['revoked', 'unknownRejected'].includes(account.status)) { this.toast('登录状态需要验证，请使用原账号重新连接'); return; }
-    if (account.status !== 'valid' && !await DeviceAuthentication.verify()) { this.toast('身份验证未完成，请使用设备屏幕锁验证'); return; }
+    if (account.status !== 'valid' && !await DeviceAuthentication.verify(this.t('查看离线聊天'))) { this.toast('身份验证未完成，请使用设备屏幕锁验证'); return; }
     const current = await this.archive.serial(() => this.archive.current(account, false)) as ArchiveAccount;
     this.offlineAccount = current; this.visibility();
   }
   private async clearRecords(account: ArchiveAccount): Promise<void> {
-    const result = await this.getUIContext().getPromptAction().showDialog({ title: '清除离线缓存？',
-      message: '清除“' + account.name + '”保存在此设备上的聊天、附件、草稿和待发送内容，电脑上的内容和绑定保持不变。',
-      buttons: [{ text: '取消', color: '#64748B' }, { text: '清除', color: '#DC2626' }] });
+    const result = await this.getUIContext().getPromptAction().showDialog({ title: this.t('清除离线缓存？'),
+      message: this.t('清除“{name}”保存在此设备上的聊天、附件、草稿和待发送内容，电脑上的内容和绑定保持不变。').replace('{name}', () => account.name),
+      buttons: [{ text: this.t('取消'), color: '#64748B' }, { text: this.t('清除'), color: '#DC2626' }] });
     if (result.index !== 1) { return; }
     await this.archive.serial(async () => { await this.archive.clear(account, 0, Number.MAX_SAFE_INTEGER, true); return null; });
     this.offline.publish(); await this.records();
@@ -209,42 +215,42 @@ struct Index {
   build() {
     Stack() {
       Column({ space: 16 }) {
-        Text('Codex Bridge · Harmony 实验版').fontSize(22).fontWeight(FontWeight.Bold)
-        Text('扫码或输入电脑网关地址，登录后打开工作台。').fontSize(14)
-        Text('电脑继续执行任务，手机查看并继续对话。').fontSize(13).fontColor('#64748B')
-        TextInput({ text: this.input, placeholder: 'https://… 或 http://192.168.x.x:端口' })
+        Text(this.t('Codex Bridge · Harmony 实验版')).fontSize(22).fontWeight(FontWeight.Bold)
+        Text(this.t('扫码或输入电脑网关地址，登录后打开工作台。')).fontSize(14)
+        Text(this.t('电脑继续执行任务，手机查看并继续对话。')).fontSize(13).fontColor('#64748B')
+        TextInput({ text: this.input, placeholder: this.t('https://… 或 http://192.168.x.x:端口') })
           .enabled(!this.opening && !this.scanning)
           .onChange((value: string) => { this.input = value; })
         Row({ space: 12 }) {
-          Button('连接').enabled(this.ready && !this.opening && !this.scanning).onClick(() => { this.connect(this.input); })
-          Button('扫码连接').enabled(this.ready && !this.opening && !this.scanning).onClick(() => { this.scan(); })
+          Button(this.t('连接')).enabled(this.ready && !this.opening && !this.scanning).onClick(() => { this.connect(this.input); })
+          Button(this.t('扫码连接')).enabled(this.ready && !this.opening && !this.scanning).onClick(() => { this.scan(); })
         }
-        Button('保存的离线记录').enabled(this.ready).onClick(() => { this.records().catch(() => { this.toast('无法读取离线缓存'); }); })
+        Button(this.t('保存的离线记录')).enabled(this.ready).onClick(() => { this.records().catch(() => { this.toast('无法读取离线缓存'); }); })
         List({ space: 12 }) {
           ForEach(this.addresses, (origin: string) => {
             ListItem() {
               Row({ space: 8 }) {
                 Button(this.store.name(origin)).layoutWeight(1).enabled(!this.opening && !this.scanning).onClick(() => { this.connect(origin); })
-                Button('重命名').enabled(!this.opening && !this.scanning).onClick(() => {
+                Button(this.t('重命名')).enabled(!this.opening && !this.scanning).onClick(() => {
                   this.computerName = this.store.name(origin); this.renaming = origin;
                 })
-                Button('移除').enabled(!this.opening && !this.scanning).onClick(() => { this.remove(origin); })
+                Button(this.t('移除')).enabled(!this.opening && !this.scanning).onClick(() => { this.remove(origin); })
               }
             }
           }, (origin: string) => origin)
         }.layoutWeight(1)
-        if (this.errorText) { Text(this.errorText).fontColor('#B91C1C') }
+        if (this.errorText) { Text(this.t(this.errorText)).fontColor('#B91C1C') }
       }.padding(20).width('100%').height('100%')
         .visibility(this.inWeb ? Visibility.None : Visibility.Visible)
 
       if (this.webUrl) {
         Column() {
           Row() {
-            Button('电脑列表').onClick(() => { this.inWeb = false; this.visibility(); })
+            Button(this.t('电脑列表')).onClick(() => { this.inWeb = false; this.visibility(); })
             Text(this.activeOrigin).fontSize(12).maxLines(1).layoutWeight(1)
-            Button('更多').onClick(() => { this.settingsOpen = true; })
+            Button(this.t('更多')).onClick(() => { this.settingsOpen = true; })
           }.width('100%').padding(8)
-          if (this.errorText) { Text(this.errorText).fontColor('#B91C1C').padding(8) }
+          if (this.errorText) { Text(this.t(this.errorText)).fontColor('#B91C1C').padding(8) }
           Web({ src: this.webUrl, controller: this.controller })
             .width('100%').layoutWeight(1)
             .javaScriptAccess(true).domStorageAccess(true)
@@ -309,15 +315,15 @@ struct Index {
             Column({ space: 8 }) {
               Text(this.download.name).maxLines(1)
               if (this.download.phase === 'running') {
-                Text('已下载 ' + (this.download.bytes / 1048576).toFixed(1) + ' MB · ' +
+                Text(this.t('已下载 {size}').replace('{size}', (this.download.bytes / 1048576).toFixed(1) + ' MB') + ' · ' +
                   (this.download.speed / 1024).toFixed(0) + ' KB/s').fontSize(13)
                 if (this.download.total > 0) { Progress({ value: this.download.bytes, total: this.download.total, type: ProgressType.Linear }) }
               } else if (this.download.phase === 'complete') {
-                Button('保存文件').onClick(() => {
+                Button(this.t('保存文件')).onClick(() => {
                   this.downloads.save(getContext(this) as common.UIAbilityContext).catch(() => { this.toast('无法保存文件，请重试'); });
                 })
-              } else { Text(this.download.error).fontSize(13) }
-              Button(this.download.phase === 'running' ? '取消下载' : '关闭').onClick(() => { this.downloads.cancel(); })
+              } else { Text(this.t(this.download.error)).fontSize(13) }
+              Button(this.t(this.download.phase === 'running' ? '取消下载' : '关闭')).onClick(() => { this.downloads.cancel(); })
             }.padding(12).width('100%')
           }
         }.width('100%').height('100%')
@@ -325,51 +331,51 @@ struct Index {
       }
       if (this.settingsOpen) {
         Column({ space: 16 }) {
-          Text('手机设置').fontSize(22).fontWeight(FontWeight.Bold)
-          Button('外观与显示').onClick(() => {
+          Text(this.t('手机设置')).fontSize(22).fontWeight(FontWeight.Bold)
+          Button(this.t('外观与显示')).onClick(() => {
             this.settingsOpen = false;
             this.controller.runJavaScript('document.querySelector("[data-open-appearance]")?.click()').catch(() => {});
           })
-          Button('刷新页面').onClick(() => { this.settingsOpen = false; this.controller.refresh(); })
-          Button('保存的离线记录').onClick(() => { this.records().catch(() => { this.toast('无法读取离线缓存'); }); })
-          Button(this.alertsEnabled ? '关闭当前电脑前台任务提醒' : '开启当前电脑前台任务提醒').onClick(() => {
+          Button(this.t('刷新页面')).onClick(() => { this.settingsOpen = false; this.controller.refresh(); })
+          Button(this.t('保存的离线记录')).onClick(() => { this.records().catch(() => { this.toast('无法读取离线缓存'); }); })
+          Button(this.t(this.alertsEnabled ? '关闭当前电脑前台任务提醒' : '开启当前电脑前台任务提醒')).onClick(() => {
             this.notifications.enable(!this.alertsEnabled).then(() => { this.alertsEnabled = this.notifications.enabled(); })
               .catch(() => { this.toast('请先登录电脑，并允许系统通知'); });
           })
-          Button('返回电脑列表').onClick(() => { this.settingsOpen = false; this.inWeb = false; this.visibility(); })
-          Text('HarmonyOS 实验版 · 0.1.0').fontSize(13)
-          Button('关闭').onClick(() => { this.settingsOpen = false; })
+          Button(this.t('返回电脑列表')).onClick(() => { this.settingsOpen = false; this.inWeb = false; this.visibility(); })
+          Text(this.t('HarmonyOS 实验版 · 0.1.0')).fontSize(13)
+          Button(this.t('关闭')).onClick(() => { this.settingsOpen = false; })
         }.padding(24).width('100%').height('100%').backgroundColor($r('sys.color.ohos_id_color_background'))
       }
       if (this.recordsOpen) {
         Column({ space: 16 }) {
-          Text('保存的离线记录').fontSize(22).fontWeight(FontWeight.Bold)
-          if (!this.offlineAccounts.length) { Text('暂无保留的离线记录') }
+          Text(this.t('保存的离线记录')).fontSize(22).fontWeight(FontWeight.Bold)
+          if (!this.offlineAccounts.length) { Text(this.t('暂无保留的离线记录')) }
           ForEach(this.offlineAccounts, (account: ArchiveAccount) => {
             Row({ space: 12 }) {
               Button(account.name).layoutWeight(1).onClick(() => { this.browse(account).catch(() => { this.toast('无法读取离线缓存'); }); })
-              Button('清除').onClick(() => { this.clearRecords(account).catch(() => { this.toast('无法清除离线缓存'); }); })
+              Button(this.t('清除')).onClick(() => { this.clearRecords(account).catch(() => { this.toast('无法清除离线缓存'); }); })
             }
           }, (account: ArchiveAccount) => String(account.id))
-          Button('关闭').onClick(() => { this.recordsOpen = false; this.visibility(); })
+          Button(this.t('关闭')).onClick(() => { this.recordsOpen = false; this.visibility(); })
         }.padding(24).width('100%').height('100%').backgroundColor($r('sys.color.ohos_id_color_background'))
       }
       if (this.offlineAccount) {
-        OfflinePage({ archive: this.archive, account: this.offlineAccount, transfers: this.transfer, prefs: this.prefs,
+        OfflinePage({ archive: this.archive, account: this.offlineAccount, transfers: this.transfer, prefs: this.prefs, language: this.language,
           onClose: () => { this.offlineAccount = null; this.visibility(); },
           onReconnect: () => { this.reconnectOffline().catch(() => { this.toast('无法重新连接电脑'); }); }
         })
       }
       if (this.renaming) {
         Column({ space: 16 }) {
-          Text('重命名电脑').fontSize(22)
+          Text(this.t('重命名电脑')).fontSize(22)
           TextInput({ text: this.computerName }).maxLength(80).onChange(value => { this.computerName = value; })
-          Button('保存').onClick(() => {
+          Button(this.t('保存')).onClick(() => {
             this.store.rename(this.renaming, this.computerName).then(() => {
               this.renaming = ''; this.addresses = [...this.store.list()];
             }).catch(() => { this.toast('未能保存电脑名称'); });
           })
-          Button('取消').onClick(() => { this.renaming = ''; })
+          Button(this.t('取消')).onClick(() => { this.renaming = ''; })
         }.padding(24).width('100%').height('100%').backgroundColor($r('sys.color.ohos_id_color_background'))
       }
     }.width('100%').height('100%')

@@ -204,6 +204,7 @@ export class HistoryTransfer {
         const value = JSON.parse(JSON.stringify(message)) as ArchiveObject;
         const merge: ArchiveObject = { sessionId: event['sessionId'], title: event['title'] || '', syncedAt: event['syncedAt'], source: 'manual', clearRevision: event['clearRevision'],
           complete: false, turns: [{ id: event['turnId'], questionTime: event['questionTime'], messages: [value] }] };
+        if (typeof event['titleIsDefault'] === 'boolean') { merge['titleIsDefault'] = event['titleIsDefault']; }
         await this.archive.merge(account, merge);
       };
       try {

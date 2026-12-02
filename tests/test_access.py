@@ -125,6 +125,34 @@ class AccessTests(unittest.TestCase):
                 for name in ('部署说明.md', 'DEPLOYMENT_EN.md'):
                     self.assertIn('TCP 8443', files[name])
 
+    def test_selected_language_is_shared_by_export_and_copy_without_changing_proxy_config(self):
+        for kind, url in [('server', 'https://bridge.example.com'), ('server', 'https://93.184.216.34:8443'),
+                          ('nas', 'https://nas.example.com')]:
+            with self.subTest(kind=kind, url=url):
+                settings = self.server()
+                entry = settings['preferences']['connections'][0]
+                entry.update(accessMode=kind, publicUrl=url)
+                if kind == 'nas':
+                    settings['preferences']['lan'] = True
+                    entry['proxyUpstream'] = 'http://192.168.2.30:8787'
+                self.desktop.save(settings)
+                request = {'id': entry['id']}
+                original = self.desktop.deployment(request)['files']
+                for locale, guide in [('ko', 'DEPLOYMENT_KO.md'), ('en', 'DEPLOYMENT_EN.md'), ('zh', '部署说明.md')]:
+                    selected = {**request, 'language': locale}
+                    files = self.desktop.deployment(selected)['files']
+                    self.assertEqual([name for name in files if name.endswith('.md')], [guide])
+                    self.assertIn(url, files[guide])
+                    if locale == 'ko':
+                        self.assertIn('휴대폰', files[guide])
+                        self.assertNotRegex(files[guide], r'[一-鿿]')
+                    for name in ('compose.yaml', 'Caddyfile' if kind == 'server' else 'nginx.conf'):
+                        self.assertEqual(files[name], original[name])
+                    if kind == 'nas':
+                        self.assertEqual(files['.env.example'].splitlines()[1:], original['.env.example'].splitlines()[1:])
+                    with zipfile.ZipFile(self.desktop.export_deployment(selected)['path']) as archive:
+                        self.assertEqual(archive.read(guide).decode(), files[guide])
+
     def test_default_https_port_matches_browser_origin_serialization(self):
         value = self.server()
         value['preferences']['connections'][0]['publicUrl'] = 'https://CODEX.example.com:443/'

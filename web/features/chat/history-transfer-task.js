@@ -70,6 +70,9 @@ class HistoryTransferTask {
       if (this.task !== task) return;
       task.preparingSessions = value.summary?.processed || 0;
       task.sessionCount = value.sessionCount; task.title = value.summary?.currentTitle || '';
+      task.titleIsDefault = value.summary?.titleIsDefault;
+      task.titleKey = value.summary?.titleKey;
+      task.titleArg = value.summary?.titleArg;
       this.changed(task); progress?.(value);
     });
     if (this.task !== task) throw Error('传输任务已变化');
@@ -213,6 +216,7 @@ class HistoryTransferTask {
     const result = await this.native(operation, {
       ...item, ...this.fields(item, state),
       title: item.session?.title || '', syncedAt: this.task.requestedAt ?? this.task.capturedAt,
+      titleIsDefault: item.session?.titleIsDefault, titleKey: item.session?.titleKey, titleArg: item.session?.titleArg,
       mediaType: item.mime, complete: false,
     });
     if (result.saved) return 'saved';
@@ -244,6 +248,9 @@ class HistoryTransferTask {
           }
           if (item.kind !== this.task.phase) { this.task.index++; continue; }
           this.task.title = item.session?.title || '';
+          this.task.titleIsDefault = item.session?.titleIsDefault;
+          this.task.titleKey = item.session?.titleKey;
+          this.task.titleArg = item.session?.titleArg;
           this.task.currentBytes=0;
           this.changed(this.task);
           const result = await this.download(item);

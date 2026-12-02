@@ -31,6 +31,7 @@ test('provider title delegates native ID and provider to the shared renderer',()
   const native=provider==='claude'?'native-claude-session':'session-'+provider,chat={id:'session-'+provider,nativeId:native};
   const c=vm.createContext({threadLookup:null,sessionUrl:(id,action,host)=>`/${host}/${id}/${action}`,listIdentity:'gateway',csrf:'token',sessionAccess:()=>({}),sourceLabel:()=> 'APP',clientNavigation:{provider,clients:[]},currentId:chat.id,currentHost:'local',state:chat,desktopSessions:{provider,sid:chat.id,state:chat},sessionPins:{value:()=>false},window:{BridgeSessionLinks:{text:()=>null}},t:v=>v,uuid:()=> 'request'});
   vm.runInContext(fs.readFileSync(require('node:path').join(__dirname,'../web/features/clients/client-lifecycle.js'),'utf8'),c);
+  vm.runInContext(read('features/clients/desktop-sessions.js'),c);
   vm.runInContext(source.slice(source.indexOf('function knownChatTitle('),source.indexOf('function renderChatTitle(')),c);
   vm.runInContext(source.slice(start,end),c);const menu=c.sessionMenuContext(chat,provider);
   assert.equal(menu.sessionId,native);assert.equal(menu.details.find(row=>row[0]==='세션 ID')[1],native);assert.equal(chat.id,'session-'+provider);

@@ -6,6 +6,7 @@ import { OfflineShell } from '../services/OfflineShell';
 import { HistoryTransfer } from '../services/HistoryTransfer';
 import { DocumentGuard } from '../services/DocumentGuard';
 import { NativeBridge } from '../services/NativeBridge';
+import { NativeLocale } from '../services/NativeLocale';
 import { NativePreferences } from '../services/NativePreferences';
 import { WebScriptLoader } from '../services/WebScriptLoader';
 import { MobileIdentity } from '../services/MobileIdentity';
@@ -19,6 +20,7 @@ export struct OfflinePage {
   account: ArchiveAccount = new ArchiveAccount();
   onClose: () => void = () => {};
   onReconnect: () => void = () => {};
+  @Prop language: string = NativeLocale.language('');
   @State error: string = '';
   @State scripts: ScriptItem[] = [];
   private controller: webview.WebviewController = new webview.WebviewController();
@@ -29,6 +31,8 @@ export struct OfflinePage {
   private guard: DocumentGuard = new DocumentGuard();
   private bridge: NativeBridge | null = null;
   private lifecycle = (foreground: boolean): void => { this.foreground = foreground; this.guard.foreground = foreground; };
+
+  private t(key: string): string { return NativeLocale.text(key, this.language); }
 
   aboutToAppear(): void {
     const context = getContext(this) as common.UIAbilityContext;
@@ -42,7 +46,7 @@ export struct OfflinePage {
         'window.OfflineChatHost=Object.freeze({postMessage:value=>window.prompt(' + JSON.stringify('codexbridge-reader:' + this.token) + ',value)});})();';
       // The offline reader has its own transport. Injecting mobile-offline here
       // would incorrectly suspend that transport while no gateway is connected.
-      this.scripts = [{ script: WebScriptLoader.load(context, this.token, this.prefs.read('language') || 'zh', OfflineShell.ORIGIN, false) + script, scriptRules: ['*'] }];
+      this.scripts = [{ script: WebScriptLoader.load(context, this.token, this.language, OfflineShell.ORIGIN, false) + script, scriptRules: ['*'] }];
     } catch { this.error = '无法读取离线资源，请重新编译安装包'; }
   }
   aboutToDisappear(): void {
@@ -72,7 +76,7 @@ export struct OfflinePage {
             const saved = await archive.db.rows('SELECT content FROM appearance WHERE account=?', [account.id]);
             const raw = this.prefs.read('appearance') || (saved.length ? saved[0][0] as string : '');
             if (raw) { listing['appearance'] = JSON.parse(raw) as Object; }
-            listing['lang'] = this.prefs.read('language') || 'zh';
+            listing['lang'] = this.language;
             listing['nativeTheme'] = { theme: this.prefs.read('theme') || 'system' }; return listing;
           }
           if (action === 'session') { return archive.page(account, event['sessionId'] as string, event); }
@@ -85,19 +89,19 @@ export struct OfflinePage {
       }
     } catch {
       if (generation === this.generation && this.foreground) {
-        await this.controller.runJavaScript('window.OfflineChatReader?.receive(' + JSON.stringify(id) + ',{"error":"无法读取离线缓存"})');
+        await this.controller.runJavaScript('window.OfflineChatReader?.receive(' + JSON.stringify(id) + ',' + JSON.stringify({ error: this.t('无法读取离线缓存') }) + ')');
       }
     }
   }
   build() {
     Column() {
       Row() {
-        Button('返回').onClick(() => { this.controller.runJavaScript('window.OfflineChatReader?.back()').catch(() => { this.onClose(); }); })
-        Text(this.account.status === 'valid' ? '离线' : '离线 · 只读').layoutWeight(1).fontSize(14)
-        Button('显示设置').onClick(() => { this.controller.runJavaScript('document.querySelector("[data-open-appearance]")?.click()').catch(() => {}); })
-        Button('重新连接').onClick(() => { this.onReconnect(); })
+        Button(this.t('返回')).onClick(() => { this.controller.runJavaScript('window.OfflineChatReader?.back()').catch(() => { this.onClose(); }); })
+        Text(this.t(this.account.status === 'valid' ? '离线' : '离线 · 只读')).layoutWeight(1).fontSize(14)
+        Button(this.t('显示设置')).onClick(() => { this.controller.runJavaScript('document.querySelector("[data-open-appearance]")?.click()').catch(() => {}); })
+        Button(this.t('重新连接')).onClick(() => { this.onReconnect(); })
       }.padding(8).width('100%')
-      if (this.error) { Text(this.error).padding(16) }
+      if (this.error) { Text(this.t(this.error)).padding(16) }
       if (this.shell) {
         Web({ src: OfflineShell.ORIGIN + '/offline-reader.html', controller: this.controller })
           .width('100%').layoutWeight(1).javaScriptAccess(true).domStorageAccess(true).fileAccess(false).mixedMode(MixedMode.None)

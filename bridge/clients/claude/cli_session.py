@@ -394,7 +394,7 @@ def _saved(path, origin):
                     if title is None and command is None and not event.get('isMeta') and not event.get('isSynthetic'):
                         message = event.get('message') if isinstance(event.get('message'), dict) else {}
                         lines = _text(message.get('content')).strip().splitlines()
-                        title = lines[0][:120] if lines else 'Claude Code 会话'
+                        title = lines[0][:120] if lines else ''
                     if event.get('permissionMode') in MODES:
                         user_permission = event['permissionMode']
                     if isinstance(event.get('uuid'), str):
@@ -453,7 +453,8 @@ def _saved(path, origin):
     if permission is None:
         permission = user_permission
     return {'id': model.gateway_id('cli:' + origin, native), 'nativeId': native, 'backend': 'cli', 'mode': 'cli',
-            'host': 'local', 'title': title, 'cwd': cwd, 'model': selected_model,
+            'host': 'local', 'title': title or 'Claude Code 会话', 'cwd': cwd, 'model': selected_model,
+            **({} if title else {'titleKey': 'Claude Code 会话'}),
             'permissionMode': permission or 'default', 'permissionKnown': permission is not None,
             'updatedAt': stamp[3] / 1_000_000_000, 'lastUserInputAt': last_user_input, 'archived': False, 'origin': origin, 'path': path,
             'stamp': stamp,
@@ -748,7 +749,7 @@ class ClaudeCli:
             native = error['nativeId']
             sid = model.gateway_id('cli:' + profile['origin'], native)
             rows[sid] = {'id': sid, 'nativeId': native, 'backend': 'cli', 'mode': 'cli',
-                         'host': 'local', 'title': error['notice'], 'cwd': '', 'model': '',
+                         'host': 'local', 'title': error['notice'], 'titleKey': error['notice'], 'cwd': '', 'model': '',
                          'permissionMode': 'default', 'permissionKnown': False, 'updatedAt': 0,
                          'archived': True, 'archiveIncomplete': True, 'origin': profile['origin'],
                          'path': profile['directory']/'bridge-archives'/native/(native+'.jsonl'),

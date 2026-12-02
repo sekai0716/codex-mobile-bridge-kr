@@ -13,6 +13,7 @@ function fixture(){
    setTimeout:fn=>{timers.set(++timer,fn);return timer;},clearTimeout:id=>timers.delete(id),uuid:()=> 'request-id',
    api:async(url,body)=>{requests.push({url,body});return {status:'confirmed'};},sessionUrl:(id,action,host)=>`/${host}/${id}/${action}`,loadList:async()=>{}});
  context.ClientIdentity=require('../web/features/clients/client-lifecycle.js').ClientIdentity;context.URLSearchParams=URLSearchParams;
+ vm.runInContext(fs.readFileSync(path.join(__dirname,'../web/features/clients/desktop-sessions.js'),'utf8'),context);
  vm.runInContext(code,context);
  const row=(id,recency,pinned=false)=>({id,host:'local',title:id,projectKey:'p',projectName:'Project',hostLabel:'Local',recency,bridgePinned:pinned,access:{}});
  return {context,$,node,row,requests,dialogs,copies,fireTimers(){const work=[...timers.values()];timers.clear();work.forEach(fn=>fn());}};
@@ -22,11 +23,15 @@ test('untitled rows localize only the fallback and leave editable names and stor
  const row={...ui.row('untitled',1),title:'未命名聊天'},legacy={...ui.row('legacy',2),title:'이름없는 채팅'};
  const named={...ui.row('named',3),title:'未命名聊天',name:'未命名聊天'};
  const chinese={...ui.row('custom',4),title:'设置'};
- ui.context.listRows=[row,legacy,named,chinese];
+ const stored={...ui.row('stored',5),title:'이름없는 채팅',titleIsDefault:false};
+ const explicit={...ui.row('stored-cn',6),title:'未命名聊天',titleIsDefault:false};
+ ui.context.listRows=[row,legacy,named,chinese,stored,explicit];
  for(const [lang,label] of [['ko','제목 없는 채팅'],['en','Untitled chat'],['zh','未命名聊天']]){
    ui.context.t=key=>i18n.translateTo(key,lang);ui.context.BridgeI18n.locale=()=>lang;
    ui.context.renderList();
-   assert.deepEqual(ui.$('sessions').children.map(item=>item.children[0].textContent),['设置','未命名聊天',label,label]);
+   assert.deepEqual(ui.$('sessions').children.map(item=>item.children[0].textContent),['未命名聊天','이름없는 채팅','设置','未命名聊天',label,label]);
+   ui.context.renderChatTitle(explicit);assert.equal(ui.$('chat-title').textContent,'未命名聊天');
+   ui.context.renderChatTitle(stored);assert.equal(ui.$('chat-title').textContent,'이름없는 채팅');
    assert.equal(ui.context.sessionMenuContext(row).title,'');
    assert.equal(ui.context.sessionMenuContext(named).title,'未命名聊天');
    assert.equal(row.title,'未命名聊天');

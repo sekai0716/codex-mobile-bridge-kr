@@ -67,10 +67,12 @@ struct OfflineArchiveTests {
         // The explicit process marker precedes children but is not itself a tool step.
         var marker = messages[1]; var markerRow = marker["row"] as! [String: Any]
         markerRow["role"] = "activity";marker["row"] = markerRow;messages[1] = marker
-        let event: [String: Any] = ["sessionId": "records", "title": "Records", "clearRevision": account.clearRevision,
+        let event: [String: Any] = ["sessionId": "records", "title": "未命名聊天", "titleIsDefault": false, "clearRevision": account.clearRevision,
             "syncedAt": Int64(100), "complete": true, "turns": [["id": "large", "questionTime": Int64(100), "messages": messages]]]
         try archive.merge(account, event: event, manual: true)
         let page = try archive.recordPage(account, session: "records", event: [:])!
+        check(page["title"] as? String == "未命名聊天" && page["titleIsDefault"] as? Bool == false, "explicit titles retain their origin")
+        check(try archive.sessions(account).first { $0.id == "records" }?.titleIsDefault == false, "list preserves an explicit title")
         let rows = page["rows"] as! [[String: Any]]
         check(rows.count <= 40 && rows.contains { $0["key"] as? String == "record-1999" }, "first page contains the final message without loading process children")
         check(page["readRecords"] as? Int == 3, "first screen reads three visible records rather than two thousand")

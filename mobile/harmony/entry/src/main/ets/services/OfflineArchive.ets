@@ -39,11 +39,21 @@ export class OfflineArchive {
       'CREATE TABLE IF NOT EXISTS composer(account INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,session TEXT NOT NULL,revision INTEGER NOT NULL,content TEXT NOT NULL,pending INTEGER NOT NULL,active INTEGER NOT NULL,title TEXT NOT NULL,changed INTEGER NOT NULL,PRIMARY KEY(account,session))',
       'CREATE TABLE IF NOT EXISTS appearance(account INTEGER PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,content TEXT NOT NULL)'
     ]) { await this.db.run(sql); }
+    for (const table of ['sessions', 'composer']) {
+      const columns = await this.db.rows('PRAGMA table_info(' + table + ')');
+      if (!columns.some(row => row[1] === 'title_default')) {
+        await this.db.run('ALTER TABLE ' + table + ' ADD COLUMN title_default INTEGER NOT NULL DEFAULT -1');
+      }
+    }
     const recordColumns = await this.db.rows('PRAGMA table_info(records)');
     if (!recordColumns.some(row => row[1] === 'needs_parts')) { await this.db.run('ALTER TABLE records ADD COLUMN needs_parts INTEGER NOT NULL DEFAULT 0'); }
     const partColumns = await this.db.rows('PRAGMA table_info(parts)');
     if (!partColumns.some(row => row[1] === 'characters')) { await this.db.run('ALTER TABLE parts ADD COLUMN characters INTEGER NOT NULL DEFAULT -1'); }
     if (!partColumns.some(row => row[1] === 'next_offset')) { await this.db.run('ALTER TABLE parts ADD COLUMN next_offset INTEGER DEFAULT -2'); }
+  }
+
+  private titleFlag(value: Object | null | undefined): number {
+    return typeof value === 'boolean' ? (value ? 1 : 0) : -1;
   }
 
   async serial(work: () => Promise<Object | null>): Promise<Object | null> {
@@ -120,8 +130,8 @@ export class OfflineArchive {
         this.composerItems(draft['attachmentDrafts']) || this.composerItems(draft['skills']) ||
         draft['workMode'] === 'plan' || draft['workMode'] === 'goal'));
       const title = typeof record['title'] === 'string' ? (record['title'] as string).slice(0, 512) : '';
-      await this.db.run('INSERT OR REPLACE INTO composer(account,session,revision,content,pending,active,title,changed) VALUES(?,?,?,?,?,?,?,?)',
-        [current.id, session, revision + 1, encoded, pending ? 1 : 0, active ? 1 : 0, title, Date.now()]);
+      await this.db.run('INSERT OR REPLACE INTO composer(account,session,revision,content,pending,active,title,changed,title_default) VALUES(?,?,?,?,?,?,?,?,?)',
+        [current.id, session, revision + 1, encoded, pending ? 1 : 0, active ? 1 : 0, title, Date.now(), this.titleFlag(record['titleIsDefault'])]);
       result = { revision: revision + 1, value: record, applied: true };
     });
     return result;
@@ -158,9 +168,11 @@ export class OfflineArchive {
     }
     const synced = event['syncedAt'] as number, manual = event['source'] === 'manual';
     await this.transaction(async () => {
-      await this.db.run('INSERT OR IGNORE INTO sessions VALUES(?,?,?,?,?,?)', [account.id, session, event['title'] as string || '', synced, event['complete'] ? 1 : 0, account.epoch]);
-      await this.db.run("UPDATE sessions SET title=CASE WHEN synced<=? AND ?<>'' THEN ? ELSE title END,synced=MAX(synced,?),complete=MAX(complete,?),epoch=? WHERE account=? AND id=?",
-        [synced, event['title'] as string || '', event['title'] as string || '', synced, event['complete'] ? 1 : 0, account.epoch, account.id, session]);
+      await this.db.run('INSERT OR IGNORE INTO sessions(account,id,title,synced,complete,epoch) VALUES(?,?,?,?,?,?)', [account.id, session, event['title'] as string || '', synced, event['complete'] ? 1 : 0, account.epoch]);
+      await this.db.run("UPDATE sessions SET title=CASE WHEN synced<=?1 AND (?2<>'' OR ?3=1) THEN ?2 ELSE title END," +
+        "title_default=CASE WHEN synced<=?1 AND (?2<>'' OR ?3=1) AND (?3>=0 OR title<>?2) THEN ?3 ELSE title_default END," +
+        "synced=MAX(synced,?1),complete=MAX(complete,?4),epoch=?5 WHERE account=?6 AND id=?7",
+        [synced, event['title'] as string || '', this.titleFlag(event['titleIsDefault']), event['complete'] ? 1 : 0, account.epoch, account.id, session]);
       for (const turn of event['turns'] as ArchiveObject[]) {
         const id = turn['id'] as string, asked = turn['questionTime'] as number;
         if (!id || !Number.isSafeInteger(asked) || asked < 0) { throw new Error('无效离线回合'); }
@@ -235,10 +247,12 @@ export class OfflineArchive {
   async list(account: ArchiveAccount): Promise<ArchiveObject> {
     await this.current(account, false);
     const sessions: ArchiveObject[] = [];
-    for (const row of await this.db.rows('SELECT s.id,s.title,s.synced FROM sessions s WHERE account=? AND EXISTS(SELECT 1 FROM records r WHERE r.account=s.account AND r.session=s.id) ' +
-      'UNION ALL SELECT c.session,c.title,c.changed FROM composer c WHERE c.account=? AND c.active=1 ' +
+    for (const row of await this.db.rows('SELECT s.id,s.title,s.synced,s.title_default FROM sessions s WHERE account=? AND EXISTS(SELECT 1 FROM records r WHERE r.account=s.account AND r.session=s.id) ' +
+      'UNION ALL SELECT c.session,c.title,c.changed,c.title_default FROM composer c WHERE c.account=? AND c.active=1 ' +
       'AND NOT EXISTS(SELECT 1 FROM records r WHERE r.account=c.account AND r.session=c.session) ORDER BY 3 DESC,1', [account.id, account.id])) {
-      sessions.push({ id: row[0] as string, title: row[1] as string, syncedAt: row[2] as number });
+      const item: ArchiveObject = { id: row[0] as string, title: row[1] as string, syncedAt: row[2] as number };
+      if (row[3] === 0 || row[3] === 1) { item['titleIsDefault'] = row[3] === 1; }
+      sessions.push(item);
     }
     return { sessions, name: account.name, composerWritable: account.status === 'valid' };
   }
@@ -248,8 +262,8 @@ export class OfflineArchive {
   }
   async page(account: ArchiveAccount, session: string, event: ArchiveObject): Promise<ArchiveObject | null> {
     const current = await this.current(account, false), mode = event['mode'] as string || 'recent';
-    let saved = await this.db.rows('SELECT title,synced,complete FROM sessions WHERE account=? AND id=?', [current.id, session]);
-    if (!saved.length) { saved = await this.db.rows('SELECT title,changed,0 AS complete FROM composer WHERE account=? AND session=? AND active=1', [current.id, session]); }
+    let saved = await this.db.rows('SELECT title,synced,complete,title_default FROM sessions WHERE account=? AND id=?', [current.id, session]);
+    if (!saved.length) { saved = await this.db.rows('SELECT title,changed,0 AS complete,title_default FROM composer WHERE account=? AND session=? AND active=1', [current.id, session]); }
     if (!saved.length) { return null; }
     if (mode === 'body') { return this.body(current, session, event); }
     const values: ArchiveValue[] = [current.id, session]; let filter = ' AND visible=1', sort = 'asked DESC,turn DESC,position DESC,key DESC';
@@ -285,8 +299,10 @@ export class OfflineArchive {
     }
     const tail = selected[selected.length - 1];
     const next = tail && candidates.length > selected.length ? JSON.stringify([session, current.revision, current.epoch, tail[2], tail[1], tail[3], tail[0]]) : null;
-    return { recordPage: 1, id: session, title: saved[0][0] as string, syncedAt: saved[0][1] as number, gaps: saved[0][2] !== 1 || await this.hasGaps(current, session),
+    const page: ArchiveObject = { recordPage: 1, id: session, title: saved[0][0] as string, syncedAt: saved[0][1] as number, gaps: saved[0][2] !== 1 || await this.hasGaps(current, session),
       rows, index: rows, turns: Object.values(turns), before: mode === 'process' ? null : next, next: mode === 'process' ? next : null, hasMore: next !== null, readRecords: selected.length };
+    if (saved[0][3] === 0 || saved[0][3] === 1) { page['titleIsDefault'] = saved[0][3] === 1; }
+    return page;
   }
   async body(account: ArchiveAccount, session: string, event: ArchiveObject): Promise<ArchiveObject | null> {
     const rows = await this.db.rows('SELECT p.content FROM parts p JOIN records r ON r.account=p.account AND r.session=p.session AND r.key=p.key AND r.version=p.version WHERE p.account=? AND p.session=? AND p.key=? AND p.version=? AND p.offset=?',

@@ -248,7 +248,7 @@ class AntigravityStore:
         title = str(annotation.get('title') or row.get('title') or '').strip()
         if not title:
             preview = extract_user_text(str(row.get('preview') or '')).splitlines()
-            title = (preview[0][:80] if preview and preview[0].strip() else '') or f'聊天 {cid[:8]}'
+            title = preview[0][:80] if preview and preview[0].strip() else ''
         archived = annotation['archived'] if isinstance(annotation.get('archived'), bool) else (cid in fts_archived)
         updated_at = parse_timestamp(row.get('last_modified_time'))
         active = bool(row.get('not_fully_idle')) or str(row.get('status') or '').endswith('_RUNNING')
@@ -262,7 +262,8 @@ class AntigravityStore:
             'provider': 'antigravity',
             'host': 'local',
             'backend': backend,
-            'title': title,
+            'title': title or f'聊天 {cid[:8]}',
+            **({} if title else {'titleKey': 'Chat {id}', 'titleArg': cid[:8]}),
             'cwd': cwd,
             'projectId': cwd or f'{dir_key}:unassigned',
             'projectName': project_name,
@@ -339,6 +340,7 @@ class AntigravityStore:
                     transcript = candidate_dir / '.system_generated/logs/transcript.jsonl'
                     mtime = transcript.stat().st_mtime if transcript.is_file() else 0.0
                     annotation = read_annotation_pbtxt(surface['root'], cid)
+                    title = str(annotation.get('title') or '').strip()
                     return {
                         'id': gateway_id(surface['key'], cid),
                         'nativeId': cid,
@@ -347,7 +349,8 @@ class AntigravityStore:
                         'provider': 'antigravity',
                         'host': 'local',
                         'backend': surface['key'],
-                        'title': str(annotation.get('title') or '').strip() or f'聊天 {cid[:8]}',
+                        'title': title or f'聊天 {cid[:8]}',
+                        **({} if title else {'titleKey': 'Chat {id}', 'titleArg': cid[:8]}),
                         'cwd': '',
                         'projectId': f'{surface["key"]}:unassigned',
                         'projectName': surface['name'],
@@ -401,10 +404,11 @@ class AntigravityStore:
                 status = 'failed'
             else:
                 status = 'completed'
-            title = str(row.get('title') or row.get('agent_name') or f'子代理 {cid[:8]}').strip()
+            title = str(row.get('title') or row.get('agent_name') or '').strip()
             tasks.append({
                 'id': cid,
-                'title': title,
+                'title': title or f'子代理 {cid[:8]}',
+                **({} if title else {'titleKey': 'Subagent {id}', 'titleArg': cid[:8]}),
                 'status': status,
                 'cancellable': bool(live and status == 'running'),
             })

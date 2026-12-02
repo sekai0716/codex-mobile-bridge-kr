@@ -40,7 +40,13 @@ class InsightsTests(unittest.TestCase):
                 self.manager.updates, 'status', return_value={'state': 'available', 'targetBuild': '101'}), patch.object(
                 monitor, 'deliver') as deliver:
             monitor.scan()
-        self.assertIn('客户端管理的 Codex 版本与更新', deliver.call_args.args[1][3])
+            self.assertIn('客户端管理的 Codex 版本与更新', deliver.call_args.args[1][3])
+            for language, expected in (('ko', '앱 관리의 Codex 버전 및 업데이트'),
+                                       ('en', 'Codex versions and updates')):
+                with self.subTest(language=language):
+                    (self.root / 'ui-language.json').write_text(json.dumps({'language': language}), encoding='utf-8')
+                    monitor.scan()
+                    self.assertIn(expected, deliver.call_args.args[1][3])
 
     def test_reminders_do_not_guess_recovery_from_a_passed_timestamp(self):
         now=2000000000

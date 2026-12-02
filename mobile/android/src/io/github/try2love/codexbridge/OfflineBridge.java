@@ -186,7 +186,7 @@ final class OfflineBridge {
     else if("list".equals(type)){
     org.json.JSONArray sessions=new org.json.JSONArray();
     for(OfflineArchive.Session row:archive.sessions(account))
-     sessions.put(new JSONObject().put("id",row.id).put("title",row.title).put("syncedAt",row.syncedAt));
+     sessions.put(row.summary());
     result=new JSONObject().put("name",account.name).put("lang",owner.offlineLanguage()).put("sessions",sessions);
    }else if("session".equals(type)){
     String session=command.getString("sessionId"),before=command.isNull("before")?"":command.optString("before");

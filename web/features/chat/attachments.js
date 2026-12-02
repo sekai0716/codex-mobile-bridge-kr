@@ -20,7 +20,7 @@ function renderChatAttachments(node,items,{url,fileUrl,showToolImages=true,offli
     const label=target.textContent,button=target.localName==='button';
     if(button){if(target.disabled)return;target.disabled=true;target.textContent=t('正在读取本机附件…');}
     window.OfflineChatReader.openAttachment(item,offlineTurnId,target).catch(error=>{
-      if(button)target.textContent=error.message;
+      if(button)target.textContent=t(error.message);
     }).then(()=>{
       if(button){target.disabled=false;if(target.textContent===t('正在读取本机附件…'))target.textContent=label;}
     });

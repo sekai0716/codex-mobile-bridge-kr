@@ -47,3 +47,49 @@ test('Antigravity native command, compact, and work mode errors translate cleanl
  assert.equal(i18n.t('当前 Antigravity 原生环境暂未提供 /plan 模式'),'The current Antigravity native environment does not provide the /plan mode.');
  i18n.setLanguage('zh');
 });
+
+test('gateway errors translate known reasons while keeping paths, names and capture values literal',()=>{
+ const path='/tmp/临时/$&/{path}',name='模型目录暂不可用，可手动填写模型';
+ const cases=[
+  ['聊天已创建，所选模型尚未应用：Skill 不可用，请刷新列表','채팅을 만들었지만 선택한 모델이 아직 적용되지 않았습니다. 스킬을 사용할 수 없습니다. 목록을 새로고침하세요.'],
+  ['聊天已创建，所选模型尚未应用：Unregistered remote detail','채팅을 만들었지만 선택한 모델이 아직 적용되지 않았습니다. Unregistered remote detail'],
+  ['原项目目录不存在：'+path+'，请在远端恢复该目录后重试','기존 프로젝트 폴더를 찾을 수 없습니다. 원격 호스트에서 '+path+' 폴더를 복구한 뒤 다시 시도하세요.'],
+  ['子智能体 · MCP 授权确认 · '+name,'하위 에이전트 · MCP 권한 승인 · '+name],
+  ['可用 Prompt 点数: 12 · Flow 点数: 34','남은 Prompt 포인트 12 · Flow 포인트 34'],
+ ];
+ for(const [source,expected] of cases){
+  assert.equal(i18n.translateTo(source,'ko'),expected);
+  assert.equal(desktop.translate(source,'ko'),expected);
+  assert.equal(i18n.translateTo(source,'zh'),source);
+  assert.notEqual(i18n.translateTo(source,'en'),source);
+ }
+ const label='CLI 认证或配置已变化，需要核对共享服务后恢复。按此 home 当前原生配置继续本会话；不修改其 auth/config。';
+ assert.equal(i18n.translateKorean(label),i18n.translateKorean('CLI 认证或配置已变化，需要核对共享服务后恢复。')+' '+i18n.translateKorean('按此 home 当前原生配置继续本会话；不修改其 auth/config。'));
+ assert.equal(i18n.translateTo('原创 '+path,'ko'),'原创 '+path);
+});
+
+test('dynamic gateway status preserves names while translating codes, locations and nested errors',()=>{
+ const name='用户 $& {count}',profile='后台任务',reason='Skill 不可用，请刷新列表';
+ for (const [raw,key,values] of [
+  ['请先结束任务或处理待发送消息：'+name,'请先结束任务或处理待发送消息：{names}',{names:name}],
+  ['已绑定的 Harness 档案“'+profile+'”尚未连接，请在原客户端重新加载接入插件；无需重复安装桌面接入。','已绑定的 Harness 档案“{profile}”尚未连接，请在原客户端重新加载接入插件；无需重复安装桌面接入。',{profile}],
+  ['入口返回 HTTP 403；检查反代上游、Host 和 HTTPS 配置','入口返回 HTTP {code}；检查反代上游、Host 和 HTTPS 配置',{code:'403'}],
+  ['第三方来源报告了全局重置。个人剩余额度请查看账号卡片。\n数据：'+name,'第三方来源报告了全局重置。个人剩余额度请查看账号卡片。\n数据：{source}',{source:name}],
+  ['在线查询的订阅周期将在 2 天内截止，续订状态请以 ChatGPT 订阅页面为准。','在线查询的订阅周期将在 {days} 天内截止，续订状态请以 ChatGPT 订阅页面为准。',{days:'2'}],
+  [name+'：IP 192.0.2.1 连续输错密码 3 次，已加入黑名单。\n关联登录已撤销。请在电脑网关 App 的“登录设备 → 自动封禁 IP”中查看或解除。',
+   '{host}：IP {ip} 连续输错密码 {count} 次，已加入黑名单。\n关联登录已撤销。请在电脑网关 App 的“登录设备 → 自动封禁 IP”中查看或解除。',{host:name,ip:'192.0.2.1',count:'3'}],
+ ]){
+  for(const lang of ['ko','en','zh']){
+   const template=i18n.packs[lang][key];assert.ok(template,key);
+   assert.equal(i18n.translateTo(raw,lang),template.replace(/\{(\w+)\}/g,(_,field)=>values[field]),raw);
+  }
+ }
+ for(const lang of ['ko','en','zh']){
+  const source='更新后的应用未能启动（exit 7）：'+reason;
+  const expected=i18n.packs[lang]['更新后的应用未能启动（exit {code}）：{reason}'].replace('{code}','7').replace('{reason}',i18n.translateTo(reason,lang));
+  assert.equal(i18n.translateTo(source,lang),expected);
+  const location='原 WSL 终端';
+  assert.equal(i18n.translateTo('请在'+location+'退出 Codex；应用管理只停用手机访问，不会终止原任务',lang),
+   i18n.packs[lang]['请在{where}退出 Codex；应用管理只停用手机访问，不会终止原任务'].replace('{where}',i18n.translateTo(location,lang)));
+ }
+});

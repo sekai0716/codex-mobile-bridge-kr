@@ -124,7 +124,7 @@
         const selectedChat = typeof browserNavigation === 'undefined' ? null : browserNavigation.read();
         const prepared = await controller.prepare([...selected], selectedChat?.id, page => {
           if (dialog.open) feedback.textContent = label('正在准备会话') + ' ' + (page.summary?.processed || 0) + '/' + page.sessionCount +
-            (page.summary?.currentTitle ? ' · ' + page.summary.currentTitle : '');
+            (page.summary?.currentTitle ? ' · ' + displayChatTitle({...page.summary,title:page.summary.currentTitle}) : '');
         });
         if (dialog.open) await confirm(prepared);
       } catch (error) { feedback.textContent = label(error.message); }

@@ -1602,12 +1602,17 @@ class AntigravityCli:
             if not task_id or task_id in seen:
                 continue
             seen.add(task_id)
-            label = str(task.get('toolSummary') or task.get('description') or task.get('toolName') or '后台任务').strip()
+            supplied = str(task.get('toolSummary') or task.get('description') or task.get('toolName') or '').strip()
+            label = supplied or '后台任务'
+            title_info = {} if supplied else {'titleKey': '后台任务'}
             if task.get('isDaemon') is True and not label.startswith('[常驻]'):
                 label = '[常驻] ' + label
+                title_info = ({'titleKey': 'Persistent task: {label}', 'titleArg': supplied[:120 - len('[常驻] ')]}
+                              if supplied else {'titleKey': 'Persistent background task'})
             tasks.append({
                 'id': task_id,
                 'title': label[:120],
+                **title_info,
                 'status': 'running',
                 'cancellable': has_step,
             })

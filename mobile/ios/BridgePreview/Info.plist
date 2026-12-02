@@ -55,9 +55,9 @@
 		<string>UIInterfaceOrientationLandscapeRight</string>
 	</array>
 	<key>NSCameraUsageDescription</key>
-	<string>컴퓨터 게이트웨이 로그인 QR 코드를 스캔하세요。</string>
+	<string>Scan the sign-in QR code shown by the gateway on your computer.</string>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>채팅을 계속하려면 동일한 네트워크에 있는 컴퓨터 게이트웨이에 연결하세요.。</string>
+	<string>Connect to your computer’s gateway on the local network to continue your chats.</string>
 	<key>NSAppTransportSecurity</key>
 	<dict>
 		<key>NSAllowsArbitraryLoads</key>

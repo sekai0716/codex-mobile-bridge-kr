@@ -122,7 +122,7 @@ class QuotaDetailsDialog {
   render(value,{loading=false,error='',models=[]}={}){
     this.title.textContent=QuotaDisplay.t('剩余额度');this.root.setAttribute('aria-label',this.title.textContent);QuotaDisplay.summary(this.content,value,{models});
     if(!this.content.children.length){const text=document.createElement('p');text.className='account-muted';text.textContent=QuotaDisplay.t(loading?'正在读取额度…':'暂未提供额度信息');this.content.append(text);}
-    this.error.textContent=error;this.error.hidden=!error;this.refresh.textContent=QuotaDisplay.t('刷新额度');this.refresh.disabled=loading;
+    this.error.textContent=QuotaDisplay.t(error);this.error.hidden=!error;this.refresh.textContent=QuotaDisplay.t('刷新额度');this.refresh.disabled=loading;
   }
   show(){this.root.showModal();}
   close(){if(this.root.open)this.root.close();}

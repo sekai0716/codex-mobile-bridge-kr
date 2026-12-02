@@ -527,6 +527,7 @@ class Desktop:
     def test_notification(self, value=None):
         if (value or {}).get('channel') == 'address':
             from bridge.features.notifications.addresses import send_address
+            from bridge.features.notifications.messages import gateway_language
             from bridge.features.notifications.channels import channels
             config = settings(self.data_dir)
             snapshot = self.snapshot()
@@ -539,7 +540,7 @@ class Desktop:
             failed = []
             for channel in targets:
                 try:
-                    send_address(config, channel, urls, test=True)
+                    send_address(config, channel, urls, test=True, language=gateway_language(self.data_dir))
                 except Exception:
                     failed.append(channel)
             if failed:
@@ -568,11 +569,11 @@ class Desktop:
 
     def deployment(self, value):
         entry = access.select_connection(self.preferences(), value)
-        files = access.deployment(entry)
+        files = access.deployment(entry, value.get('language'))
         return {'files': files, 'accessMode': entry['accessMode']}
 
     def export_deployment(self, value):
-        files = access.deployment(access.select_connection(self.preferences(), value))
+        files = access.deployment(access.select_connection(self.preferences(), value), value.get('language'))
         path = self.data_dir/'고정 항목 배포.zip'
         with zipfile.ZipFile(path, 'w', compression=zipfile.ZIP_DEFLATED) as archive:
             for name, content in files.items():

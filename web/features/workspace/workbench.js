@@ -255,7 +255,7 @@ class Workbench {
     this.tabs.replaceChildren();
     for (const tab of [{id: 'chat', name: BridgeI18n.t('채팅')}, ...session.files]) {
       const group = this.node('div', 'wb-tab');group.dataset.tab=tab.id; group.classList.toggle('selected', this.splitMode ? [this.primaryChatTab(session),session.splitTab].includes(tab.id) : session.active === tab.id);
-      const unnamedChat=tab.chatId&&!tab.agent&&!knownChatTitle({name:tab.explicitChatName,title:tab.name});
+      const unnamedChat=tab.chatId&&!tab.agent&&!knownChatTitle({name:tab.explicitChatName,title:tab.name,titleIsDefault:tab.titleIsDefault});
       const select = this.button(unnamedChat?'未命名聊天':tab.name, () => this.select(tab.id)); if(tab.id.startsWith('file:')||tab.agent||(tab.chatId&&!unnamedChat))this.raw(select); select.setAttribute('role', 'tab'); select.setAttribute('aria-selected', String(this.splitMode?[this.primaryChatTab(session),session.splitTab].includes(tab.id):session.active===tab.id));
       group.append(select);
       group.draggable=this.splitEligible&&tab.id!=='chat'&&tab.id!==this.primaryChatTab(session);
@@ -528,7 +528,7 @@ class Workbench {
     let tab=session.files.find(item=>item.chatId===chat.id);
     if(!tab){tab={id:'child:'+chat.id,chatId:chat.id,name:BridgeI18n.t('보조 채팅'),body:this.node('div','wb-child-view')};session.files.push(tab);}
     Object.assign(tab,{temporary:chat.temporary??tab.temporary,archived:chat.archived??tab.archived});
-    if(chat.title){tab.name=chat.title;tab.explicitChatName=chat.name;}
+    if(chat.title){tab.name=chat.title;tab.explicitChatName=chat.name;tab.titleIsDefault=chat.titleIsDefault;}
     return tab;
   }
   sideChat() {

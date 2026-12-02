@@ -276,6 +276,7 @@ class Handler(BaseHTTPRequestHandler):
         if not meter or not count:
             return
         title = method = host_label = ''
+        title_is_default = None
         reused_bytes = 0
         if isinstance(data, dict):
             if urlsplit(self.path).path.endswith('/sync') and type(data.get('reusedBytes')) is int:
@@ -285,6 +286,8 @@ class Handler(BaseHTTPRequestHandler):
                     continue
                 if not title and isinstance(view.get('title'), str):
                     title = view['title']
+                    if isinstance(view.get('titleIsDefault'), bool):
+                        title_is_default = view['titleIsDefault']
                 if not host_label:
                     label = view.get('hostLabel') or view.get('host')
                     if isinstance(label, str):
@@ -296,7 +299,7 @@ class Handler(BaseHTTPRequestHandler):
                         method = 'app' if source == 'desktop' else source
         try:
             self.server.auth.record_transfer(*meter, title, count, method=method, host_label=host_label,
-                                             reused_bytes=reused_bytes)
+                                             reused_bytes=reused_bytes, title_is_default=title_is_default)
         except (OSError, sqlite3.Error):
             logging.getLogger(__name__).warning('无法写入会话传输统计', exc_info=True)
 

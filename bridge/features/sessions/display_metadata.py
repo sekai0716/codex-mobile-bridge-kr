@@ -64,6 +64,8 @@ class DisplayMetadata:
             result = dict(row)
             if saved.get('title') and (row.get('capabilities') or {}).get('rename') is not True:
                 result.update(title=saved['title'], nativeTitle=row.get('title'), renameScope='bridge')
+                result.pop('titleKey', None)
+                result.pop('titleArg', None)
             for kind in ('project', 'section'):
                 if kind + 'Id' in saved:
                     identifier = saved[kind + 'Id']

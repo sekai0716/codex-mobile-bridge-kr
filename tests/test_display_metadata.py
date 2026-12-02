@@ -26,7 +26,10 @@ class DisplayMetadataTests(unittest.TestCase):
         section = self.store.change('one', 'chat', change('create-section', title='待办'))
         self.store.change('one', 'chat', change('rename', title='显示名称'))
         original = {'id': 'chat', 'title': 'Native', 'cwd': '/original', 'owner': 'owner', 'provider': 'upstream'}
+        original.update(titleKey='Chat {id}', titleArg='5d123dec')
         row = DisplayMetadata(self.temp.name, private_json).decorate('one', original)
+        self.assertNotIn('titleKey', row)
+        self.assertNotIn('titleArg', row)
         self.assertEqual(row['title'], '显示名称')
         self.assertEqual(row['projectId'], project['projectId'])
         self.assertEqual(row['sectionId'], section['sectionId'])

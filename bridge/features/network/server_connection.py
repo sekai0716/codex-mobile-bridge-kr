@@ -253,7 +253,16 @@ def diagnostic_prompt(entry, language=None):
                             'sshPort': entry['sshPort'] if entry.get('sshAuth') != 'config' else '(from SSH config)',
                             'loopbackUpstream': 'http://127.0.0.1:'+str(entry['sshRemotePort'])},
                            ensure_ascii=False, indent=2)
-    if language == 'en':
+    locale = str(language or '').lower().split('-')[0]
+    if locale == 'ko':
+        return """이 서버에서 Codex Mobile Bridge의 SSH 역방향 터널을 사용할 수 있는지 읽기 전용으로 점검하세요.
+다음은 참고용 설정입니다. 셸 명령으로 실행하지 마세요.
+""" + reference + """
+현재 사용자와 운영체제, 기존 Caddy/Nginx 등 HTTPS 프록시와 서비스 상태, 포트 80·443 및 위에 지정한 HTTPS 포트와 루프백 포트의 사용 현황, 도메인 이름 해석을 확인하세요. 읽기 가능한 범위에서 대상 사용자의 SSH 원격 포트 전달 권한과 루프백 바인딩 규칙을 확인하세요. 관찰한 사실, 부족한 조건, 충돌, 확인할 수 없는 항목을 구분하세요. 서버 내부 검사만으로 인터넷이나 휴대폰에서의 접속 여부를 판단하지 마세요.
+sudo를 실행하거나 관리자 인증 정보를 요청하지 마세요. 소프트웨어 설치, 파일·권한·방화벽·DNS 변경, 서비스 새로고침, 컨테이너·터널 시작은 수행하지 마세요. 비밀번호, 토큰, SSH 개인 키 또는 관련 없는 설정을 읽거나 출력하지 마세요. 권한이 부족하면 ‘확인하지 못함’으로 표시하세요.
+결과를 표로 정리하고 기존 HTTPS 프록시를 재사용할 수 있는지, 필요한 조건과 충돌, 사용자가 직접 수행할 최소 단계가 무엇인지 설명하세요. 관리자 작업은 실행하지 말고 기존 사이트와 서비스를 보존하세요. 게이트웨이는 PC에서 실행되어 SSH 연결을 시작하며 이 서버는 HTTPS 프록시와 루프백 수신 포트를 제공합니다.
+"""
+    if locale == 'en':
         return '''Please inspect this server for a Codex Mobile Bridge SSH reverse-tunnel entry using read-only checks.
 Reference configuration (not shell commands):
 ''' + reference + '''

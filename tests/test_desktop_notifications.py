@@ -43,7 +43,7 @@ class DesktopNotificationTests(unittest.TestCase):
         events = self.scan()
         self.assertEqual(len(events), 2)
         self.assertEqual({e['host'] for e in events}, {'desktop:claude', 'desktop:deepseek'})
-        self.assertEqual({e['title'] for e in events}, {'Claude 당신의 확인이 필요합니다', 'DSH 당신의 확인이 필요합니다'})
+        self.assertEqual({e['title'] for e in events}, {'Claude 승인 요청', 'DSH 승인 요청'})
         self.assertTrue(all(e['kind'] == 'request' for e in events))
         self.assertEqual(len(self.scan()), 2)
         self.assertNotIn('private title', str(events))

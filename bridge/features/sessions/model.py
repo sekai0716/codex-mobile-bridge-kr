@@ -596,6 +596,15 @@ def prepend_saved_process(live_turns, saved_turns):
             turn.pop('itemsComplete', None)
 
 
+def default_chat_title(state):
+    if state.get('name'):
+        return False
+    if isinstance(state.get('titleIsDefault'), bool):
+        return state['titleIsDefault']
+    # Old Desktop snapshots do not distinguish a missing title from these placeholders.
+    return state.get('title') in (None, '', '未命名聊天', '이름없는 채팅')
+
+
 def normalize_state(state, connected=True, *, image_cache=None, item_limit=None, process_bodies=True,
                     retain_transfer_attachments=False, saved_image_calls=None):
     turns = ordered_turns(state)
@@ -772,7 +781,8 @@ def normalize_state(state, connected=True, *, image_cache=None, item_limit=None,
     settings = state.get('latestThreadSettings') or {}
     tier = settings if 'serviceTier' in settings else (turns[-1].get('params') or {}) if turns else {}
     reasoning_line, reasoning_turn_id = latest_reasoning_line(state)
-    return {"id": state.get("id", state.get("sessionId")), "title": state.get("title") or "이름없는 채팅",
+    return {"id": state.get("id", state.get("sessionId")), "title": state.get("name") or state.get("title") or "이름없는 채팅",
+            "titleIsDefault": default_chat_title(state),
             "cwd": state.get("cwd"), "model": state.get("latestModel"), "provider": state.get("modelProvider"), "effort": state.get("latestReasoningEffort") or (state.get("latestThreadSettings") or {}).get("effort"),
             "connected": connected, "status": state.get("threadRuntimeStatus", {}).get("type", "idle"),
             "permissionMode": permission_mode(state),

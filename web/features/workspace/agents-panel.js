@@ -32,11 +32,11 @@ class AgentsPanel {
   }
   schedule(){clearTimeout(this.timer);if(!this.disposed)this.timer=setTimeout(()=>{if(this.workbench.isVisible(this.session,this.tab)&&!document.hidden)this.load();else this.schedule();},10000);}
   renderTasks(tasks){
-    this.status.textContent=BridgeI18n.t('이 채팅의 백그라운드 작업');const stamp=JSON.stringify(tasks);if(stamp===this.stamp)return;this.stamp=stamp;
+    this.status.textContent=BridgeI18n.t('이 채팅의 백그라운드 작업');const stamp=JSON.stringify([BridgeI18n.language(),tasks]);if(stamp===this.stamp)return;this.stamp=stamp;
     const scroll=this.list.scrollTop;this.list.replaceChildren();
     const labels={running:'실행 중',stopping:'멎는',completed:'완전한',resultPending:'결과 보류 중',failed:'실패하다',cancelled:'취소됨',killed:'중지됨',idle:'게으른',unknown:'알 수 없는 상태'};
     for(const task of tasks){
-      const row=this.node('div','wb-agent-card');row.append(this.node('strong','',task.title),this.node('small','',BridgeI18n.t(labels[task.status]||'알 수 없는 상태')));
+      const row=this.node('div','wb-agent-card');const name=this.node('strong');name.textContent=desktopChatTitle(task);row.append(name,this.node('small','',BridgeI18n.t(labels[task.status]||'알 수 없는 상태')));
       if(task.cancellable&&this.workbench.stopTask){const stop=this.button(BridgeI18n.t('이 작업을 중지하세요'),async()=>{
         if(this.stopping||this.disposed)return;this.stopping=true;stop.disabled=true;
         try{const result=await this.workbench.stopTask(this.session,task.id);if(result)this.workbench.notify(BridgeI18n.t('중지 요청이 제출되었습니다.'));}

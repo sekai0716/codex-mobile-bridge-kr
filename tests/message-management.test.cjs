@@ -124,3 +124,14 @@ test('open, persistEditor and editRow work without structuredClone',async()=>{
   globalThis.structuredClone=originalClone;
  }
 });
+
+test('a rejected queue edit localizes the error and keeps the submitted text verbatim',async()=>{
+  const {m}=fixture(),ui=require('../web/shared/i18n.js');
+  m.t=value=>ui.translateTo(value,'ko');
+  await m.editRow({id:'queued',text:'원래 메시지'});
+  m.editor.body.text='设置';
+  m.edit=async()=>{throw Object.assign(Error('消息内容已变化，请重试'),{status:409});};
+  await m.submitEditor();
+  assert.equal(m.status.textContent,'메시지 내용이 바뀌었습니다. 다시 시도하세요.');
+  assert.equal(m.editor.body.text,'设置');
+});

@@ -15,6 +15,14 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class ClaudeNativeModes(unittest.TestCase):
+    def test_title_key_only_marks_a_generated_fallback(self):
+        raw = {'sessionId': 'chat'}
+        self.assertEqual(claude_model.session('code', raw)['titleKey'], '未命名 Claude 会话')
+        raw['title'] = '未命名 Claude 会话'
+        named = claude_model.session('code', raw)
+        self.assertEqual(named['title'], raw['title'])
+        self.assertNotIn('titleKey', named)
+
     def test_modes_use_observed_native_permission_and_keep_goal_unsupported(self):
         adapter = Claude.__new__(Claude)
         row = {'status': 'idle', 'requests': [], 'permissionMode': 'default'}

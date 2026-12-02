@@ -40,11 +40,11 @@ from bridge.features.sessions.identity import same_cwd
 from bridge.clients.desktop_app import DesktopApp
 from bridge.clients.codex.transport import ipc_endpoint
 from bridge.clients.codex.native_queue import read_native_queue
-from bridge.features.sessions.model import (apply_patches, async_requests, attachment_prompt, computer_use_approval, context_usage,
+from bridge.features.sessions.model import (apply_patches, async_requests, attachment_prompt, computer_use_approval, context_usage, default_chat_title,
                                            items_array, merge_saved_message_times, native_request_response, normalize_request,
                                            normalize_state, ordered_turns, pending_requests, prepend_saved_process, request_id, request_snapshot,
                                            user_display_text)
-from bridge.features.sessions.store import SessionStore, StoreUnavailable, persisted_submission_ids
+from bridge.features.sessions.store import SessionStore, StoreUnavailable, chat_title_fields, persisted_submission_ids
 from bridge.features.workspace.files import artifact_paths, referenced_model_images, host_file_links, visualization_files, visualization_paths
 from bridge.features.workspace.visualize import identifier as visualization_id, read_source as read_visualization
 from bridge.features.workspace.visualize_payload import read_request as visualization_read_request
@@ -181,7 +181,7 @@ class LiveSession:
 
     def observe_saved_title(self, metadata):
         title = metadata.get('name') or metadata.get('title')
-        if not isinstance(title, str) or not title.strip() or title == '未命名聊天':
+        if not isinstance(title, str) or not title.strip() or metadata.get('titleIsDefault') is True:
             return
         # A list refresh only observes display metadata. Native state handling
         # must not make the whole chat list wait for this optional title update.
@@ -191,7 +191,7 @@ class LiveSession:
             if title != self.saved_title:
                 self.saved_title = title
                 source = (self.state if self.connected else self.history_state or self.state) or {}
-                if source.get('title') in (None, '', '未命名聊天'):
+                if default_chat_title(source):
                     self.changed()
         finally:
             self.condition.release()
@@ -277,8 +277,8 @@ class LiveSession:
             result = normalize_state(source, self.connected,
                                      image_cache=self.tool_image_cache, item_limit=item_limit, process_bodies=process_bodies,
                                      saved_image_calls=self.saved_image_calls if source.get('id', source.get('sessionId')) == self.id else None)
-            if result['title'] in ('未命名聊天', '이름없는 채팅') and self.saved_title:
-                result['title'] = self.saved_title
+            if result['titleIsDefault'] and self.saved_title:
+                result.update(chat_title_fields(self.saved_title))
             if self.question_skips:
                 result['requests'] = self.question_skips.project(self.id, result['requests'])
             if not self.connected:
@@ -3206,7 +3206,7 @@ class Bridge:
                         row['bridgePinned'] = row['id'] in pins
                         row['connected'] = bool(session and session.connected)
                         row['access'] = bridge._access(row.get('origin', 'desktop'), session)
-                        row['title'] = row.get('name') or row.get('title') or '未命名聊天'
+                        row.update(chat_title_fields(row.get('name') or row.get('title'), '未命名聊天'))
                         if session is not None:
                             live_titles.append((session, row))
                 for session, row in live_titles:
@@ -3526,7 +3526,7 @@ class Bridge:
                 raise ValueError("네이티브 보조 채팅은 아직 이 연결에 사용할 수 없습니다.")
             rows = self.store.attached_children(thread_id)
             for row in rows:
-                row.update(host=self.host, title=row.get('name') or row.get('title') or '이름없는 채팅')
+                row.update(chat_title_fields(row.get('name') or row.get('title'), '이름없는 채팅'), host=self.host)
             temporary = self.side_chats.operate(thread_id, 'read', {})
             if temporary.get('id'):
                 rows.insert(0, {'id': temporary['id'], 'host': self.host, 'parentId': thread_id,
@@ -4429,7 +4429,7 @@ class Bridge:
             source = (session.state if session.connected else session.history_state or session.state) or {}
             now = time.monotonic()
             read_title = (self.local and session.viewers > 0 and session.origin_verified and session.origin == 'desktop'
-                          and not session.saved_title and source.get('title') in (None, '', '未命名聊天', '이름없는 채팅')
+                          and not session.saved_title and default_chat_title(source)
                           and now >= session.next_title_read)
             if read_title:
                 session.next_title_read = now + 3
@@ -5537,10 +5537,12 @@ class Bridge:
             else:
                 rename_thread(self.catalog_reader.executable, self.codex_home, thread_id, title, **_runtime_scope(self.host))
             with session.condition:
-                if session.state is not None:
-                    session.state['title'] = title
-                if session.saved_view is not None:
-                    session.saved_view['title'] = title
+                session.saved_title = title
+                for snapshot in (session.state, session.history_state, session.saved_view):
+                    if snapshot is not None:
+                        snapshot.update(chat_title_fields(title))
+                        if 'name' in snapshot:
+                            snapshot['name'] = title
                 session.changed()
         return {'id': thread_id, 'host': self.host, 'title': title}
 

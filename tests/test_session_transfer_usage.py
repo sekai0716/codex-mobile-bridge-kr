@@ -40,6 +40,11 @@ class TransferAccounts(unittest.TestCase):
                      'bytes': 143, 'method': 'cli', 'hostLabel': '88server', 'reusedBytes': 16}])
                 self.assertEqual(usage.summary('phone')['totalReusedBytes'], 16)
                 self.assertEqual(usage.summary('browser')['sessions'], [])
+                for title, is_default in [('未命名聊天', True), ('未命名聊天', False), ('이름없는 채팅', False)]:
+                    usage.record('phone', 'codex', 'ssh-id', 'thread', title, 1, title_is_default=is_default)
+                    usage.record('phone', 'codex', 'ssh-id', 'thread', '', 1)
+                    entry = usage.summary('phone')['sessions'][0]
+                    self.assertEqual((entry['title'], entry['titleIsDefault']), (title, is_default))
 
     def test_gateway_slot_owner_and_explicit_invalidation(self):
         with tempfile.TemporaryDirectory() as tmp:

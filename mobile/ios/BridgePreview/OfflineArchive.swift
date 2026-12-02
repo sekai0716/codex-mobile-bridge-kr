@@ -24,6 +24,20 @@ final class OfflineArchive {
         let title: String
         let syncedAt: Int64
         let complete: Bool
+        let titleIsDefault: Bool?
+        var summary: [String: Any] {
+            var item: [String: Any] = ["id": id, "title": title, "syncedAt": syncedAt]
+            if let titleIsDefault { item["titleIsDefault"] = titleIsDefault }
+            return item
+        }
+    }
+    private func titleFlag(_ value: Any?) -> Int64 {
+        guard let value = value as? NSNumber, CFGetTypeID(value) == CFBooleanGetTypeID() else { return -1 }
+        return value.boolValue ? 1 : 0
+    }
+    private func storedTitleFlag(_ row: OpaquePointer, _ column: Int32) -> Bool? {
+        let value = sqlite3_column_int(row, column)
+        return value < 0 ? nil : value != 0
     }
     struct Turn {
         let questionTime: Int64
@@ -90,6 +104,20 @@ final class OfflineArchive {
             throw Failure.database
         }
         database = connection
+        do {
+            try transaction {
+                for table in ["sessions", "composer"] {
+                    let columns = try rows("PRAGMA table_info(\(table))") { text($0, 1) }
+                    if !columns.contains("title_default") {
+                        try run("ALTER TABLE \(table) ADD COLUMN title_default INTEGER NOT NULL DEFAULT -1")
+                    }
+                }
+            }
+        } catch {
+            database = nil
+            sqlite3_close(connection)
+            throw error
+        }
         return connection
     }
     private func rows<T>(_ sql: String, _ values: [Any] = [], _ read: (OpaquePointer) throws -> T) throws -> [T] {
@@ -243,9 +271,9 @@ final class OfflineArchive {
                 ["quotes", "attachments", "references", "attachmentDrafts", "skills"].contains { (draft[$0] as? [Any])?.isEmpty == false } ||
                 ["plan", "goal"].contains(draft["workMode"] as? String ?? "")
             let title = String((value["title"] as? String ?? "").prefix(512))
-            try run("INSERT OR REPLACE INTO composer(account,session,revision,content,pending,active,title,changed) VALUES(?,?,?,?,?,?,?,?)",
+            try run("INSERT OR REPLACE INTO composer(account,session,revision,content,pending,active,title,changed,title_default) VALUES(?,?,?,?,?,?,?,?,?)",
                     [account.id, session, revision + 1, encoded, Int64(pending ? 1 : 0),
-                     Int64(!session.isEmpty && (pending || hasDraft) ? 1 : 0), title, Int64(Date().timeIntervalSince1970 * 1000)])
+                     Int64(!session.isEmpty && (pending || hasDraft) ? 1 : 0), title, Int64(Date().timeIntervalSince1970 * 1000), titleFlag(value["titleIsDefault"])])
             return ["revision": revision + 1, "value": value, "applied": true]
         }
     }
@@ -270,8 +298,11 @@ final class OfflineArchive {
         try transaction {
             try run("INSERT OR IGNORE INTO sessions(account,id,title,synced,complete,epoch) VALUES(?,?,?,?,?,?)",
                     [account.id, session, title, synced, complete, account.epoch])
-            try run("UPDATE sessions SET title=CASE WHEN synced<=? AND ?<>'' THEN ? ELSE title END,synced=MAX(synced,?),complete=MAX(complete,?),epoch=? WHERE account=? AND id=?",
-                    [synced, title, title, synced, complete, account.epoch, account.id, session])
+            try run("""
+                UPDATE sessions SET title=CASE WHEN synced<=?1 AND (?2<>'' OR ?3=1) THEN ?2 ELSE title END,
+                title_default=CASE WHEN synced<=?1 AND (?2<>'' OR ?3=1) AND (?3>=0 OR title<>?2) THEN ?3 ELSE title_default END,
+                synced=MAX(synced,?1),complete=MAX(complete,?4),epoch=?5 WHERE account=?6 AND id=?7
+                """, [synced, title, titleFlag(event["titleIsDefault"]), complete, account.epoch, account.id, session])
             if !legacyScope.isEmpty { try run("INSERT OR IGNORE INTO legacy_scopes(account,session,scope) VALUES(?,?,?)", [account.id, session, legacyScope]) }
             for turn in turns {
                 guard let id = turn["id"] as? String, !id.isEmpty, let asked = turn["questionTime"] as? Int64 else { throw Failure.invalidContent }
@@ -422,10 +453,10 @@ final class OfflineArchive {
     }
     func recordPage(_ account: Account, session: String, event: [String:Any]) throws -> [String:Any]? {
         guard !account.locked else { return nil }
-        let history = try rows("SELECT title,synced,complete FROM sessions WHERE account=? AND id=? AND epoch=?",
-            [account.id,session,account.epoch],{ (text($0,0),sqlite3_column_int64($0,1),sqlite3_column_int($0,2) != 0) }).first
-        guard let saved = try history ?? rows("SELECT title,changed,0 FROM composer WHERE account=? AND session=? AND active=1",
-            [account.id,session], { (text($0, 0),sqlite3_column_int64($0, 1),false) }).first else { return nil }
+        let history = try rows("SELECT title,synced,complete,title_default FROM sessions WHERE account=? AND id=? AND epoch=?",
+            [account.id,session,account.epoch],{ (text($0,0),sqlite3_column_int64($0,1),sqlite3_column_int($0,2) != 0,storedTitleFlag($0,3)) }).first
+        guard let saved = try history ?? rows("SELECT title,changed,0,title_default FROM composer WHERE account=? AND session=? AND active=1",
+            [account.id,session], { (text($0, 0),sqlite3_column_int64($0, 1),false,storedTitleFlag($0,3)) }).first else { return nil }
         let mode=event["mode"] as? String ?? "recent"
         var values:[Any]=[account.id,session,account.epoch],filter="",sort="r.asked DESC,r.turn DESC,r.position DESC,r.key DESC"
         if mode=="body" {
@@ -487,9 +518,11 @@ final class OfflineArchive {
         let legacy=try !rows("SELECT 1 FROM turns WHERE account=? AND session=? AND suppressed=0 AND content IS NOT NULL AND content<>'' LIMIT 1",
             [account.id,session],{_ in true}).isEmpty
         let gaps=try hasGaps(account,session:session)
-        return ["recordPage":1,"id":session,"title":saved.0,"syncedAt":saved.1,"gaps":!saved.2 || gaps,
+        var page: [String:Any] = ["recordPage":1,"id":session,"title":saved.0,"syncedAt":saved.1,"gaps":!saved.2 || gaps,
                 "rows":output,"index":output,"turns":Array(turns.values),"before":mode=="process" ? NSNull():next,
                 "next":mode=="process" ? next:NSNull(),"hasMore":!(next is NSNull),"migrating":legacy,"readRecords":selected.count]
+        if let titleIsDefault = saved.3 { page["titleIsDefault"] = titleIsDefault }
+        return page
     }
     private func turnContent(_ account: Account, session: String, turn: String) throws -> [String:Any] {
         let messages=try rows("SELECT key,content FROM archive_records WHERE account=? AND session=? AND turn=? ORDER BY position,key", [account.id,session,turn]) { (text($0,0),try storedRecord(account,session:session,key:text($0,0),parts:true)!) }
@@ -505,21 +538,21 @@ final class OfflineArchive {
     func sessions(_ account: Account) throws -> [Session] {
         guard !account.locked else { return [] }
         return try rows("""
-            SELECT s.id,s.title,s.synced,s.complete FROM sessions s WHERE s.account=? AND s.epoch=?
+            SELECT s.id,s.title,s.synced,s.complete,s.title_default FROM sessions s WHERE s.account=? AND s.epoch=?
             AND EXISTS(SELECT 1 FROM turns t WHERE t.account=s.account AND t.session=s.id AND t.suppressed=0)
-            UNION ALL SELECT c.session,c.title,c.changed,0 FROM composer c WHERE c.account=? AND c.active=1
+            UNION ALL SELECT c.session,c.title,c.changed,0,c.title_default FROM composer c WHERE c.account=? AND c.active=1
             AND NOT EXISTS(SELECT 1 FROM sessions s JOIN turns t ON s.account=t.account AND s.id=t.session
             WHERE s.account=c.account AND s.id=c.session AND s.epoch=? AND t.suppressed=0)
             ORDER BY 3 DESC,1
             """, [account.id, account.epoch, account.id, account.epoch]) {
-            Session(id: text($0, 0), title: text($0, 1), syncedAt: sqlite3_column_int64($0, 2), complete: sqlite3_column_int($0, 3) != 0)
+            Session(id: text($0, 0), title: text($0, 1), syncedAt: sqlite3_column_int64($0, 2), complete: sqlite3_column_int($0, 3) != 0, titleIsDefault: storedTitleFlag($0, 4))
         }
     }
     func readerPage(_ account: Account, session id: String, before: String?) throws -> [String: Any]? {
         guard !account.locked, let session = try rows(
-            "SELECT id,title,synced,complete FROM sessions WHERE account=? AND id=? AND epoch=?",
+            "SELECT id,title,synced,complete,title_default FROM sessions WHERE account=? AND id=? AND epoch=?",
             [account.id, id, account.epoch], {
-                Session(id: text($0, 0), title: text($0, 1), syncedAt: sqlite3_column_int64($0, 2), complete: sqlite3_column_int($0, 3) != 0)
+                Session(id: text($0, 0), title: text($0, 1), syncedAt: sqlite3_column_int64($0, 2), complete: sqlite3_column_int($0, 3) != 0, titleIsDefault: storedTitleFlag($0, 4))
             }).first else { return nil }
         var parameters: [Any] = [account.id, id]
         var filter = ""
@@ -551,8 +584,9 @@ final class OfflineArchive {
         }
         let suppressed = try hasGaps(account, session: id)
         let gaps = !session.complete || suppressed
-        return ["id": id, "title": session.title, "syncedAt": session.syncedAt,
-                "gaps": gaps, "turns": Array(visible.reversed()), "before": next]
+        var result = session.summary
+        result["gaps"] = gaps; result["turns"] = Array(visible.reversed()); result["before"] = next
+        return result
     }
     func turns(_ account: Account, session: String) throws -> [Turn] {
         guard !account.locked else { return [] }

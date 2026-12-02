@@ -16,6 +16,15 @@ async function fixture(){
  return {window:context.window,cache,scope,row,files,page,read:context.window.BridgeChatSync.read};
 }
 
+test('Codex history cache preserves saved titles that match the unnamed-chat translation key',async()=>{
+ const f=await fixture(),scope=f.cache.scope('codex','local','history');
+ for(const [title,titleIsDefault] of [['未命名聊天',true],['未命名聊天',false],['이름없는 채팅',false]]){
+   await f.cache.write(scope,'recent',{}, {...f.page,meta:{title,titleIsDefault}});
+   const page=await f.cache.read(scope,'recent',{});
+   assert.equal(page.meta.title,title);assert.equal(page.meta.titleIsDefault,titleIsDefault);
+ }
+});
+
 test('a pending cache persistence job does not block the next online validation',async()=>{
  const f=await fixture();let release;
  f.cache.pending.set(f.scope,new Promise(resolve=>{release=resolve;}));

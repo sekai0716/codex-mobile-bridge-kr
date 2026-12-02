@@ -50,9 +50,10 @@ class SideChatPanel {
     for (const tab of this.session.files) {
       if (!tab.chatId) continue;
       const chat = titles.get(tab.chatId);
-      if (!chat?.title || (tab.name === chat.title && tab.explicitChatName === chat.name)) continue;
+      if (!chat?.title || (tab.name === chat.title && tab.explicitChatName === chat.name && tab.titleIsDefault === chat.titleIsDefault)) continue;
       tab.name = chat.title;
       tab.explicitChatName = chat.name;
+      tab.titleIsDefault = chat.titleIsDefault;
       changed = true;
     }
     if (changed && this.workbench.current === this.session) this.workbench.paintTabs(this.session);

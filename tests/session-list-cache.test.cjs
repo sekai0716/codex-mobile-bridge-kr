@@ -83,3 +83,11 @@ test('an entirely failed refresh keeps its visible host error and remains retrya
   assert.equal(await retry.onclick(),true);assert.equal(ui.context.errors.length,0);
   assert.equal(ui.context.acknowledged,1);
 });
+
+test('inline host errors translate the gateway reason and preserve the remote display name',()=>{
+  const ui=fixture(async()=>reply([])),language=require('../web/shared/i18n.js');
+  ui.context.t=value=>language.translateTo(value,'ko');
+  const source='桌面 App 未连接，请打开 Codex App。';
+  ui.context.renderHostErrors([{host:'ssh:1',label:'设置',error:source}]);
+  assert.equal(ui.nodes['host-errors'].children[0].children[0].textContent,'设置 · '+language.translateTo(source,'ko'));
+});

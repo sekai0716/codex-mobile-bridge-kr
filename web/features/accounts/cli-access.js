@@ -87,7 +87,7 @@ class CliAccessPanel {
   async probe(row,action,refresh=false){
     if(this.busy)return;
     const generation=++this.generation;
-    const scope=JSON.stringify([row.id,row.baseUrl,row.model,row.modelCatalogIdentity||'']),saved=this.apiResults.get(row.id),previous=row.modelCatalogIdentity&&saved?.scope===scope?saved:null;this.setBusy(true);this.error.textContent='';this.apiResults.set(row.id,action==='models'&&previous?.models?{...previous,loading:true}:{scope,message:this.t('모델 엔드포인트 확인 중…')});this.render();
+    const scope=JSON.stringify([row.id,row.baseUrl,row.model,row.modelCatalogIdentity||'']),saved=this.apiResults.get(row.id),previous=row.modelCatalogIdentity&&saved?.scope===scope?saved:null;this.setBusy(true);this.error.textContent='';this.apiResults.set(row.id,action==='models'&&previous?.models?{...previous,loading:true}:{scope,message:'모델 엔드포인트 확인 중…'});this.render();
     try{
       const result=await this.request({provider:this.provider,action,id:row.id,...(refresh?{refresh:true}:{})});
       if(generation!==this.generation)return;
@@ -97,9 +97,9 @@ class CliAccessPanel {
       if(action==='models'&&!Array.isArray(result.probe.models))throw Error('공급자가 지원되지 않는 모델 목록을 반환했습니다. 모델 ID를 수동으로 입력하세요.');
       if(action==='models'&&row.modelCatalogIdentity&&result.probe.cache?.identity!==row.modelCatalogIdentity)throw Error('모델 엔드포인트가 다른 액세스에 대한 결과를 반환했습니다.');
       this.value=result;
-      this.apiResults.set(row.id,action==='models'?{scope,models:result.probe.models,cache:result.probe.cache,...(result.probe.modelError?{error:this.t(result.probe.modelError)}:{})}:{scope,message:this.t('모델 엔드포인트가 연결되었습니다. 채팅 요청이 전송되지 않았습니다.')});
+      this.apiResults.set(row.id,action==='models'?{scope,models:result.probe.models,cache:result.probe.cache,...(result.probe.modelError?{error:result.probe.modelError}:{})}:{scope,message:'모델 엔드포인트가 연결되었습니다. 채팅 요청이 전송되지 않았습니다.'});
       this.render();
-    }catch(error){if(generation===this.generation){this.apiResults.set(row.id,action==='models'&&previous?.models?{...previous,error:this.t(error.message)}:{scope,error:this.t(error.message)});this.render();}}
+    }catch(error){if(generation===this.generation){this.apiResults.set(row.id,action==='models'&&previous?.models?{...previous,error:error.message}:{scope,error:error.message});this.render();}}
     finally{if(generation===this.generation)this.setBusy(false);}
   }
   render(){
@@ -114,7 +114,7 @@ class CliAccessPanel {
     if(this.formOnly){
       const results=[...this.apiResults.entries()].map(([id,result])=>{
         const name=data.accounts?.find(row=>row.id===id)?.name||id;
-        return name+': '+(result.error||result.message||(result.models||[]).join(' · '));
+        return name+': '+(this.t(result.error||result.message||'')||(result.models||[]).join(' · '));
       });
       if(results.length)this.status.textContent=results.join('\n');
       return;
@@ -132,9 +132,9 @@ class CliAccessPanel {
       if(row.kind==='api'){
         actions.append(this.button('업스트림 모델 나열',()=>this.probe(row,'models')),this.button('테스트 모델 엔드포인트',()=>this.probe(row,'test')));
         const scope=JSON.stringify([row.id,row.baseUrl,row.model,row.modelCatalogIdentity||'']),saved=this.apiResults.get(row.id),result=saved?.scope===scope&&(!saved.models||!row.modelCatalogIdentity||saved.cache?.identity===row.modelCatalogIdentity)?saved:null,feedback=this.node('div',null,'cli-access-probe');
-        if(result?.models){actions.append(this.button('모델 새로 고침',()=>this.probe(row,'models',true)));feedback.textContent=this.t('반환된 모델 엔드포인트:')+result.models.join(' · ')+' — '+this.t('모델 목록만 확인했습니다. 채팅 요청이 전송되지 않았습니다.');const updated=result.cache?.updatedAt;if(Number.isFinite(updated)&&updated>0){const stamp=this.node('small',null,'account-muted');stamp.textContent=this.t('업데이트 날짜:')+new Date(updated*1000).toLocaleString(BridgeI18n.locale());feedback.append(stamp);}if(result.error){const error=this.node('small',null,'error');error.textContent=result.error;feedback.append(error);}}
-        else if(result?.error){feedback.classList.add('error');feedback.textContent=result.error;}
-        else if(result?.message)feedback.textContent=result.message;
+        if(result?.models){actions.append(this.button('모델 새로 고침',()=>this.probe(row,'models',true)));feedback.textContent=this.t('반환된 모델 엔드포인트:')+result.models.join(' · ')+' — '+this.t('모델 목록만 확인했습니다. 채팅 요청이 전송되지 않았습니다.');const updated=result.cache?.updatedAt;if(Number.isFinite(updated)&&updated>0){const stamp=this.node('small',null,'account-muted');stamp.textContent=this.t('업데이트 날짜:')+new Date(updated*1000).toLocaleString(BridgeI18n.locale());feedback.append(stamp);}if(result.error){const error=this.node('small',null,'error');error.textContent=this.t(result.error);feedback.append(error);}}
+        else if(result?.error){feedback.classList.add('error');feedback.textContent=this.t(result.error);}
+        else if(result?.message)feedback.textContent=this.t(result.message);
         card.append(title,detail,actions,feedback);
       }else card.append(title,detail,actions);
       this.rows.append(card);

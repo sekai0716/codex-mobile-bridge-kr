@@ -84,7 +84,7 @@ function renderHostErrors(hosts){
   for(const host of hosts){
     const key=gateway+(host.host||host.label),fault=String(host.error||'');
     if(dismissedHostFaults.get(key)===fault)continue;
-    const row=el('div','host-error-row');row.append(el('span','',host.label+'：'+fault));
+    const row=el('div','host-error-row');row.append(el('span','',host.label+' · '+t(fault)));
     const retry=el('button','plain',t('다시 시도'));retry.type='button';
     retry.onclick=()=>listSync.update(true);row.append(retry);
     const close=el('button','plain','×');close.type='button';close.setAttribute('aria-label',t('연결 오류 닫기'));
@@ -155,7 +155,7 @@ function saveCodexOfflineQuota(){
 function renderCodexQuota(){
   const root=$('model-quota-summary'),value=codexQuota.value;
   QuotaDisplay.summary(root,{groups:value?.visible?value.limits:[],checkedAt:value?.updatedAt,status:codexQuota.error?'stale':'ready'});
-  if(codexQuota.error)root.append(el('p','error',codexQuota.error));
+  if(codexQuota.error)root.append(el('p','error',t(codexQuota.error)));
   if(value?.visible){const refresh=el('button','tool-button',t('刷新额度'));refresh.type='button';refresh.disabled=codexQuota.loading;refresh.onclick=()=>codexQuota.refresh(true);root.append(refresh);}
 }
 function renderCodexQuotaDetails(){
@@ -476,10 +476,11 @@ function sourceLabel(access){return access?.runtime==='wsl'?'WSL':access?.source
 function knownChatTitle(chat){
   // 이름이 저장된 채팅은 원문을 보존하고, 서버가 제목 대신 보낸 기본 표식만 제외한다.
   const title=chat?.title;
-  if(typeof title==='string'&&title.trim()&&title!=='未命名聊天'&&title!=='이름없는 채팅')return title;
+  if(typeof title==='string'&&title.trim()&&(chat.titleIsDefault===false||
+      (chat.titleIsDefault!==true&&title!=='未命名聊天'&&title!=='이름없는 채팅')))return title;
   return typeof chat?.name==='string'&&chat.name.trim()?chat.name:'';
 }
-function displayChatTitle(chat){return knownChatTitle(chat)||t('未命名聊天');}
+function displayChatTitle(chat){return (chat?.titleKey?desktopChatTitle(chat):knownChatTitle(chat))||t('未命名聊天');}
 function renderChatTitle(view=state){
   const title=knownChatTitle(view)||knownChatTitle(listRows.find(row=>row.id===currentId&&row.host===currentHost));
   const label=title||t(!view?'正在连接…':view.loadingHistory?'正在读取聊天…':'未命名聊天');
@@ -488,7 +489,7 @@ function renderChatTitle(view=state){
 function renderList(){
   if(currentId&&isCodexClient(clientNavigation.provider))renderChatTitle();
   const displayedRows=listRows.map(row=>pinRow(row));
-  const stamp=JSON.stringify([$('list-mode').value,currentId,currentHost,listHasMore,BridgeI18n.locale(),availableSources,listRows.length?null:[listComplete,listReadFinished],displayedRows.map(row=>[row.id,row.host,row.name,row.title,row.projectKey,row.projectName,row.hostLabel,row.recency,row.lastUserInputAt,row.bridgePinned,row.pinPending,row.archived,row.access,row.orphanedSideChat])]);
+  const stamp=JSON.stringify([$('list-mode').value,currentId,currentHost,listHasMore,BridgeI18n.locale(),availableSources,listRows.length?null:[listComplete,listReadFinished],displayedRows.map(row=>[row.id,row.host,row.name,row.title,row.titleIsDefault,row.projectKey,row.projectName,row.hostLabel,row.recency,row.lastUserInputAt,row.bridgePinned,row.pinPending,row.archived,row.access,row.orphanedSideChat])]);
   if(stamp===listRenderStamp&&$('sessions').children.length){renderActivity();return;}
   listRenderStamp=stamp;
   const scrollTop=$('sessions').scrollTop;
@@ -550,7 +551,7 @@ function sessionMenuContext(chat,provider='codex'){
     }
     if(!isCurrent()||!current())throw Error('채팅이 바뀌었습니다. 채팅 메뉴를 다시 엽니다.');
   };
-  const context={title:knownChatTitle(view),subtitle:[clientNavigation.clients.find(client=>client.id===provider)?.name||provider,view.hostLabel||t('이 컴퓨터')].join(' · '),
+  const context={title:provider==='codex'?knownChatTitle(view):desktopChatTitle(view),subtitle:[clientNavigation.clients.find(client=>client.id===provider)?.name||provider,view.hostLabel||t('이 컴퓨터')].join(' · '),
     isCurrent,sessionId:nativeId,pinned:sessionPins.value(identity,chat.bridgePinned),archived:!!view.archived,
     pin:pinned=>{sessionPins.set(identity,pinned);toast(t('이 기기에 저장되었습니다. 동기화 대기 중'));},
     link:provider==='codex'?window.BridgeSessionLinks.text(identity):null,
@@ -591,10 +592,10 @@ function sessionMenuContext(chat,provider='codex'){
     if(provider!=='codex'&&result.status!=='confirmed')throw Error('이름 바꾸기에는 확인이 필요합니다. 원래 클라이언트를 확인하십시오. 다시 제출되지 않습니다.');
     if(!isCurrent())return;
     if(provider==='codex'){
-      if(current()&&state){state.title=result.title;$('chat-title').textContent=result.title;}
+      if(current()&&state){state.title=result.title;state.titleIsDefault=false;$('chat-title').textContent=result.title;}
       await loadList(true);
     }else{
-      if(current()&&desktopSessions.state){desktopSessions.state.title=result.title;desktopSessions.title.textContent=result.title;}
+      if(current()&&desktopSessions.state){desktopSessions.state.title=result.title;delete desktopSessions.state.titleKey;delete desktopSessions.state.titleArg;desktopSessions.title.textContent=result.title;}
       await desktopSessions.refresh();
     }
   };
@@ -860,7 +861,7 @@ function newChatEnvironment(){return newChatEnvironments.find(row=>row.key===$('
 function renderNewChatProjects(){
   const kind=$('new-chat-type').value,wsl=kind==='wsl',environment=newChatEnvironment(),host=environment.host;
   $('new-chat-project').disabled=false;
-  $('new-chat-directory-host').replaceChildren(new Option(environment.name||environment.hostLabel||host,host));
+  $('new-chat-directory-host').replaceChildren(new Option(host==='local'?t(environment.name||environment.hostLabel||'이 컴퓨터'):environment.name||environment.hostLabel||host,host));
   $('new-chat-directory').hidden=true;$('new-chat-directory-path').value='';
   const projects=newChatProjects.filter(row=>(wsl||(row.type||'desktop')===kind)&&row.host===host);
   $('new-chat-project').replaceChildren();
@@ -906,7 +907,7 @@ async function loadNewChatProjects(){
       const environments=Array.isArray(value.environments)?value.environments.filter(row=>(row.type||row.surface)===kind):[];
       if(!Array.isArray(value.environments)){const hosts=new Map([['local',t('이 컴퓨터')]]);for(const row of newChatProjects)hosts.set(row.host,row.host==='local'?t('이 컴퓨터'):row.hostLabel||row.host);for(const [host,name] of hosts)environments.push({key:kind+'|'+host,host,name});}
       newChatEnvironments=environments;const previous=$('new-chat-entry').value;
-      $('new-chat-entry').replaceChildren(...environments.map(row=>new Option(row.host==='local'?(row.name||row.hostLabel||t('이 컴퓨터')).replace('이 컴퓨터',t('이 컴퓨터')):row.name||row.hostLabel,row.key)));
+      $('new-chat-entry').replaceChildren(...environments.map(row=>new Option(row.host==='local'?t(row.name||row.hostLabel||'이 컴퓨터'):row.name||row.hostLabel,row.key)));
       const selected=environments.find(row=>row.key===previous)||environments.find(row=>row.host===newChatPreferredHost);
       if(selected)$('new-chat-entry').value=selected.key;
       $('new-chat-entry-label').hidden=environments.length<2;
@@ -950,7 +951,7 @@ $('new-chat-directory-browse').onclick=async()=>{
   if(!newChatCanBrowse)return;
   const request=newChatRequest,entry=newChatEntry,host=$('new-chat-directory-host').value,url=newChatUrl('/api/projects/browse');
   folderPickerData=null;
-  return window.BridgeProjectPicker.choose({environment:host==='local'?(newChatEnvironment().name||'이 컴퓨터').replace('이 컴퓨터',t('이 컴퓨터')):newChatEnvironment().name,path:$('new-chat-directory-path').value||newChatProjects.find(row=>row.key===$('new-chat-project').value)?.cwd||null,
+  return window.BridgeProjectPicker.choose({environment:host==='local'?t(newChatEnvironment().name||'이 컴퓨터'):newChatEnvironment().name,path:$('new-chat-directory-path').value||newChatProjects.find(row=>row.key===$('new-chat-project').value)?.cwd||null,
     request:body=>api(url,{host,...body}),isCurrent:()=>request===newChatRequest&&entry===newChatEntry&&$('new-chat-dialog').open,
     onChange:value=>folderPickerData=value,onSelect:value=>{$('new-chat-project').value='__directory__';$('new-chat-directory-path').value=value.path;$('new-chat-project').onchange();}});
 };
@@ -1411,7 +1412,7 @@ function renderState(view){
   const reader=globalThis.window?.OfflineChatReader;
   if(!reader?.enabled&&view.connected&&view.draftAccountIdentity&&currentId){
     void window.BridgeOfflineComposer?.observe({provider:'codex',host:currentHost,session:currentId},{
-      gateway:draftGateway||window.BridgeChatSyncCache?.owner?.gatewayId,account:view.draftAccountIdentity,canSend:sessionAccess(view.access).canSend,title:view.title,
+      gateway:draftGateway||window.BridgeChatSyncCache?.owner?.gatewayId,account:view.draftAccountIdentity,canSend:sessionAccess(view.access).canSend,title:view.title,titleIsDefault:view.titleIsDefault,
     }).catch(()=>{});
   }
   renderCodexContext(view);state=view;renderFastModeToggle(view);
@@ -2011,7 +2012,7 @@ async function loadSkills({refresh=false,append=false}={}){
     const valid=new Set((Array.isArray(value.selectedSkills)?value.selectedSkills:[]).map(row=>row.id));
     const checked=new Set(ids);
     invalidSkills=new Set([...selectedSkills].filter(id=>checked.has(id)?!valid.has(id):invalidSkills.has(id)));
-    renderSkillPills();renderSkills();renderSkillCache(value);$('skills-error').textContent=[...(value.errors||[]),value.refreshError].filter(Boolean).join('\n');
+    renderSkillPills();renderSkills();renderSkillCache(value);$('skills-error').textContent=[...(value.errors||[]),value.refreshError].filter(Boolean).map(t).join('\n');
     return value;
   }).finally(()=>{
     if(catalogTasks.skills===request&&generation===skillRequest)catalogTasks.skills=null;
@@ -2209,7 +2210,7 @@ $('phone-language').onchange=()=>{
   if(!$('new-chat-error').childElementCount)$('new-chat-error').textContent=t($('new-chat-error').textContent);
   for(const id of ['login-error','send-error','model-error','skills-error','notify-error','pushplus-error','toast'])$(id).textContent=t($(id).textContent);
   for(const option of $('new-chat-project').options){const project=newChatProjects.find(p=>p.key===option.value);option.textContent=project?project.name:t(option.value==='__directory__'?'다른 폴더를 선택하세요…':'프로젝트 없음');}
-  for(const option of $('new-chat-entry').options){const environment=newChatEnvironments.find(row=>row.key===option.value);if(environment?.host==='local')option.textContent=(environment.name||environment.hostLabel||'이 컴퓨터').replace('이 컴퓨터',t('이 컴퓨터'));}
+  for(const option of $('new-chat-entry').options){const environment=newChatEnvironments.find(row=>row.key===option.value);if(environment?.host==='local')option.textContent=t(environment.name||environment.hostLabel||'이 컴퓨터');}
   if($('model-select').querySelector('[value=__custom__]'))$('model-select').querySelector('[value=__custom__]').textContent=t('커스텀 모델…');
   if($('model-dialog').open){renderModelChoices();renderEffortChoices();}
   if(state){approvalStamp='';renderState(state);[...$('approvals').querySelectorAll('input,textarea,select')].forEach((node,i)=>{if(replies[i]){node.value=replies[i].value;node.checked=replies[i].checked;if(node.tagName==='SELECT')node.dispatchEvent(new Event('change'));}});}

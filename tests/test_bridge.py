@@ -377,6 +377,30 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(after['rows'], [])
         self.assertIsNone(session.state['title'])
 
+    def test_saved_title_equal_to_a_placeholder_is_literal_in_list_live_and_history(self):
+        self.fixture.state['title'] = None
+        session = self.bridge.session(THREAD)
+        with closing(sqlite3.connect(self.root / 'state_5.sqlite')) as db, db:
+            db.execute('UPDATE threads SET title = NULL')
+        session.saved_title = None
+        unnamed = next(row for row in self.bridge.list(local_only=True) if row['id'] == THREAD)
+        self.assertTrue(unnamed['titleIsDefault'])
+        self.assertTrue(session.view()['titleIsDefault'])
+        for title in ('未命名聊天', '이름없는 채팅'):
+            with self.subTest(title=title):
+                with closing(sqlite3.connect(self.root / 'state_5.sqlite')) as db, db:
+                    db.execute('UPDATE threads SET title = ? WHERE id = ?', (title, THREAD))
+                row = next(row for row in self.bridge.list(local_only=True) if row['id'] == THREAD)
+                self.assertEqual((row['title'], row['titleIsDefault']), (title, False))
+                view = session.view()
+                self.assertEqual((view['title'], view['titleIsDefault']), (title, False))
+                history = self.bridge.store.history(THREAD)
+                self.assertEqual((history['title'], history['titleIsDefault']), (title, False))
+        with patch('bridge.app.service.rename_thread'):
+            self.bridge.rename(THREAD, '未命名聊天')
+        view = session.view()
+        self.assertEqual((view['title'], view['titleIsDefault']), ('未命名聊天', False))
+
     def test_session_list_does_not_wait_for_a_busy_session_to_observe_its_title(self):
         from concurrent.futures import ThreadPoolExecutor
         session = self.bridge.live[THREAD] = LiveSession(THREAD)

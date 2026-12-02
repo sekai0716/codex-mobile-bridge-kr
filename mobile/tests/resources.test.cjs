@@ -48,7 +48,11 @@ test('iOS target packages each shared script exactly once and compiles its resou
     return ids(field(phase, 'files')).map(id => objects.get(field(objects.get(id), 'fileRef')));
   }
   const resources = files('PBXResourcesBuildPhase');
-  const scripts = resources.filter(body => field(body, 'path').startsWith('../shared/web/') && field(body, 'path').endsWith('.js'));
+  const privacy = resources.find(body => field(body, 'isa') === 'PBXVariantGroup' && field(body, 'name') === 'InfoPlist.strings');
+  assert.ok(privacy,'localized permission prompts should belong to the main app target');
+  assert.deepEqual(ids(field(privacy,'children')).map(id=>field(objects.get(id),'path')).sort(),
+    ['en.lproj/InfoPlist.strings','ko.lproj/InfoPlist.strings','zh-Hans.lproj/InfoPlist.strings']);
+  const scripts = resources.filter(body => field(body, 'isa') === 'PBXFileReference' && field(body, 'path').startsWith('../shared/web/') && field(body, 'path').endsWith('.js'));
   assert.equal(scripts.length, shared.length);
   for (const name of shared) {
     const matches = scripts.filter(body => field(body, 'path') === '../shared/web/' + name);

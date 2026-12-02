@@ -879,12 +879,12 @@ test('Codex chat header uses the same host title when history is still unnamed',
   await ready(page);await page.evaluate(()=>BridgeFeatures.load('chat'));
   const titles=await page.evaluate(async()=>{
     const old=api,id=crypto.randomUUID(),opening=[];
-    let persisted='自动生成的标题';
+    let persisted='自动生成的标题', titleIsDefault;
     const detail=title=>({id,title,host:'local',requests:[],submissions:[],connected:false,
       loadingHistory:false,historyComplete:true,status:'idle'});
     api=async (url,body,signal)=>{
       const path=new URL(url,location.origin);
-      if(path.pathname==='/api/sessions')return {sessions:[{id,title:persisted,host:'local',cwd:'/fixture',recency:1,projectKey:'local|unassigned',projectName:'其他'}],remoteHosts:[],availableSources:['desktop']};
+      if(path.pathname==='/api/sessions')return {sessions:[{id,title:persisted,titleIsDefault,host:'local',cwd:'/fixture',recency:1,projectKey:'local|unassigned',projectName:'其他'}],remoteHosts:[],availableSources:['desktop']};
       if(path.pathname.endsWith('/timeline'))return new Promise(resolve=>opening.push(()=>resolve({epoch:id,sequence:1,rows:[],meta:detail('未命名聊天'),files:[]})));
       if(path.pathname.endsWith('/changes'))return new Promise((resolve,reject)=>signal.addEventListener('abort',()=>reject(new DOMException('aborted','AbortError')),{once:true}));
       if(path.pathname.endsWith('/notifications'))return {available:false};
@@ -908,11 +908,14 @@ test('Codex chat header uses the same host title when history is still unnamed',
       BridgeI18n.setLanguage('ko');
       persisted='未命名聊天';await loadList(true);renderState(detail('未命名聊天'));
       const unnamed=[$('sessions').querySelector('.session strong').textContent,$('chat-title').textContent];
-      return {initial,afterHistory,afterList,afterStale,afterNative,unnamed};
+      titleIsDefault=false;await loadList(true);renderState({...detail(persisted),titleIsDefault});
+      const saved=[$('sessions').querySelector('.session strong').textContent,$('chat-title').textContent];
+      return {initial,afterHistory,afterList,afterStale,afterNative,unnamed,saved};
     }finally{chatTimeline?.dispose();chatTimeline=null;api=old;}
   });
   expect(titles).toEqual({initial:'自动生成的标题',afterHistory:'自动生成的标题',
-    afterList:'列表收到更新后的名称',afterStale:'列表收到更新后的名称',afterNative:'比列表更新的原生名称',unnamed:['제목 없는 채팅','제목 없는 채팅']});
+    afterList:'列表收到更新后的名称',afterStale:'列表收到更新后的名称',afterNative:'比列表更新的原生名称',unnamed:['제목 없는 채팅','제목 없는 채팅'],
+    saved:['未命名聊天','未命名聊天']});
 });
 
 test('lost send response reconciles once and preserves newer composer edits', async ({page}) => {

@@ -48,7 +48,7 @@ class AttentionNotifications(unittest.TestCase):
         self.fail()
         events, send = self.scan()
         self.assertEqual([e['kind'] for e in events], ['attention'])
-        self.assertEqual(events[0]['title'], 'Codex 需要你处理')
+        self.assertEqual(events[0]['title'], 'Codex 작업 확인 필요')
         self.assertEqual(send.call_args.kwargs['event'], 'task.attention')
         self.assertNotIn(CAPACITY, str(events))
         self.assertNotIn('private title', str(events))

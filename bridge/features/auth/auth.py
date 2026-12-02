@@ -355,12 +355,12 @@ class Auth:
                 return self.usage.summary(session.get('transferOwner', key))
         return {'totalBytes': 0, 'totalReusedBytes': 0, 'sessions': []}
 
-    def record_transfer(self, key, provider, host, session_id, title, size, *, method='', host_label='', reused_bytes=0):
+    def record_transfer(self, key, provider, host, session_id, title, size, *, method='', host_label='', reused_bytes=0, title_is_default=None):
         with self.lock:
             session = self.sessions.get(key)
             if not self._closed and session and self.valid(session):
                 self.usage.record(session.get('transferOwner', key), provider, host, session_id, title, size,
-                                  method=method, host_label=host_label, reused_bytes=reused_bytes)
+                                  method=method, host_label=host_label, reused_bytes=reused_bytes, title_is_default=title_is_default)
 
     def _discard_usage(self, key):
         try:

@@ -40,6 +40,17 @@ test('offline long-body lookup preserves native version and offsets',async()=>{
   assert.equal(part.text,f.long);assert.equal(part.next,null);
   await assert.rejects(f.request('body',{key:'online-epoch.thought',version:'changed',offset:0}));
 });
+test('archive list and detail retain whether the placeholder was a saved title',async()=>{
+ for(const [title,titleIsDefault] of [['未命名聊天',false],['이름없는 채팅',false],['이름없는 채팅',true]]){
+   const f=fixture();
+   f.reader.enableHot(async action=>action==='list'?{sessions:[{id:f.archiveId,title,titleIsDefault}]}:
+     {id:f.archiveId,title,titleIsDefault,recordPage:1,rows:[],turns:[]});
+   const list=await f.reader.request('/api/sessions');
+   assert.equal(list.sessions[0].titleIsDefault,titleIsDefault);
+   const {meta}=await f.request('recent');
+   assert.equal(meta.title,title);assert.equal(meta.titleIsDefault,titleIsDefault);
+ }
+});
 test('offline final-answer presentation survives removing write capabilities',async()=>{
   const f=fixture();const page=await f.request('recent'),answer=page.rows.find(row=>row.key==='answer');
   assert.equal(answer.phase,'final_answer');assert.equal(answer.forkable,false);

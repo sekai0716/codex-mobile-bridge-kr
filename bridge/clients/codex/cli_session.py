@@ -26,7 +26,7 @@ from bridge.platforms.codex_daemon_env import read_daemon_environment, DaemonEnv
 from bridge.features.sessions.goal import GoalError, GoalUnavailable, GoalUnsupported, normalize_goal_result
 from bridge.features.sessions import linux_permissions
 from bridge.features.sessions.activity import preserve_turn_plan, update_turn_plan
-from bridge.features.sessions.store import SessionStore, StoreUnavailable
+from bridge.features.sessions.store import SessionStore, StoreUnavailable, chat_title_fields
 
 MAX_REASONING_PARTS = 1024
 
@@ -1091,7 +1091,7 @@ class CliSessions:
             if turn.get('model'):
                 row['params'] = {'model': turn['model'], 'effort': turn.get('reasoningEffort')}
             turns.append(row)
-        state = {'id': thread['id'], 'title': thread.get('name') or thread.get('preview') or '이름없는 채팅',
+        state = {'id': thread['id'], **chat_title_fields(thread.get('name') or thread.get('preview'), '이름없는 채팅'),
                 'cwd': thread.get('cwd') or metadata['cwd'],
                 'modelProvider': metadata['modelProvider'] if metadata.get('historicalProvider') is not None else
                                  thread.get('modelProvider') or metadata['modelProvider'],

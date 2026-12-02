@@ -9,6 +9,9 @@ import { Digest } from './Digest';
 
 /** A foreground-only receiver. It never registers a cloud push or starts a task. */
 export class TaskNotifications {
+  private text: (key: string) => string;
+  constructor(text: (key: string) => string) { this.text = text; }
+
   private prefs: preferences.Preferences | null = null;
   private context: common.UIAbilityContext | null = null;
   private http: GatewayHttp = new GatewayHttp(75000);
@@ -65,7 +68,7 @@ export class TaskNotifications {
     await notificationManager.publish({ id: parseInt(messageId.slice(0, 7), 16), label: messageId, appMessageId: messageId,
       notificationSlotType: notificationManager.SlotType.SOCIAL_COMMUNICATION, tapDismissed: true, isAlertOnce: true, wantAgent: agent,
       content: { notificationContentType: notificationManager.ContentType.NOTIFICATION_CONTENT_BASIC_TEXT,
-        normal: { title: String(event['title'] || '任务提醒').slice(0, 160), text: String(event['body'] || '电脑任务有新进展').slice(0, 600) } } });
+        normal: { title: String(event['title'] || this.text('任务提醒')).slice(0, 160), text: String(event['body'] || this.text('电脑任务有新进展')).slice(0, 600) } } });
   }
   private async receive(generation: number, verify: boolean): Promise<void> {
     let delay = 3000;

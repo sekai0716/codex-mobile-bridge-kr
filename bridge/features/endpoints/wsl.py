@@ -32,7 +32,7 @@ from bridge.features.sessions.activity import preserve_turn_plan, update_turn_pl
 from bridge.features.sessions.timeline import Timeline
 from bridge.features.sessions.subagent_chat import SubagentChat
 from bridge.features.sessions import sync as history_sync
-from bridge.features.sessions.store import StoreUnavailable
+from bridge.features.sessions.store import StoreUnavailable, chat_title_fields
 from bridge.features.sessions.archive import ArchiveCommands
 from bridge.features.sessions.organization_commands import OrganizationCommands
 from bridge.features.sessions.compaction import CompactCommands
@@ -311,7 +311,8 @@ class WslEntry(WslFeatures):
                     if not cursor:
                         break
                 turns.reverse()
-                state = {'id': session.id, 'title': thread.get('name') or metadata.get('name') or metadata.get('display_title') or metadata.get('title'),
+                title = thread.get('name') or metadata.get('name') or metadata.get('display_title') or metadata.get('title')
+                state = {'id': session.id, **chat_title_fields(title),
                          'cwd': thread.get('cwd'), 'latestModel': thread.get('model') or session.state.get('latestModel'),
                          'latestReasoningEffort': thread.get('reasoningEffort') or session.state.get('latestReasoningEffort'), 'modelProvider': thread.get('modelProvider'),
                          'threadRuntimeStatus': thread.get('status') or {},
@@ -323,7 +324,8 @@ class WslEntry(WslFeatures):
                     raise IPCError('WSL 원래 연결이 변경되었습니다.')
             except IPCError as exc:
                 state = self.store.history(session.id, turn_limit=session.history_limit)
-                state['title'] = metadata.get('display_title') or state.get('title')
+                if metadata.get('display_title'):
+                    state.update(chat_title_fields(metadata['display_title']))
                 connected, error = False, str(exc)
             with session.condition:
                 requests = session.state.get('requests', [])
@@ -409,7 +411,7 @@ class WslEntry(WslFeatures):
         for row in rows:
             cwd = row.get('cwd') or ''
             row.update(host=self.host, endpointId=self.host, hostLabel=self.row['label'],
-                       title=row.get('name') or row.get('display_title') or row.get('title') or '이름없는 채팅',
+                       **chat_title_fields(row.get('name') or row.get('display_title') or row.get('title'), '이름없는 채팅'),
                        projectKey=self.host + '|' + cwd, projectName=cwd.rstrip('/').rsplit('/', 1)[-1] or '未归类',
                        recency=row.get('recency_at_ms') or (row.get('recency_at') or 0) * 1000 or row.get('updated_at_ms') or (row.get('updated_at') or 0) * 1000)
             with self.lock:

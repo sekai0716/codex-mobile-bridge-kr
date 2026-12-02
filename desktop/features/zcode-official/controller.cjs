@@ -40,7 +40,8 @@ function readBrowserLogin(providers){
   }catch{return null;}
 }
 class OfficialRemote {
-  constructor({electron,profile,rendererPath,localServiceWorker}){
+  constructor({electron,profile,rendererPath,localServiceWorker,translate=text=>text}){
+    this.translate=translate;
     this.electron=electron;this.profile=profile;this.rendererPath=rendererPath;this.localServiceWorker=localServiceWorker;this.serviceAvailable=false;
     this.localStorage=process.platform==='darwin'?new PrivateCredentials(profile,'zcode-official'):null;
     this.legacyLoginSaved=false;this.legacyAuthFile=path.join(profile,'zcode-official-auth.legacy.enc');
@@ -271,7 +272,7 @@ class OfficialRemote {
     const {BrowserWindow,session}=this.electron;
     const browserSession=session.fromPartition('zcode-official-login-'+randomUUID());
     browserSession.setPermissionRequestHandler((_w,_p,done)=>done(false));browserSession.setPermissionCheckHandler(()=>false);
-    const win=new BrowserWindow({width:1000,height:760,title:'ZCode 官方远控登录',webPreferences:{session:browserSession,nodeIntegration:false,contextIsolation:true,sandbox:true}});
+    const win=new BrowserWindow({width:1000,height:760,title:this.translate('ZCode 官方远控登录'),webPreferences:{session:browserSession,nodeIntegration:false,contextIsolation:true,sandbox:true}});
     this.loginWindow=win;this.loginExternal=external;this.pendingAuthorization=null;
     const generation=this.authGeneration,authIdentity=this.fileIdentity(this.authFile),settingsIdentity=this.fileIdentity(this.settingsFile);
     const allowed=new Set([ORIGIN,'https://chat.z.ai','https://zchat.z.ai','https://bigmodel.cn','https://open.bigmodel.cn','https://accounts.google.com','https://github.com']);

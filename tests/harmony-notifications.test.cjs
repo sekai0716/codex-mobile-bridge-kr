@@ -11,7 +11,9 @@ function fixture(){
  });
  const source=fs.readFileSync('mobile/harmony/entry/src/main/ets/services/TaskNotifications.ets','utf8').replace(/^import .*;\r?\n/gm,'').replace('export class','class');
  vm.runInContext(stripTypeScriptTypes(source)+';globalThis.TaskNotifications=TaskNotifications;',context);
- const notifications=new context.TaskNotifications(),flush=()=>new Promise(setImmediate);
+ const localeSource=fs.readFileSync('mobile/harmony/entry/src/main/ets/services/NativeLocale.ets','utf8').replace(/^import .*;\r?\n/gm,'').replace('export class','class');
+ vm.runInContext(stripTypeScriptTypes(localeSource)+';globalThis.NativeLocale=NativeLocale;',context);
+ const notifications=new context.TaskNotifications(key=>context.NativeLocale.text(key,'ko')),flush=()=>new Promise(setImmediate);
  return {notifications,saved,posted,requests,timers,flush,permission:()=>permission,cookie:value=>cookie=value,auth:value=>auth=value,reply:value=>reply=value,
   configure:()=>notifications.configure({gateway:'a'.repeat(32),identity:'b'.repeat(64)},'https://gateway.example',cookie),
   async tick(){const [id,callback]=timers.entries().next().value||[];assert(callback);timers.delete(id);callback();await flush();}};
@@ -31,4 +33,15 @@ test('Harmony drops late notification reads after logout and refuses a replaced 
  resolve({enabled:true,streamId:'fixture-stream',cursor:11,events:[{sequence:11,title:'Late'}]});await tick;assert.equal(f.posted.length,0);assert.equal(f.timers.size,0);
  f.cookie('session=other');f.auth({authenticated:true,sessionSync:{version:1,gatewayId:'d'.repeat(32),identity:'b'.repeat(64)}});f.configure();await f.flush();
  assert.equal(f.requests.at(-1).path,'/api/auth');assert.equal(f.timers.size,0);f.notifications.detach();
+});
+
+test('Harmony translates only missing notification text and preserves supplied chat content',async()=>{
+ const f=fixture();await f.notifications.init({});f.configure();await f.notifications.enable(true);await f.flush();
+ f.reply({enabled:true,streamId:'fixture-stream',cursor:12,events:[{sequence:11},{sequence:12,title:'用户的会话',body:'电脑任务有新进展'}]});
+ await f.tick();
+ assert.equal(f.posted[0].content.normal.title,'작업 알림');
+ assert.equal(f.posted[0].content.normal.text,'컴퓨터에서 진행 중인 작업에 새 소식이 있습니다.');
+ assert.equal(f.posted[1].content.normal.title,'用户的会话');
+ assert.equal(f.posted[1].content.normal.text,'电脑任务有新进展');
+ f.notifications.detach();
 });

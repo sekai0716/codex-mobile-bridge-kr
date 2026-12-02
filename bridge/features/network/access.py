@@ -212,7 +212,60 @@ def select_connection(preferences, value, allow_disabled=False):
     return validate({**selected, 'lan': preferences['lan'], 'port': preferences['port']})
 
 
-def deployment(preferences):
+def _korean_guide(p, url, https_port, ip_entry, upstream, ssh_example):
+    """검증한 연결 설정을 안내문에 표시한다. 설정 파일이나 명령은 실행하지 않는다."""
+    server = p['accessMode'] == 'server'
+    heading = '공인 IP의 HTTPS 접속 설정' if server and ip_entry else '고정 HTTPS 주소 설정'
+    intro = f'''# Codex Mobile Bridge · {heading}
+
+휴대폰 접속 주소: {url}/
+PC 게이트웨이 포트: {p['port']}
+역방향 프록시 대상: {upstream}
+
+PC, 게이트웨이, Codex 앱을 실행해 두세요. Docker는 외부 접속을 중계합니다. 이 패키지에는 계정 비밀번호, 토큰, Codex 데이터, SSH 개인 키가 없습니다. 게이트웨이에 로그인할 때는 PC 앱의 ‘최초 로그인 정보 보기’에서 확인한 정보나 직접 설정한 계정과 비밀번호를 사용하세요. PC 게이트웨이 포트를 인터넷에 직접 공개하지 마세요.
+'''
+    if server:
+        if ip_entry:
+            https = f'''공인 IP를 사용하므로 도메인 DNS 설정은 필요하지 않습니다. 휴대폰과 PC가 신뢰하고 인증서의 Subject Alternative Name에 이 공인 IP가 포함된 유효한 인증서를 준비하세요. 도메인 전용 인증서나 신뢰되지 않는 자체 서명 인증서로는 연결할 수 없습니다. 앱은 인증서를 발급하거나 검증을 건너뛰거나 HTTP로 전환하지 않습니다.
+
+기존 HTTPS 프록시가 있다면 {upstream}으로 전달하고 외부 Host를 유지하며 캐시와 응답 버퍼링을 끄세요. 제공된 Caddy 예제를 사용한다면 서버 관리자가 전체 인증서 체인을 tls/fullchain.pem에, 개인 키를 tls/privkey.pem에 배치해야 합니다. 키의 접근 권한을 제한하고 인증서를 갱신하세요. 개인 키를 게이트웨이로 보내거나 저장소에 커밋하지 마세요.'''
+        else:
+            https = f'''전용 도메인의 A/AAAA 레코드가 서버를 가리키도록 설정하고 루트 경로를 사용하세요. /codex/ 같은 하위 경로는 지원하지 않습니다. 인증서 검증에 필요한 TCP 80과 443에 외부에서 접근할 수 있어야 합니다. Caddy는 인증서를 자동 발급·갱신하고 Docker 볼륨에 저장합니다. 기존 서비스가 이 포트를 사용 중이면 새 Caddy를 실행하지 말고 기존 역방향 프록시에서 외부 Host를 유지한 채 {upstream}으로 전달하세요.'''
+        steps = f'''
+## Linux 서버와 SSH 연결
+
+1. PC에서 `{ssh_example}` 또는 앱의 ‘SSH 로그인 확인’으로 접속을 검사하세요. 처음 연결할 때 서버의 호스트 지문을 대조하세요. 비밀번호, 키 또는 SSH 에이전트는 PC 앱에서 설정합니다.
+2. 서버에서 SSH 원격 포트 전달을 허용하세요(`AllowTcpForwarding remote` 또는 `yes`). `GatewayPorts no` 또는 `clientspecified`를 사용하고 {p['sshRemotePort']} 포트는 루프백 주소에서만 수신하도록 비워 두세요. `GatewayPorts yes`로 포트를 공개하지 마세요.
+3. 외부에서 HTTPS TCP {https_port}에 접근할 수 있어야 합니다. {https}
+4. PC 앱에 설정을 저장하고 게이트웨이를 시작하세요. PC가 서버로 SSH 연결을 시작하므로 서버에서 PC의 LAN IP로 직접 접속할 필요는 없습니다.
+5. Docker 예제를 사용할 때는 같은 SSH 서버의 Linux Docker Engine과 Docker Compose가 필요합니다. 새 폴더에 압축을 푼 뒤 `docker compose config`로 설정을 검증하고 관리자가 `docker compose up -d`로 시작하세요. 이 서버용 예제는 Mac 또는 Windows의 Docker Desktop에서 실행하지 마세요.
+
+소프트웨어 설치, 방화벽 및 SSH 권한 변경, 서비스 시작 등 관리자 권한이 필요한 작업은 사용자가 직접 수행하세요. 앱은 원격 명령을 실행하거나 sudo 비밀번호를 받지 않습니다.
+'''
+    else:
+        steps = f'''
+## NAS와 기존 HTTPS 역방향 프록시
+
+1. NAS에서 PC 게이트웨이 주소 {upstream}/에 접속할 수 있는지 확인하세요. PC와 NAS가 서로 다른 망에 있어 직접 통신할 수 없다면 SSH 서버 연결 또는 이미 구성한 VPN 경로를 사용하세요.
+2. 전용 도메인을 NAS로 연결하고 도메인의 루트 경로를 사용하세요. /codex/ 같은 하위 경로는 지원하지 않습니다. Synology, QNAP 또는 Nginx Proxy Manager에서 공개 주소 {url}의 요청을 {upstream}으로 전달하세요. 기존 인증서를 사용하고 외부 Host, Origin, Cookie, X-CSRF-Token을 유지하세요. 캐시와 버퍼링을 끄고 읽기·쓰기 타임아웃을 300초로 설정하세요.
+3. 선택 사항으로 HTTP 중계를 Docker에서 실행할 수 있습니다. NAS의 새 폴더에 압축을 풀고 `docker compose config`로 설정을 확인한 뒤 `docker compose up -d`로 실행하세요. NAS HTTPS 프록시의 대상을 http://127.0.0.1:18787로 지정하세요.
+4. 외부 프록시도 컨테이너 안에서 실행한다면 .env.example을 .env로 복사하고 BIND_ADDRESS를 NAS의 LAN IP로 지정하세요. 그 IP의 18787 포트를 프록시 대상으로 사용하고 해당 프록시에서만 접근하도록 제한하세요. 18787 포트를 인터넷에 직접 공개하지 마세요. 인증서와 공개 HTTPS 포트 443은 기존 NAS 프록시가 담당합니다.
+
+배포를 위임할 경우 권한이 있는 서버나 NAS에서만 진행하세요. 기존 사이트, 포트, DNS와 필요한 도구를 먼저 확인하고 기존 서비스를 보존하세요. 작업 후 공개 HTTPS 주소, LAN 주소, 로그인 정보 확인 방법, 배포 경로, 시작·종료 명령, 실제로 확인한 항목과 남은 항목을 기록하세요.
+'''
+    return intro + steps + f'''
+## 연결 확인과 유지보수
+
+PC 앱에서 ‘고정 주소 확인’을 누른 뒤 휴대폰의 Wi-Fi를 끄고 모바일 데이터로 {url}/에 접속하세요. 로그인, 채팅 동기화, ntfy 링크가 동작하는지 확인하세요. PC에서의 검사만으로 휴대폰 외부 접속 여부를 확인할 수는 없습니다.
+502 또는 504가 표시되면 프록시 대상과 SSH 터널을 확인하세요. 403이 표시되면 각 프록시가 외부 Host를 유지하는지, 설정을 저장한 뒤 게이트웨이를 재시작했는지 확인하세요. 인증서 오류는 서버 인증서와 포트, 인증서 로그를 확인하세요.
+
+시작·갱신: `docker compose up -d`
+로그: `docker compose logs --tail=50`
+종료: `docker compose down` (인증서 볼륨과 PC 게이트웨이는 유지됩니다.)
+'''
+
+
+def deployment(preferences, language=None):
     p = validate(preferences)
     if p['accessMode'] == 'cloudflare':
         raise ValueError('固定 Cloudflare 隧道请在 Cloudflare 配置公开主机名，并在 App 保存 Tunnel Token。')
@@ -419,6 +472,19 @@ No domain DNS record is needed. Provision a valid certificate trusted by the pho
 
 Administrative commands must be executed by the user. The app does not configure the server, install services or accept sudo passwords. This bundle contains no credentials. Preserve existing services and computer gateway port {p['port']}.
 '''
+    # 언어를 지정하지 않은 기존 호출은 중문과 영문 문서를 모두 내보낸다.
+    locale = str(language or '').lower().split('-')[0]
+    if locale in ('ko', 'en', 'zh'):
+        if locale == 'ko':
+            files['DEPLOYMENT_KO.md'] = _korean_guide(p, url, https_port, ip_entry, upstream, ssh_example)
+        if locale != 'zh':
+            del files['部署说明.md']
+        if locale != 'en':
+            del files['DEPLOYMENT_EN.md']
+        if '.env.example' in files and locale in ('ko', 'en'):
+            comment = ('외부 프록시가 NAS 호스트에서 실행되면 기본값을 사용하세요. 컨테이너에서 실행되면 NAS의 LAN IP를 입력하고 프록시만 접근하도록 제한하세요.'
+                       if locale == 'ko' else 'Keep the default when the outer proxy runs on the NAS host. For a containerized proxy, use the NAS LAN IP and restrict access to the proxy.')
+            files['.env.example'] = '# ' + comment + '\n' + files['.env.example'].split('\n', 1)[1]
     return files
 
 

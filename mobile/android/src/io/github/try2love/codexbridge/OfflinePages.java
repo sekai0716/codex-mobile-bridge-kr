@@ -251,7 +251,7 @@ final class OfflinePages {
      if(listing){
       JSONArray sessions=new JSONArray();
       for(OfflineArchive.Session row:archive.sessions(account))
-       sessions.put(new JSONObject().put("id",row.id).put("title",row.title).put("syncedAt",row.syncedAt));
+       sessions.put(row.summary());
       JSONObject appearance=null;
       try{appearance=owner.offlineAppearance(item.address);}catch(Exception ignored){}
       if(appearance==null)appearance=archive.appearance(account);

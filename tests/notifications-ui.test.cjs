@@ -430,7 +430,7 @@ test('failed continuation retains rows and retries the same page on a new scroll
   Object.assign(root,{clientHeight:400,scrollHeight:12000});
   ui.setList(()=>ui.response(sessionPage(0,100)));await ui.run('loadList(true)');
   ui.setList(()=>ui.response({error:'Offline'},503));root.scrollTop=11500;root.dispatchEvent({type:'scroll'});await new Promise(setImmediate);
-  assert.equal(root.children.filter(row=>row.dataset?.id).length,100);assert.equal(ui.nodes.get('toast').textContent,'');assert.match(ui.nodes.get('host-errors').children[0].children[0].textContent,/Offline/);assert.equal(ui.listRequests.length,2);
+  assert.equal(root.children.filter(row=>row.dataset?.id).length,100);assert.equal(ui.nodes.get('toast').textContent,'');assert.equal(ui.nodes.get('host-errors').children[0].children[0].textContent,'local · 오프라인');assert.equal(ui.listRequests.length,2);
   ui.setList(()=>ui.response(sessionPage(100,10)));root.dispatchEvent({type:'scroll'});await new Promise(setImmediate);
   assert.equal(ui.listRequests[2],ui.listRequests[1]);assert.equal(root.children.filter(row=>row.dataset?.id).length,110);
 });

@@ -875,7 +875,11 @@ public final class MainActivity extends Activity implements SharedPreferences.On
      if(view==web&&view.hasWindowFocus()&&GatewayURL.sameOrigin(url,pageOrigin)&&GatewayURL.sameOrigin(view.getUrl(),pageOrigin)&&("system".equals(value)||"light".equals(value)||"dark".equals(value))){prefs.edit().putString("settingsTheme",value).apply();result.confirm("saved");}else result.cancel();return true;
     }
     if(prompt.equals("codexbridge-language:"+clipboardToken)){
-     if(view==web&&GatewayURL.sameOrigin(url,pageOrigin)&&GatewayURL.sameOrigin(view.getUrl(),pageOrigin)&&("en".equals(value)||"ko".equals(value)||"zh".equals(value))){prefs.edit().putString("language",value).apply();menu.setContentDescription(L("컴퓨터 및 채팅 옵션"));renderDownload();result.confirm("saved");}else result.cancel();return true;
+     if(view==web&&GatewayURL.sameOrigin(url,pageOrigin)&&GatewayURL.sameOrigin(view.getUrl(),pageOrigin)&&("en".equals(value)||"ko".equals(value)||"zh".equals(value))){
+      boolean changed=!value.equals(MobileStrings.language(MainActivity.this));
+      prefs.edit().putString("language",value).apply();menu.setContentDescription(L("컴퓨터 및 채팅 옵션"));renderDownload();result.confirm("saved");
+      if(changed)registerPushToken();
+     }else result.cancel();return true;
     }
     if(!prompt.startsWith("codexbridge-copy:"))return false;
     if(view!=web||!view.hasWindowFocus()||!GatewayURL.sameOrigin(url,pageOrigin)||!GatewayURL.sameOrigin(view.getUrl(),pageOrigin)||!prompt.equals("codexbridge-copy:"+clipboardToken)||value==null||value.length()>262144){result.cancel();return true;}
@@ -992,7 +996,7 @@ public final class MainActivity extends Activity implements SharedPreferences.On
    if(!binding.equals(EventClient.sessionCookie(CookieManager.getInstance().getCookie(base+"/"),base)))return;
    JSONObject snapshot=EventClient.request(base,"/api/mobile/events/read",new JSONObject().put("provider","all").put("streamId",data.getString("streamId")).put("through",data.getLong("cursor")),auth.getString("csrf"));
    runOnUiThread(()->{if(ticket!=generation||!binding.equals(EventClient.sessionCookie(CookieManager.getInstance().getCookie(base+"/"),base)))return;ComputerNotifications.update(base,binding,snapshot);done.run();});
-  }catch(Exception error){runOnUiThread(()->{if(ticket==generation)message(error.getMessage());});}});
+  }catch(Exception error){runOnUiThread(()->{if(ticket==generation)notificationError(error);});}});
  }
  void inbox(){
   if(origin.isEmpty()){message(L("먼저 컴퓨터에 연결하고 로그인하세요."));return;}final String base=origin;final int ticket=generation;status.setVisibility(View.VISIBLE);status.setText(L("알림 로드 중…"));
@@ -1007,7 +1011,12 @@ public final class MainActivity extends Activity implements SharedPreferences.On
     if(event.has("createdAt")){TextView time=text(java.text.DateFormat.getDateTimeInstance(java.text.DateFormat.SHORT,java.text.DateFormat.SHORT).format(new Date((long)(event.optDouble("createdAt")*1000))),12);time.setTextColor(mutedColor());add(time,item,8);}
     add(button(L("채팅 보기 ↗"),()->{try{String target=GatewayURL.chat(base,event.getString("threadId"),event.getString("host"));dialog.dismiss();connect(target);}catch(Exception e){message(L("잘못된 채팅 링크"));}}),item,0);add(item,content,12);
    }
-  });}catch(Exception e){runOnUiThread(()->{if(ticket==generation){status.setVisibility(View.GONE);message(e.getMessage());}});}});
+  });}catch(Exception e){runOnUiThread(()->{if(ticket==generation){status.setVisibility(View.GONE);notificationError(e);}});}});
+ }
+ // 게이트웨이 오류 문구를 표시할 때 HTTP 상태 번호는 원래 값으로 유지한다.
+ void notificationError(Exception error){
+  if(error instanceof EventClient.HttpFailure)message(String.format(L("The gateway returned HTTP %d."),((EventClient.HttpFailure)error).status));
+  else message(error.getMessage());
  }
  void settings(){if(settingsPage==null||!settingsPage.isShowing()){settingsPage=new SettingsPage(this,0);settingsPage.show();}}
  void reopenSettings(SettingsPage previous){if(previous!=settingsPage||!previous.isShowing()||previous.isClosing())return;SettingsPage replacement=previous.replacement();previous.dismiss();settingsPage=replacement;settingsPage.show();}
@@ -1140,7 +1149,7 @@ public final class MainActivity extends Activity implements SharedPreferences.On
   if(Build.VERSION.SDK_INT>=33&&checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)!=PackageManager.PERMISSION_GRANTED){requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS},24);return;}
   try{Class<?> provider=Class.forName("io.github.try2love.codexbridge.FirebaseBootstrap");prefs.edit().putBoolean("nativePushEnabled",true).apply();provider.getMethod("enable",MainActivity.class).invoke(null,this);}catch(Exception e){prefs.edit().putBoolean("nativePushEnabled",false).apply();message(L("시스템 푸시가 구성되지 않았습니다. 백그라운드 작업 알림에는 Firebase 또는 기기 공급업체의 푸시 서비스가 필요합니다."));}
  }
- void registerPushToken(){String token=prefs.getString("fcmToken","");if(!token.isEmpty()&&prefs.getBoolean("nativePushEnabled",false))worker.execute(()->{try{EventClient.register(this,token);}catch(Exception ignored){/* Retry after authenticated page load or resume. */}});}
+ void registerPushToken(){String token=prefs.getString("fcmToken","");if(!token.isEmpty()&&prefs.getBoolean("nativePushEnabled",false))worker.execute(()->{try{EventClient.register(this,token,MobileStrings.language(this));}catch(Exception ignored){/* Retry after authenticated page load or resume. */}});}
  void toggleBackgroundNotifications(){
   if(prefs.getBoolean("backgroundNotifications",false)){prefs.edit().putBoolean("backgroundNotifications",false).apply();MonitorService.refresh();return;}
   if(Build.VERSION.SDK_INT>=33&&checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)!=PackageManager.PERMISSION_GRANTED){requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS},26);return;}

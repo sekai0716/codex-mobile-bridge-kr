@@ -63,7 +63,7 @@ class CommandTerminalPanel {
       this.cwd=info.cwd;this.run.disabled=false;
       this.prompt.textContent=/cmd(?:\.exe)?$/i.test(info.shell)?'>':'$';
       if(this.id){this.running=true;this.run.disabled=true;await this.poll();}
-    } catch(e){if(!this.disposed)this.status.textContent=e.message;}
+    } catch(e){if(!this.disposed)this.status.textContent=BridgeI18n.t(e.message);}
   }
   remember(){try{if(this.id)sessionStorage.setItem(this.key,this.id);else sessionStorage.removeItem(this.key);}catch{}}
   async start() {
@@ -73,7 +73,7 @@ class CommandTerminalPanel {
     try {
       const result=await this.workbench.request(this.url(),{action:'start',id:this.id,command});
       if(this.disposed)return;this.command.value='';this.apply(result);if(this.running)this.schedule();
-    } catch(e){if(!this.disposed){this.status.textContent=e.message+BridgeI18n.t('· 상태 확인 중; 명령은 두 번 실행되지 않습니다.');this.schedule();}}
+    } catch(e){if(!this.disposed){this.status.textContent=BridgeI18n.t(e.message)+BridgeI18n.t('· 상태 확인 중; 명령은 두 번 실행되지 않습니다.');this.schedule();}}
   }
   apply(result) {
     const follow=this.screen.scrollHeight-this.screen.clientHeight-this.screen.scrollTop<48;
@@ -93,7 +93,7 @@ class CommandTerminalPanel {
       if(this.disposed||controller.signal.aborted||this.id!==id)return;this.apply(result);
     } catch(e){
       if(this.disposed||controller.signal.aborted||this.id!==id)return;
-      this.status.textContent=e.message;
+      this.status.textContent=BridgeI18n.t(e.message);
       if(e.status===404){this.running=false;this.run.disabled=false;this.stop.disabled=true;this.id=null;this.remember();}
     } finally {
       this.polling=false;this.readController=null;
@@ -104,7 +104,7 @@ class CommandTerminalPanel {
   async cancel() {
     if(!this.id||this.canceling)return;this.canceling=true;this.stop.disabled=true;this.readController?.abort();clearTimeout(this.timer);
     try {const result=await this.workbench.request(this.url(),{action:'stop',id:this.id,after:this.cursor});if(!this.disposed)this.apply(result);}
-    catch(e){if(!this.disposed){this.status.textContent=e.message;this.stop.disabled=false;}}
+    catch(e){if(!this.disposed){this.status.textContent=BridgeI18n.t(e.message);this.stop.disabled=false;}}
     finally{this.canceling=false;if(this.running)this.schedule();}
   }
   dispose(){this.disposed=true;TerminalFont.unregister(this);document.removeEventListener('visibilitychange',this.visibility);this.readController?.abort();clearTimeout(this.timer);}

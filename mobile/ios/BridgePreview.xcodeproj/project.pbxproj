@@ -18,6 +18,7 @@ B00000000000000000000017 = {isa = PBXCopyFilesBuildPhase; buildActionMask = 2147
 /* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXBuildFile section */
+        FC2510000000000000000000 /* InfoPlist.strings in Resources */ = {isa = PBXBuildFile; fileRef = FC2510000000000000000001; };
 FA7200000000000000000002 /* MobileLocaleData.swift in Sources */ = {isa = PBXBuildFile; fileRef = FA7200000000000000000001; };
 FA7200000000000000000003 /* MobileLocaleData.swift in Widget Sources */ = {isa = PBXBuildFile; fileRef = FA7200000000000000000001; };
 FA6000000000000000000001 /* LICENSE in Resources */ = {isa = PBXBuildFile; fileRef = FA6000000000000000000002; };
@@ -66,6 +67,9 @@ F40000000000000000000013 = {isa = PBXBuildFile; fileRef = F100000000000000000000
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
+        FC2510000000000000000002 /* en */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = en; path = "en.lproj/InfoPlist.strings"; sourceTree = "<group>"; };
+        FC2510000000000000000003 /* ko */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = ko; path = "ko.lproj/InfoPlist.strings"; sourceTree = "<group>"; };
+        FC2510000000000000000004 /* zh-Hans */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = zh-Hans; path = "zh-Hans.lproj/InfoPlist.strings"; sourceTree = "<group>"; };
 FA7200000000000000000001 /* MobileLocaleData.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MobileLocaleData.swift; sourceTree = "<group>"; };
 FA6000000000000000000002 /* LICENSE */ = {isa = PBXFileReference; lastKnownFileType = text; path = ../../LICENSE; sourceTree = SOURCE_ROOT; };
 FA6000000000000000000004 /* NOTICE */ = {isa = PBXFileReference; lastKnownFileType = text; path = ../../NOTICE; sourceTree = SOURCE_ROOT; };
@@ -155,6 +159,7 @@ C00000000000000000000001,
 B00000000000000000000001,B00000000000000000000002,
 				A00000000000000000000021 /* GatewayURL.swift */,
 F30000000000000000000002, F40000000000000000000001, F40000000000000000000002,
+				FC2510000000000000000001 /* InfoPlist.strings */,
 				A00000000000000000000022 /* Info.plist */,
 				A00000000000000000000044 /* AppIcon83x83@2x.png */,
 				A00000000000000000000043 /* AppIcon76x76@2x.png */,
@@ -169,6 +174,10 @@ B00000000000000000000014 = {isa = PBXGroup; children = (B00000000000000000000003
 E00000000000000000000007 /* Shared Web */ = {isa = PBXGroup; children = (E00000000000000000000003, FA4400000000000000000005, E00000000000000000000005, E00000000000000000000008, E00000000000000000000020,); name = "Shared Web"; sourceTree = "<group>"; };
 F40000000000000000000014 = {isa = PBXGroup; children = (F40000000000000000000003,); path = BridgeNotifications; sourceTree = "<group>"; };
 /* End PBXGroup section */
+
+/* Begin PBXVariantGroup section */
+        FC2510000000000000000001 /* InfoPlist.strings */ = {isa = PBXVariantGroup; children = (FC2510000000000000000002, FC2510000000000000000003, FC2510000000000000000004,); name = InfoPlist.strings; sourceTree = "<group>"; };
+/* End PBXVariantGroup section */
 
 /* Begin PBXNativeTarget section */
 		A00000000000000000000005 /* BridgePreview */ = {
@@ -213,6 +222,8 @@ F40000000000000000000017 = {isa = PBXNativeTarget; buildConfigurationList = F400
 			hasScannedForEncodings = 0;
 			knownRegions = (
 				en,
+				ko,
+				"zh-Hans",
 				Base,
 			);
 			mainGroup = A00000000000000000000003;
@@ -231,6 +242,7 @@ B00000000000000000000019, F40000000000000000000017,
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+FC2510000000000000000000 /* InfoPlist.strings in Resources */,
 FA6000000000000000000001 /* LICENSE in Resources */, FA6000000000000000000003 /* NOTICE in Resources */,
 				A00000000000000000000054 /* AppIcon83x83@2x.png in Resources */, F4000000000000000000000B,
 F20000000000000000000002, F20000000000000000000003, F20000000000000000000004,

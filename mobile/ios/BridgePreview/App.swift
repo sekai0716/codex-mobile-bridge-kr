@@ -1898,7 +1898,10 @@ final class BridgeController: UIViewController, WKNavigationDelegate, WKUIDelega
         if prompt == "codexbridge-language:" + clipboardToken {
             guard webView === web, frame.isMainFrame, let source = frame.request.url, GatewayURL.same(source, documentAddress),
                   let current = webView.url, GatewayURL.same(current, documentAddress), let language = defaultText, ["ko", "en", "zh"].contains(language) else { completionHandler(nil); return }
-            defaults.set(language, forKey: "bridge-language");updateGatewayMenu();completionHandler("saved");return
+            let changed = MobileStrings.language() != language
+            defaults.set(language, forKey: "bridge-language"); updateGatewayMenu(); completionHandler("saved")
+            if changed { registerNativePush() }
+            return
         }
         guard prompt == "codexbridge-copy:" + clipboardToken, webView === web,
               UIApplication.shared.applicationState == .active, frame.isMainFrame,
@@ -2463,9 +2466,7 @@ final class BridgeController: UIViewController, WKNavigationDelegate, WKUIDelega
         archive.scheduleMigration(account, session: input["sessionId"] as? String)
         if action == "list" {
             let language = MobileStrings.language()
-            let sessions = try archive.sessions(account).map {
-                ["id": $0.id, "title": $0.title, "syncedAt": $0.syncedAt] as [String: Any]
-            }
+            let sessions = try archive.sessions(account).map { $0.summary }
             return ["name": account.name, "lang": language, "sessions": sessions, "composerWritable": account.status == "valid"]
         }
         guard let id = input["sessionId"] as? String, id.utf8.count <= 4096 else { return nil }
@@ -2831,8 +2832,14 @@ final class BridgeController: UIViewController, WKNavigationDelegate, WKUIDelega
     private func sendPushRegistration(_ body: [String: String], address: String) {
         guard let web, address == origin, let url = web.url, GatewayURL.same(url, documentAddress) else { return }
         let device = defaults.string(forKey: "pushDeviceID") ?? UUID().uuidString; defaults.set(device, forKey: "pushDeviceID")
-        var value = body; value["deviceId"] = device
-        web.callAsyncJavaScript("const a = await (await fetch('/api/auth')).json(); if (!a.authenticated) return false; const r = await fetch('/api/mobile/push', {method:'POST', headers:{'Content-Type':'application/json', 'X-CSRF-Token':a.csrf}, body:JSON.stringify(body)}); return r.ok;", arguments: ["body": value], in: nil, in: .page) { _ in }
+        let language = MobileStrings.language()
+        var value = body; value["deviceId"] = device; value["language"] = language
+        web.callAsyncJavaScript("const a = await (await fetch('/api/auth')).json(); if (!a.authenticated) return false; const r = await fetch('/api/mobile/push', {method:'POST', headers:{'Content-Type':'application/json', 'X-CSRF-Token':a.csrf}, body:JSON.stringify(body)}); return r.ok;", arguments: ["body": value], in: nil, in: .page) { [weak self, weak web] result in
+            guard let self, let web, self.web === web, self.origin == address,
+                  case .success(let accepted) = result, accepted as? Bool == true,
+                  language != MobileStrings.language() else { return }
+            self.registerNativePush()
+        }
     }
     private func testNotification() {
         UNUserNotificationCenter.current().requestAuthorization(options: [.alert,.sound,.badge]) { allowed, _ in

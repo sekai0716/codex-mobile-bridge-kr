@@ -1,15 +1,16 @@
 'use strict';
 // One controller for browser, mobile WebView, and the desktop overview.
 class QuotaContinuationToggle {
+  static text(value){return typeof BridgeI18n==='undefined'?value:BridgeI18n.t(value);}
   constructor({input,error,status,tasks,exclude,read,write,visible=()=>true}){
     Object.assign(this,{input,error,status,tasks,exclude,read,write,visible});
     this.busy=false;this.reading=false;this.revision=0;
     input.onchange=()=>this.change();
   }
   paint(value){
-    this.input.checked=!!value.enabled;this.error.textContent=value.error||'';
+    this.input.checked=!!value.enabled;this.error.textContent=QuotaContinuationToggle.text(value.error||'');
     if(!this.status)return;
-    const t=typeof BridgeI18n==='undefined'?text=>text:BridgeI18n.t;
+    const t=QuotaContinuationToggle.text;
     const labels={disabled:'自动继续已关闭',waitingGateway:'等待网关启动',monitoring:'正在监测额度中断的任务',
       waitingConnection:'等待连接 Codex 聊天，请确认 Codex App 正在运行',waitingQuota:'已登记任务，等待额度可用',
       unknown:'继续结果待确认，请查看原聊天',error:'检查暂不可用，将自动重试'};
@@ -30,7 +31,7 @@ class QuotaContinuationToggle {
           if(this.busy){input.checked=!input.checked;return;}
           input.disabled=this.input.disabled=true;this.busy=true;this.revision++;
           try{const result=await this.exclude(task.threadId,input.checked);if(this.visible())this.paint(result);}
-          catch(error){if(this.visible()){input.checked=!input.checked;this.error.textContent=error.message;}}
+          catch(error){if(this.visible()){input.checked=!input.checked;this.error.textContent=QuotaContinuationToggle.text(error.message);}}
           finally{input.disabled=this.input.disabled=false;this.busy=false;await this.refresh();}
         };
         row.append(input,title);this.tasks.append(row);
@@ -46,7 +47,7 @@ class QuotaContinuationToggle {
       if(revision!==this.revision||!this.visible())return;
       this.paint(value);this.input.disabled=false;
     }catch(error){
-      if(revision===this.revision&&this.visible()){this.input.disabled=true;this.error.textContent=error.message;}
+      if(revision===this.revision&&this.visible()){this.input.disabled=true;this.error.textContent=QuotaContinuationToggle.text(error.message);}
     }finally{this.reading=false;}
   }
   async change(){
@@ -55,7 +56,7 @@ class QuotaContinuationToggle {
     try{
       const value=await this.write(enabled);
       if(this.visible())this.paint(value);
-    }catch(error){if(this.visible()){this.input.checked=!enabled;this.error.textContent=error.message;}}
+    }catch(error){if(this.visible()){this.input.checked=!enabled;this.error.textContent=QuotaContinuationToggle.text(error.message);}}
     finally{this.busy=false;this.input.disabled=false;await this.refresh();}
   }
 }

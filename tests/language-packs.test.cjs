@@ -1,6 +1,18 @@
 'use strict';
 const test=require('node:test'),assert=require('node:assert/strict');
 const {loadLanguagePacks}=require('./helpers/language-packs.cjs');
+const {execFileSync}=require('node:child_process'),path=require('node:path');
+
+test('Korean system messages cover Chinese gateway error literals',()=>{
+  const ui=loadLanguagePacks(),han=/\p{Script=Han}/u;
+  const script=path.join(__dirname,'fixtures','gateway-language-errors.py');
+  const errors=JSON.parse(execFileSync(process.platform==='win32'?'python':'python3',['-B',script],{encoding:'utf8',maxBuffer:4*1024*1024}));
+  const sources=Object.entries(errors).filter(([source])=>han.test(source));
+  assert.ok(sources.length>0,'No Chinese gateway errors were discovered');
+  const missing=sources.filter(([source])=>han.test(ui.translateTo(source,'ko')));
+  assert.deepEqual(missing,[],'Untranslated gateway errors: '+JSON.stringify(missing));
+  assert.deepEqual(Object.entries(ui.packs.ko).filter(([,text])=>han.test(text)),[]);
+});
 
 test('Chinese, English and Korean packs keep the same registered UI message set',()=>{
   const ui=loadLanguagePacks(),keys=Object.keys(ui.canonicalDictionary);

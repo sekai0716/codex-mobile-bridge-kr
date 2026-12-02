@@ -68,3 +68,32 @@ public class LocaleProbe {
     const executed=spawnSync(java,['-cp',folder,'io.github.try2love.codexbridge.LocaleProbe'],{encoding:'utf8'});assert.equal(executed.status,0,executed.stderr);
   }finally{fs.rmSync(folder,{recursive:true,force:true});}
 });
+
+test('iOS bundles localized permission prompts for camera, Face ID and local network access',()=>{
+ const project=fs.readFileSync(path.join(root,'mobile/ios/BridgePreview.xcodeproj/project.pbxproj'),'utf8');
+ assert.match(project,/InfoPlist\.strings in Resources/);
+ for(const lang of ['en','ko','zh-Hans']){
+  const relative=lang+'.lproj/InfoPlist.strings';
+  assert.ok(project.includes('path = "'+relative+'"'));
+  const strings=fs.readFileSync(path.join(root,'mobile/ios/BridgePreview',relative),'utf8');
+  for(const key of ['NSCameraUsageDescription','NSFaceIDUsageDescription','NSLocalNetworkUsageDescription']){
+   const value=strings.match(new RegExp('"'+key+'" = "([^"]+)";'))?.[1];
+   assert.ok(value,key);
+   assert.match(value,lang==='ko'?/[가-힣]/:lang==='en'?/[a-z]/:/[\u3400-\u9fff]/u);
+  }
+ }
+});
+
+test('native push registration follows accepted language changes on Android and iOS',()=>{
+  const read=relative=>fs.readFileSync(path.join(root,'mobile',relative),'utf8');
+  const pkg='src/io/github/try2love/codexbridge/';
+  const activity=read('android/'+pkg+'MainActivity.java'),service=read('android-push/'+pkg+'BridgeMessagingService.java');
+  assert.match(activity,/putString\("language",value\)[\s\S]{0,200}if\(changed\)registerPushToken\(\)/);
+  for(const source of [activity,service]) assert.match(source,/EventClient\.register\([^;]+,token,MobileStrings\.language\(this\)\)/);
+  const ios=read('ios/BridgePreview/App.swift');
+  assert.match(ios,/defaults\.set\(language, forKey: "bridge-language"\)[\s\S]{0,120}if changed \{ registerNativePush\(\) \}/);
+  assert.match(ios,/let language = MobileStrings\.language\(\)[\s\S]{0,100}value\["language"\] = language/);
+  const errors=Array.from(read('android-push/'+pkg+'FirebaseBootstrap.java').matchAll(/app\.message\("([^"]+)"\)/g),m=>m[1]);
+  assert.equal(errors.length,2);
+  for(const key of errors)for(const lang of ['ko','zh','en'])assert.ok(catalog.android[key]?.[lang],key);
+});

@@ -4,6 +4,7 @@ import time
 from pathlib import Path
 
 from bridge.features.notifications.channels import channels, publish, publish_bark, publish_pushplus, publish_webhook, read_json, settings, write_json, webhook_channel_config
+from bridge.features.notifications.messages import gateway_language, notice
 
 
 class SecurityNotifications:
@@ -40,9 +41,10 @@ class SecurityNotifications:
                     break
                 if channels(current).get(channel) != target:
                     continue
-                title = 'Codex Mobile Bridge · IP 已自动封禁'
-                body = (f"{current.get('addressName') or 'Codex Mobile Bridge'}：IP {event['ip']} 连续输错密码 {event['attempts']} 次，已加入黑名单。"
-                        '\n关联登录已撤销。请在电脑网关 App 的“登录设备 → 自动封禁 IP”中查看或解除。')
+                language = gateway_language(self.data_dir)
+                title = notice('Codex Mobile Bridge · IP 已自动封禁', language)
+                body = notice('{host}：IP {ip} 连续输错密码 {count} 次，已加入黑名单。\n关联登录已撤销。请在电脑网关 App 的“登录设备 → 自动封禁 IP”中查看或解除。',
+                              language, host=current.get('addressName') or 'Codex Mobile Bridge', ip=event['ip'], count=event['attempts'])
                 try:
                     if channel == 'webhook' or channel.startswith('webhook:'):
                         publish_webhook(webhook_channel_config(current, channel), title, body, event='security.ip_blocked', event_id=hashlib.sha256(identifier.encode()).hexdigest(),

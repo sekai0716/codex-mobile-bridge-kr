@@ -183,7 +183,8 @@
     if (gateway !== (auth.draftIdentity || auth.sessionSync.gatewayId)) return Promise.resolve(null);
     const current = records.get(id);
     if (current?.account === account && current.gateway === gateway && current.canSend === (meta.canSend === true)
-        && (!meta.title || current.title === meta.title)) return Promise.resolve(visible(current));
+        && (!meta.title || current.title === meta.title)
+        && (typeof meta.titleIsDefault !== 'boolean' || current.titleIsDefault === meta.titleIsDefault)) return Promise.resolve(visible(current));
     return change(id, stored => {
       let record = stored || empty();
       const target = JSON.stringify([gateway, account]);
@@ -194,7 +195,10 @@
         record = {...restored, previous};
         delete previous[target];
       }
-      return {...record, gateway, account, canSend:meta.canSend === true, title:meta.title || record.title};
+      const title=meta.title || record.title;
+      const titleIsDefault=typeof meta.titleIsDefault==='boolean'?meta.titleIsDefault:
+        (record.title===title?record.titleIsDefault:undefined);
+      return {...record, gateway, account, canSend:meta.canSend === true, title, titleIsDefault};
     });
   }
   function mutateRoute(route, fn, expected) {

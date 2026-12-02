@@ -5,7 +5,9 @@ const fs=require('node:fs'),path=require('node:path');
 const include=fs.readFileSync(path.join(__dirname,'../desktop/installer.nsh'),'utf8');
 
 test('optional uninstaller cleanup targets only the gateway user-data directory',()=>{
-  assert.match(include,/Section \/o "un\.清理网关设置与缓存"/);
+  assert.match(include,/Section \/o "un\.Clear gateway settings and cache"/);
+  assert.match(include,/SectionSetText \$\{SEC_REMOVE_CMB_DATA\} "\$CmbCleanupMessage"/);
+  assert.match(include,/게이트웨이 설정 및 캐시 삭제/);
   assert.match(include,/\$APPDATA\\codex-mobile-bridge-desktop/);
   assert.match(include,/\$\{ifNot\} \$\{isUpdated\}/);
   assert.match(include,/GetFileAttributesW/);

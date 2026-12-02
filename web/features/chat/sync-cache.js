@@ -61,7 +61,7 @@
   const safePage=page=>({
     ...fields(page,['version','sourceVersion','key','group','before','after','next','hasMore','hasEarlier','hasLater','previous','range','turns','offset','limit','sequence','epoch','reset']),
     index:(page.index||[]).map(item=>safeRow(item)),
-    meta:{...fields(page.meta,['title','model','effort','cwd','status','turnStatus','turnId','running','updatedAt','loadingHistory','temporary']),
+    meta:{...fields(page.meta,['title','titleIsDefault','titleKey','titleArg','archiveIncomplete','model','effort','cwd','status','turnStatus','turnId','running','updatedAt','loadingHistory','temporary']),
       ...fields(page.session||page.meta,contextFields),requests:[]},files:[],
   });
   const dateOf=value=>{
@@ -550,7 +550,9 @@
       if(validation&&isPhone()&&(validation.clearRevision===undefined||validation.clearRevision!==state?.clearRevision))return discard;
       if(isPhone()&&!state)return wire.notModified||wire.unchanged?.length?null:wire;
       const sessionId=this.scopes.get(scope).sessionId,bans=new Set([...(removed||[]),...(state?.tombstones?.[sessionId]||[])]);
-      const options={source,legacyScope:this.scopes.get(scope)?.legacyScope,title:title||wire.session?.title||wire.meta?.title||'',sessionId,clearRevision:state?.clearRevision};
+      const titleSource=wire.session||wire.meta;
+      const options={source,legacyScope:this.scopes.get(scope)?.legacyScope,title:titleSource?.title||title||'',sessionId,clearRevision:state?.clearRevision,
+        ...fields(titleSource,['titleIsDefault','titleKey','titleArg'])};
       if(mode==='body'){
         const [part]=await this.disk.get(scope,'chunk',[key]);
         if(wire.notModified)return part?.version===wire.version?part:null;

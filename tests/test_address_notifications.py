@@ -59,6 +59,17 @@ class AddressNotificationTests(unittest.TestCase):
             self.assertEqual(send.call_args.args[3], B)
             self.assertFalse(self.manager.state['first'])
 
+    def test_gateway_language_localizes_the_address_notice_and_preserves_the_host_name(self):
+        (self.directory/'ui-language.json').write_text('{"language":"ko"}', encoding='utf-8')
+        save_settings(self.directory, {'addressName': '我的电脑 {name}'})
+        with patch('bridge.features.notifications.addresses.publish') as send:
+            self.manager.scan()
+        _, heading, body, url = send.call_args.args
+        self.assertEqual(heading, 'Codex Mobile Bridge · 게이트웨이가 시작되었습니다')
+        self.assertIn('我的电脑 {name}', body)
+        self.assertIn('접속 주소\n'+A, body)
+        self.assertEqual(url, A)
+
     def test_webhook_gateway_event_names_follow_existing_address_state(self):
         save_settings(self.directory, {'enabled': False, 'webhookEnabled': True,
                                        'webhookUrl': 'https://receiver.example/hook'})

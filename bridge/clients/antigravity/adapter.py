@@ -203,6 +203,8 @@ class Antigravity:
             ann = self.cli.annotations_for(cid, surface=surface)
             if ann.get('title'):
                 title = ann['title']
+                if 'titleKey' in row:
+                    row = {key: value for key, value in row.items() if key not in ('titleKey', 'titleArg')}
             if isinstance(ann.get('archived'), bool):
                 archived = ann['archived']
         return {**row, 'title': title, 'archived': archived,

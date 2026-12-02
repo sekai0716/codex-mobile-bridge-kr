@@ -72,6 +72,8 @@ class TransferUsage:
                         db.execute('ALTER TABLE usage ADD COLUMN ' + name + ' TEXT')
                 if 'reused_bytes' not in columns:
                     db.execute('ALTER TABLE usage ADD COLUMN reused_bytes INTEGER NOT NULL DEFAULT 0')
+                if 'title_is_default' not in columns:
+                    db.execute('ALTER TABLE usage ADD COLUMN title_is_default INTEGER')
                 db.execute('COMMIT')
             except (OSError, sqlite3.Error):
                 db.close()
@@ -79,27 +81,32 @@ class TransferUsage:
             self.db = db
         return self.db
 
-    def record(self, login, provider, host, session, title, size, *, method='', host_label='', reused_bytes=0):
+    def record(self, login, provider, host, session, title, size, *, method='', host_label='', reused_bytes=0, title_is_default=None):
         with self.lock:
             if self.closed:
                 return
             self._connection().execute(
-                'INSERT INTO usage(login,provider,host,session,title,bytes,method,host_label,reused_bytes) VALUES (?,?,?,?,?,?,?,?,?) '
+                'INSERT INTO usage(login,provider,host,session,title,bytes,method,host_label,reused_bytes,title_is_default) VALUES (?,?,?,?,?,?,?,?,?,?) '
                 'ON CONFLICT(login,provider,host,session) DO UPDATE SET bytes=usage.bytes+excluded.bytes,'
                 'reused_bytes=usage.reused_bytes+excluded.reused_bytes,'
                 "title=coalesce(nullif(excluded.title,''),usage.title),"
+                "title_is_default=CASE WHEN excluded.title='' THEN usage.title_is_default "
+                "WHEN excluded.title=usage.title THEN coalesce(excluded.title_is_default,usage.title_is_default) ELSE excluded.title_is_default END,"
                 "method=coalesce(nullif(excluded.method,''),usage.method),"
                 "host_label=coalesce(nullif(excluded.host_label,''),usage.host_label)",
-                (login, provider, host, session, str(title or '')[:200], size, method, host_label[:160], reused_bytes))
+                (login, provider, host, session, str(title or '')[:200], size, method, host_label[:160], reused_bytes, title_is_default))
 
     def summary(self, login):
         with self.lock:
             if self.closed or (self.db is None and (self.path is None or not self.path.exists())):
                 return {'totalBytes': 0, 'totalReusedBytes': 0, 'sessions': []}
-            rows = self._connection().execute('SELECT provider,host,session,title,bytes,method,host_label,reused_bytes FROM usage WHERE login=? '
+            rows = self._connection().execute('SELECT provider,host,session,title,bytes,method,host_label,reused_bytes,title_is_default FROM usage WHERE login=? '
                                              'ORDER BY bytes DESC,provider,host,session', (login,)).fetchall()
         sessions = [{k: v for k, v in zip(('provider', 'host', 'sessionId', 'title', 'bytes', 'method', 'hostLabel', 'reusedBytes'), row)
                      if v is not None} for row in rows]
+        for session, row in zip(sessions, rows):
+            if row[8] is not None:
+                session['titleIsDefault'] = bool(row[8])
         return {'totalBytes': sum(row[4] for row in rows), 'totalReusedBytes': sum(row[7] for row in rows),
                 'sessions': sessions}
 

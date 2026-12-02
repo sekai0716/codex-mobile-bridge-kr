@@ -808,7 +808,7 @@ class NotificationTests(unittest.TestCase):
             self.manager.scan();self.manager.scan()
             self.assertEqual(send.call_count, 1)
             self.assertNotIn('Private project', send.call_args.args[2])
-            self.assertIn('완료된 실행이 1건', send.call_args.args[2])
+            self.assertIn('완료된 작업이 1건', send.call_args.args[2])
             self.assertTrue(send.call_args.args[3].endswith('~remote'))
             other = Notifications(self.source, self.directory)
             other.scan();self.assertEqual(send.call_count, 1)
@@ -828,7 +828,7 @@ class NotificationTests(unittest.TestCase):
                 'entitiesByKey': {t['turnId']: t for t in rows},
                 'islands': [{'entries': [{'value': t['turnId']} for t in rows]}]}}
             self.manager.scan();self.assertEqual(send.call_count, 1)
-            self.assertIn('완료된 실행이 1건', send.call_args.args[2])
+            self.assertIn('완료된 작업이 1건', send.call_args.args[2])
 
     def test_empty_chat_can_notify_first_fast_run_and_ignores_failed_or_stopped(self):
         self.turns()
@@ -838,7 +838,7 @@ class NotificationTests(unittest.TestCase):
             self.manager.scan();self.assertFalse(send.called)
             self.session.state['turns'].append({'turnId': 'ok', 'status': 'completed'})
             self.manager.scan();self.assertEqual(send.call_count, 1)
-            self.assertIn('완료된 실행이 1건', send.call_args.args[2])
+            self.assertIn('완료된 작업이 1건', send.call_args.args[2])
 
     def test_completion_retries_after_followup_and_restart_but_opt_out_cancels(self):
         self.turns(('run', 'inProgress'))
@@ -891,7 +891,7 @@ class NotificationTests(unittest.TestCase):
         self.session.state['requests'] = [{'id': 'approval', 'method': 'item/tool/requestUserInput', 'params': {}}]
         with patch('bridge.features.notifications.channels.publish') as send:
             self.manager.scan()
-            self.assertEqual([c.args[1] for c in send.call_args_list], ['Codex 당신의 확인이 필요합니다', 'Codex 실행 완료'])
+            self.assertEqual([c.args[1] for c in send.call_args_list], ['Codex 승인 요청', 'Codex 실행 완료'])
             save_settings(self.directory, {'enabled': False})
             self.manager.scan()
             self.turns(('approval', 'completed'), ('while-off', 'completed'))
@@ -918,7 +918,7 @@ class NotificationTests(unittest.TestCase):
             self.session.state['requests'] = [{'id': 'question', 'method': 'item/tool/requestUserInput', 'params': {}}]
             self.manager.scan();self.manager.scan()
             self.assertFalse(ntfy.called)
-            self.assertEqual([c.args[1] for c in bark.call_args_list], ['Codex 당신의 확인이 필요합니다', 'Codex 실행 완료'])
+            self.assertEqual([c.args[1] for c in bark.call_args_list], ['Codex 승인 요청', 'Codex 실행 완료'])
             self.assertNotIn('Private project', bark.call_args.args[2])
             self.assertTrue(bark.call_args.args[3].endswith('~remote'))
 
@@ -933,7 +933,7 @@ class NotificationTests(unittest.TestCase):
             self.session.state['requests'] = [{'id': 'question', 'method': 'item/tool/requestUserInput', 'params': {}}]
             self.manager.scan();self.manager.scan()
             self.assertFalse(ntfy.called)
-            self.assertEqual([c.args[1] for c in bark.call_args_list], ['Codex 당신의 확인이 필요합니다', 'Codex 실행 완료'])
+            self.assertEqual([c.args[1] for c in bark.call_args_list], ['Codex 승인 요청', 'Codex 실행 완료'])
             self.assertNotIn('Private project', bark.call_args.args[2])
             self.assertTrue(bark.call_args.args[3].endswith('~remote'))
 
@@ -1021,7 +1021,7 @@ class NotificationTests(unittest.TestCase):
             self.assertEqual(ntfy.call_count, 1)
             self.assertEqual(ntfy.call_args.args[1], 'Codex 실행 완료')
             self.assertEqual(bark.call_count, 1)
-            self.assertEqual(bark.call_args.args[1], 'Codex 당신의 확인이 필요합니다')
+            self.assertEqual(bark.call_args.args[1], 'Codex 승인 요청')
             self.manager.close()
             self.manager = Notifications(self.source, self.directory)
             self.manager.scan()

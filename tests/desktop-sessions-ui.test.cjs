@@ -2295,3 +2295,26 @@ test('desktop account change saves the previous draft before invalidating the ma
  await view.accountChanged(view.provider,{activeId:'old'},{activeId:'new'});
  assert.deepEqual(Array.from(ui.run('window.offlineAccountActions')),['save',view.provider+'|local','refresh']);
 });
+
+test('generated chat titles switch languages without translating user titles or search text',async()=>{
+ const ui=fixture();await ui.view.choose('claude');
+ const key='未命名 Claude 会话';
+ ui.view.rows=[{id:'generated',title:key,titleKey:key},{id:'user',title:key}];
+ for(const [language,label] of [['ko','제목 없는 Claude 채팅'],['en','Untitled Claude chat'],['zh',key]]){
+   ui.run(`BridgeI18n.setLanguage('${language}')`);ui.view.relabel();
+   const titles=ui.view.rowsRoot.querySelectorAll('.session').map(row=>row.querySelector('strong').textContent);
+   assert.deepEqual(titles,[label,key]);
+   ui.view.search.value=label;ui.view.renderList();
+   assert.equal(ui.view.rowsRoot.querySelectorAll('.session').length,language==='zh'?2:1);
+   ui.view.search.value='';
+ }
+});
+
+test('persistent task labels preserve the original task name and replacement characters',()=>{
+ const ui=fixture();
+ for(const [language,prefix] of [['ko','[상시]'],['en','[Persistent]'],['zh','[常驻]']]){
+   ui.run(`BridgeI18n.setLanguage('${language}')`);
+   assert.equal(ui.run("desktopChatTitle({title:'[常驻] 后台任务 $&',titleKey:'Persistent task: {label}',titleArg:'后台任务 $&'})"),prefix+' 后台任务 $&');
+   assert.equal(ui.run("desktopChatTitle({title:'[常驻] 后台任务 $&'})"),'[常驻] 后台任务 $&');
+ }
+});

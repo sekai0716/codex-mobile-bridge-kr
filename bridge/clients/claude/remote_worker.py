@@ -315,7 +315,8 @@ def saved(path, found, *, include_events=False):
                         if isinstance(content, list):
                             content = '\n'.join(item.get('text', '') for item in content
                                                 if isinstance(item, dict) and item.get('type') == 'text')
-                        title = str(content).strip().splitlines()[0][:120] if str(content).strip() else 'Claude Code 会话'
+                        lines = str(content).strip().splitlines()
+                        title = lines[0][:120] if lines else ''
                     if event.get('permissionMode') in MODES:
                         user_permission = event['permissionMode']
                 if kind in ('user', 'assistant') and isinstance(event.get('cwd'), str) and event['cwd']:
@@ -377,7 +378,8 @@ def saved(path, found, *, include_events=False):
     row = {'nativeId': native, 'origin': found['origin'], 'cwd': cwd, 'model': model,
            'projectConfig': hashlib.sha256(json.dumps(project_settings).encode()).hexdigest(),
            'permissionMode': permission or 'default', 'permissionKnown': permission is not None,
-           'updatedAt': path.stat().st_mtime, 'title': title, 'stamp': stamp,
+           'updatedAt': path.stat().st_mtime, 'title': title or 'Claude Code 会话', 'stamp': stamp,
+           **({} if title else {'titleKey': 'Claude Code 会话'}),
            'contextEvents': context,
            'draftAccountIdentity': draft_account_identity(found['directory'], cwd, os.environ)}
     if include_events:
@@ -406,7 +408,7 @@ def sessions(found, errors=None):
                            'capabilities': {'archive': capable, 'unarchive': capable}})
     for error in errors:
         result.append({'nativeId': error['nativeId'], 'origin': found['origin'],
-                       'title': 'Claude Code 归档待核对', 'cwd': '', 'model': '',
+                       'title': 'Claude Code 归档待核对', 'titleKey': 'Claude Code 归档待核对', 'cwd': '', 'model': '',
                        'permissionMode': 'default', 'permissionKnown': False, 'updatedAt': 0,
                        'stamp': None, 'contextEvents': [], 'archived': True, 'archiveIncomplete': True,
                        'runtimeKnown': False, 'status': 'unknown',

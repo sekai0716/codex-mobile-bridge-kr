@@ -190,6 +190,7 @@ class ConnectionSetupTests(unittest.TestCase):
             with patch.object(server_connection, 'connect') as connect:
                 result = desktop.server_setup({'id': 'test-server', 'action': 'diagnostics', 'language': language})
                 connect.assert_not_called()
+            self.assertIn({'ko':'읽기 전용', 'en':'read-only', 'zh':'只读'}[language], result['prompt'])
             self.assertIn('127.0.0.1:18787', result['prompt'])
             self.assertIn('sudo', result['prompt'])
             self.assertNotIn('correct-secret', result['prompt'])

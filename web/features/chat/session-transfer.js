@@ -91,7 +91,7 @@
         amount.title=Number(item.bytes).toLocaleString()+' B';chat.textContent=item.title?displayChatTitle(item):item.sessionId;chat.title=chat.textContent;
       }
       viewport.append(table);list.append(viewport);
-    }catch(error){list.replaceChildren(textNode('p',error.message));}
+    }catch(error){list.replaceChildren(textNode('p',label(error.message)));}
   }
   async function cleanup(){
     const dialog=document.getElementById('transfer-clear-dialog'),body=dialog.querySelector('[data-clear]'),submit=dialog.querySelector('[data-confirm]');
@@ -115,7 +115,7 @@
         heading('按提问日期清理');checkbox(label('全部日期'),all,yes=>{all=yes;days.clear();draw();});
         if(!all){
           const available=new Set(groups.filter(g=>gateways.has(g.id)).flatMap(g=>[...g.dates]));
-          for(const day of [...available].sort().reverse())checkbox(day,days.has(day),yes=>{if(yes)days.add(day);else days.delete(day);draw();});
+          for(const day of [...available].sort().reverse())checkbox(label(day),days.has(day),yes=>{if(yes)days.add(day);else days.delete(day);draw();});
         }
       }
       submit.disabled=!gateways.size||!all&&!days.size;submit.textContent=label('下一步');
@@ -123,11 +123,11 @@
     submit.onclick=async()=>{
       if(!confirming){
         confirming=true;body.replaceChildren(textNode('p',label('将清除以下网关在此浏览器的缓存。')));
-        for(const group of groups.filter(g=>gateways.has(g.id)))body.append(textNode('p',group.name+' · '+(all?label('全部日期'):[...days].sort().join('、'))));
+        for(const group of groups.filter(g=>gateways.has(g.id)))body.append(textNode('p',group.name+' · '+(all?label('全部日期'):[...days].sort().map(label).join(', '))));
         submit.textContent=label('确认清理');return;
       }
       submit.disabled=true;
-      try{await cache().erase(gateways,all?null:days);dialog.close();}catch(error){body.replaceChildren(textNode('p',error.message));submit.disabled=false;}
+      try{await cache().erase(gateways,all?null:days);dialog.close();}catch(error){body.replaceChildren(textNode('p',label(error.message)));submit.disabled=false;}
     };
     draw();dialog.showModal();
   }

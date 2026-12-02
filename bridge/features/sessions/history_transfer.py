@@ -19,6 +19,7 @@ from pathlib import Path
 
 from bridge.clients.codex.ipc_json import FrameReader, StoredString, join_text
 from bridge.features.sessions.model import merge_saved_message_times, normalize_state, ordered_turns, prepend_saved_process
+from bridge.features.sessions.store import chat_title_fields
 from bridge.features.sessions.timeline import Timeline, encoded
 from bridge.features.workspace.uploads import image_type
 from bridge.features.workspace.workspace import Workspace
@@ -48,8 +49,10 @@ def _millis(stamp):
 
 def _session(client, entry, host, row, source_key):
     sid = row['id']
+    title = row.get('name') or row.get('title')
     return {'id': _hash(source_key), 'sessionId': sid, 'client': client, 'entry': entry,
-            'host': host, 'title': (row.get('name') or row.get('title') or '未命名聊天')[:512],
+            'host': host, **chat_title_fields(title[:512] if title else None, '未命名聊天'),
+            **{key: row[key] for key in ('titleKey', 'titleArg') if key in row},
             'updatedAt': _millis(row.get('updated_at_ms') or row.get('updated_at') or row.get('updatedAt')),
             'sourceBytes': row.get('sourceBytes'), 'archived': bool(row.get('archived')),
             'cacheSessionId': encoded([client if client == 'codex' else entry, host, sid]).decode()}
@@ -724,8 +727,9 @@ class HistoryTransfer:
                     continue
                 snapshot = pinned.pop(session['id'])
                 with self.connect() as db:
+                    title_meta = {key: session[key] for key in ('titleIsDefault', 'titleKey', 'titleArg') if key in session}
                     db.execute('UPDATE manifests SET summary=? WHERE id=?',
-                               (self._json({'processed': processed, 'currentTitle': session['title'], 'warnings': warnings}), transfer))
+                               (self._json({'processed': processed, 'currentTitle': session['title'], **title_meta, 'warnings': warnings}), transfer))
                 try:
                     self._stage(transfer, session, snapshot, estimate, batch_records)
                     if isinstance(snapshot, dict):

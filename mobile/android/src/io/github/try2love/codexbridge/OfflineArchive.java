@@ -37,16 +37,24 @@ final class OfflineArchive extends SQLiteOpenHelper {
  }
  static final class Session {
   final String id,title;
+  final Boolean titleIsDefault;
   final long syncedAt;
   final boolean complete;
-  Session(String id,String title,long syncedAt,boolean complete){this.id=id;this.title=title;this.syncedAt=syncedAt;this.complete=complete;}
+  Session(Cursor row){
+   id=row.getString(0);title=row.getString(1);syncedAt=row.getLong(2);complete=row.getInt(3)!=0;titleIsDefault=titleFlag(row.getInt(4));
+  }
+  JSONObject summary()throws JSONException {
+   return new JSONObject().put("id",id).put("title",title).put("syncedAt",syncedAt).put("titleIsDefault",titleIsDefault);
+  }
  }
+ private static int titleFlag(Object value){return value instanceof Boolean?((Boolean)value?1:0):-1;}
+ private static Boolean titleFlag(int value){return value<0?null:Boolean.valueOf(value!=0);}
  private static final int READER_PAGE=12, READER_CHARS=384*1024;
  private final Context context;
 
 
  OfflineArchive(Context context) {
-  super(context, new File(context.getNoBackupFilesDir(), "offline-archive.db").getPath(), null, 5);
+  super(context, new File(context.getNoBackupFilesDir(), "offline-archive.db").getPath(), null, 6);
   this.context=context;
  }
  @Override public void onConfigure(SQLiteDatabase db) {
@@ -64,13 +72,19 @@ final class OfflineArchive extends SQLiteOpenHelper {
   createTransferAliases(db);
   createRecords(db);
   createComposer(db);
+  addTitleColumns(db);
  }
  @Override public void onUpgrade(SQLiteDatabase db, int oldVersion, int newVersion) {
-  if(newVersion!=5||oldVersion<1||oldVersion>4)throw new IllegalStateException("Unsupported offline archive version");
+  if(newVersion!=6||oldVersion<1||oldVersion>5)throw new IllegalStateException("Unsupported offline archive version");
   if(oldVersion==1){createOfflinePreferences(db);createTransfers(db);}
   if(oldVersion<3)createTransferAliases(db);
   if(oldVersion<4)createRecords(db);
-  createComposer(db);
+  if(oldVersion<5)createComposer(db);
+  addTitleColumns(db);
+ }
+ private static void addTitleColumns(SQLiteDatabase db){
+  db.execSQL("ALTER TABLE sessions ADD COLUMN title_default INTEGER NOT NULL DEFAULT -1");
+  db.execSQL("ALTER TABLE composer ADD COLUMN title_default INTEGER NOT NULL DEFAULT -1");
  }
  private static void createComposer(SQLiteDatabase db) {
   db.execSQL("CREATE TABLE composer(account INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE, session TEXT NOT NULL, revision INTEGER NOT NULL, content TEXT NOT NULL, pending INTEGER NOT NULL, active INTEGER NOT NULL, title TEXT NOT NULL, changed INTEGER NOT NULL, PRIMARY KEY(account,session))");
@@ -124,8 +138,8 @@ final class OfflineArchive extends SQLiteOpenHelper {
      ||"plan".equals(draft.optString("workMode"))||"goal".equals(draft.optString("workMode")));
    String title=value.opt("title") instanceof String?value.optString("title"):"";
    if(title.length()>512)title=title.substring(0,title.offsetByCodePoints(0,Math.min(512,title.codePointCount(0,title.length()))));
-   db.execSQL("INSERT OR REPLACE INTO composer(account,session,revision,content,pending,active,title,changed) VALUES(?,?,?,?,?,?,?,?)",
-     new Object[]{account.id,session,revision+1,encoded,pending?1:0,!session.isEmpty()&&(pending||hasDraft)?1:0,title,System.currentTimeMillis()});
+   db.execSQL("INSERT OR REPLACE INTO composer(account,session,revision,content,pending,active,title,changed,title_default) VALUES(?,?,?,?,?,?,?,?,?)",
+     new Object[]{account.id,session,revision+1,encoded,pending?1:0,!session.isEmpty()&&(pending||hasDraft)?1:0,title,System.currentTimeMillis(),titleFlag(value.opt("titleIsDefault"))});
    db.setTransactionSuccessful();
    return new JSONObject().put("revision",revision+1).put("value",value).put("applied",true);
   } finally { db.endTransaction(); }
@@ -265,12 +279,12 @@ final class OfflineArchive extends SQLiteOpenHelper {
  }
  JSONObject recordPage(Account account,String session,JSONObject event)throws JSONException {
   if(account==null||locked(account))return null;
-  SQLiteDatabase db=getReadableDatabase();String title;long synced;boolean complete;
-  try(Cursor row=db.rawQuery("SELECT title,synced,complete FROM sessions WHERE account=? AND id=? AND epoch=?",new String[]{""+account.id,session,""+account.epoch})){
-   if(row.moveToFirst()){title=row.getString(0);synced=row.getLong(1);complete=row.getInt(2)!=0;}
-   else try(Cursor local=db.rawQuery("SELECT title,changed FROM composer WHERE account=? AND session=? AND active=1",new String[]{""+account.id,session})){
+  SQLiteDatabase db=getReadableDatabase();String title;Boolean titleIsDefault;long synced;boolean complete;
+  try(Cursor row=db.rawQuery("SELECT title,synced,complete,title_default FROM sessions WHERE account=? AND id=? AND epoch=?",new String[]{""+account.id,session,""+account.epoch})){
+   if(row.moveToFirst()){title=row.getString(0);synced=row.getLong(1);complete=row.getInt(2)!=0;titleIsDefault=titleFlag(row.getInt(3));}
+   else try(Cursor local=db.rawQuery("SELECT title,changed,title_default FROM composer WHERE account=? AND session=? AND active=1",new String[]{""+account.id,session})){
     if(!local.moveToFirst())return null;
-    title=local.getString(0);synced=local.getLong(1);complete=false;
+    title=local.getString(0);synced=local.getLong(1);complete=false;titleIsDefault=titleFlag(local.getInt(2));
    }
   }
   String mode=event.optString("mode","recent"),filter=" AND r.visible=1",sort="r.asked DESC,r.turn DESC,r.position DESC,r.key DESC";
@@ -321,7 +335,7 @@ final class OfflineArchive extends SQLiteOpenHelper {
   JSONArray metas=new JSONArray();for(java.util.Iterator<String> keys=turns.keys();keys.hasNext();)metas.put(turns.getJSONObject(keys.next()));
   boolean legacy;
   try(Cursor row=db.rawQuery("SELECT 1 FROM turns WHERE account=? AND session=? AND suppressed=0 AND content IS NOT NULL AND content<>'' LIMIT 1",new String[]{""+account.id,session})){legacy=row.moveToFirst();}
-  return new JSONObject().put("recordPage",1).put("id",session).put("title",title).put("syncedAt",synced).put("gaps",!complete||hasGaps(account,session))
+  return new JSONObject().put("recordPage",1).put("id",session).put("title",title).put("titleIsDefault",titleIsDefault).put("syncedAt",synced).put("gaps",!complete||hasGaps(account,session))
     .put("rows",result).put("index",result).put("turns",metas).put("before",mode.equals("process")?JSONObject.NULL:next).put("next",mode.equals("process")?next:JSONObject.NULL).put("hasMore",more).put("migrating",legacy).put("readRecords",selected.size());
  }
  private JSONObject turnContent(Account account,String session,String turn)throws JSONException {
@@ -464,8 +478,10 @@ final class OfflineArchive extends SQLiteOpenHelper {
   db.beginTransaction();
   try {
    db.execSQL("INSERT OR IGNORE INTO sessions(account,id,title,synced,complete,epoch) VALUES(?,?,?,?,?,?)",new Object[]{account.id,session,event.optString("title"),synced,event.optBoolean("complete")?1:0,account.epoch});
-   db.execSQL("UPDATE sessions SET title=CASE WHEN synced<=? AND ?<>'' THEN ? ELSE title END,synced=MAX(synced,?),complete=MAX(complete,?),epoch=? WHERE account=? AND id=?",
-      new Object[]{synced,event.optString("title"),event.optString("title"),synced,event.optBoolean("complete")?1:0,account.epoch,account.id,session});
+   db.execSQL("UPDATE sessions SET title=CASE WHEN synced<=?1 AND (?2<>'' OR ?3=1) THEN ?2 ELSE title END,"+
+     "title_default=CASE WHEN synced<=?1 AND (?2<>'' OR ?3=1) AND (?3>=0 OR title<>?2) THEN ?3 ELSE title_default END,"+
+     "synced=MAX(synced,?1),complete=MAX(complete,?4),epoch=?5 WHERE account=?6 AND id=?7",
+      new Object[]{synced,event.optString("title"),titleFlag(event.opt("titleIsDefault")),event.optBoolean("complete")?1:0,account.epoch,account.id,session});
    boolean canRestore=manual;
    if(!legacy.isEmpty())db.execSQL("INSERT OR IGNORE INTO legacy_scopes(account,session,scope) VALUES(?,?,?)",new Object[]{account.id,session,legacy});
    for(int i=0;i<turns.length();i++) {
@@ -499,13 +515,13 @@ final class OfflineArchive extends SQLiteOpenHelper {
  List<Session> sessions(Account account) {
   List<Session> values=new ArrayList<>();
   if(account==null||locked(account))return values;
-  try(Cursor row=getReadableDatabase().rawQuery("SELECT s.id,s.title,s.synced,s.complete FROM sessions s WHERE s.account=? AND s.epoch=? "+
+  try(Cursor row=getReadableDatabase().rawQuery("SELECT s.id,s.title,s.synced,s.complete,s.title_default FROM sessions s WHERE s.account=? AND s.epoch=? "+
      "AND EXISTS(SELECT 1 FROM turns t WHERE t.account=s.account AND t.session=s.id AND t.suppressed=0) "+
-     "UNION ALL SELECT c.session,c.title,c.changed,0 FROM composer c WHERE c.account=? AND c.active=1 "+
+     "UNION ALL SELECT c.session,c.title,c.changed,0,c.title_default FROM composer c WHERE c.account=? AND c.active=1 "+
      "AND NOT EXISTS(SELECT 1 FROM sessions s JOIN turns t ON s.account=t.account AND s.id=t.session "+
      "WHERE s.account=c.account AND s.id=c.session AND s.epoch=? AND t.suppressed=0) ORDER BY 3 DESC,1",
       new String[]{""+account.id,""+account.epoch,""+account.id,""+account.epoch})) {
-   while(row.moveToNext())values.add(new Session(row.getString(0),row.getString(1),row.getLong(2),row.getInt(3)!=0));
+   while(row.moveToNext())values.add(new Session(row));
   }
   return values;
  }
@@ -514,9 +530,9 @@ final class OfflineArchive extends SQLiteOpenHelper {
   SQLiteDatabase db=getReadableDatabase();
   String[] scope={Long.toString(account.id),session,Long.toString(account.epoch)};
   Session result;
-  try(Cursor row=db.rawQuery("SELECT id,title,synced,complete FROM sessions WHERE account=? AND id=? AND epoch=?",scope)){
+  try(Cursor row=db.rawQuery("SELECT id,title,synced,complete,title_default FROM sessions WHERE account=? AND id=? AND epoch=?",scope)){
    if(!row.moveToFirst())throw new JSONException("Session unavailable");
-   result=new Session(row.getString(0),row.getString(1),row.getLong(2),row.getInt(3)!=0);
+   result=new Session(row);
   }
   List<String> values=new ArrayList<>(java.util.Arrays.asList(scope));
   String seek="";
@@ -545,7 +561,7 @@ final class OfflineArchive extends SQLiteOpenHelper {
   }
   JSONArray turns=new JSONArray();
   for(int i=page.size()-1;i>=0;i--)turns.put(page.get(i));
-  return new JSONObject().put("id",result.id).put("title",result.title).put("syncedAt",result.syncedAt)
+  return result.summary()
     .put("gaps",!result.complete||hasGaps(account,session)).put("turns",turns)
     .put("before",more&&next!=null?next:JSONObject.NULL);
  }

@@ -93,10 +93,10 @@ class MobileEventTests(unittest.TestCase):
                     key = manager._delivery_key(row, f'{completed}:{include_title}', target=target)
                     self.assertTrue(manager._send_keys(config, row, title, 'mobile', target, [key], completed))
                     event = manager.mobile.read()['events'][-1]
-                    generic = ('완료된 실행이 1건 있습니다. 채팅에서 확인하세요.' if completed
+                    generic = ('완료된 작업이 1건 있습니다. 채팅에서 확인하세요.' if completed
                                else '처리를 기다리는 요청이 1개 있습니다. 채팅에서 확인하세요.')
                     self.assertEqual(event['body'], title[:120] if include_title else generic)
-                    self.assertEqual(event['title'], 'Codex 실행 완료' if completed else 'Codex 당신의 확인이 필요합니다')
+                    self.assertEqual(event['title'], 'Codex 실행 완료' if completed else 'Codex 승인 요청')
 
     def test_inbox_delivery_preserves_global_policy_and_hides_private_title(self):
         manager = Notifications(None, self.path, lambda: ['https://gateway.example'])

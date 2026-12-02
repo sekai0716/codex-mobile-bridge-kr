@@ -1,0 +1,3 @@
+"NSFaceIDUsageDescription" = "Verify your identity before viewing saved offline chats.";
+"NSCameraUsageDescription" = "Scan the sign-in QR code shown by the gateway on your computer.";
+"NSLocalNetworkUsageDescription" = "Connect to your computer’s gateway on the local network to continue your chats.";

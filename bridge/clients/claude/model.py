@@ -45,6 +45,7 @@ def session(surface, raw):
     folders = [value for value in raw.get('userSelectedFolders') or [] if isinstance(value, str)]
     return {'id': gateway_id(surface, native), 'nativeId': native, 'backend': surface, 'mode': surface,
             'host': 'local', 'title': raw.get('title') or '未命名 Claude 会话',
+            **({} if raw.get('title') else {'titleKey': '未命名 Claude 会话'}),
             'cwd': raw.get('originCwd') or raw.get('cwd') or '', 'model': raw.get('model'),
             'folders': folders,
             'effort': raw.get('effort', raw.get('effortLevel')),

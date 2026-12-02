@@ -8,6 +8,7 @@ import time
 
 from bridge.features.notifications.channels import channels, publish, publish_bark, publish_pushplus, publish_webhook, read_json, settings, write_json, webhook_channel_config
 from bridge.features.sessions.quota_continue import QuotaContinuation
+from bridge.features.notifications.messages import gateway_language, notice
 
 
 DEFAULTS = {'lowQuota':False, 'quotaReset':False, 'resetExpiry':False,
@@ -21,7 +22,7 @@ def account_identity(owner, fallback):
     return 'account:' + hashlib.sha256(json.dumps(owner, separators=(',', ':')).encode()).hexdigest() if owner else fallback
 
 
-def events(account, previous, now, preferences):
+def events(account, previous, now, preferences, language='zh'):
     result = []
     for bucket in account.get('limits', []):
         for window in bucket.get('windows', []):
@@ -31,24 +32,27 @@ def events(account, previous, now, preferences):
             if remaining is None or reset is None:
                 continue
             if preferences['lowQuota'] and remaining <= 10 and reset > now:
-                result.append(('lowQuota', f'{key}:{reset}', 'Codex 额度不足', '某个额度窗口剩余不超过 10%，请打开账号与额度查看。'))
+                result.append(('lowQuota', f'{key}:{reset}', notice('Codex 额度不足', language),
+                               notice('某个额度窗口剩余不超过 10%，请打开账号与额度查看。', language)))
             if (preferences['quotaReset'] and before.get('resetsAt')
                     and reset > before['resetsAt'] and remaining > before.get('remainingPercent', 100)):
-                result.append(('quotaReset', f'{key}:{reset}', 'Codex 额度已恢复', '额度窗口已更新，查询已确认可用额度增加。'))
+                result.append(('quotaReset', f'{key}:{reset}', notice('Codex 额度已恢复', language),
+                               notice('额度窗口已更新，查询已确认可用额度增加。', language)))
     if preferences['resetExpiry']:
         for card in (account.get('resetCredits') or {}).get('credits') or []:
             expiry = card.get('expiresAt')
             if card.get('status') == 'available' and isinstance(expiry, (int, float)) and 0 < expiry-now <= 86400:
-                result.append(('resetExpiry', str(card['id'])+':'+str(expiry), 'Codex 重置卡即将到期', '有一张重置卡将在 24 小时内到期，请查看后决定是否使用。'))
+                result.append(('resetExpiry', str(card['id'])+':'+str(expiry), notice('Codex 重置卡即将到期', language),
+                               notice('有一张重置卡将在 24 小时内到期，请查看后决定是否使用。', language)))
     if preferences['subscriptionExpiry']:
         period = (account.get('subscription') or {}).get('periodEndsAt')
         if period and 0 < period-now <= 7*86400:
             days = math.ceil((period-now)/86400)
             stage = 1 if days <= 1 else 3 if days <= 3 else 7
-            result.append(('subscriptionExpiry', f'{period}:{stage}', '订阅周期提醒' if account['subscription'].get('source') == 'online' else '订阅登录记录提醒',
-                           (f'在线查询的订阅周期将在 {days} 天内截止，续订状态请以 ChatGPT 订阅页面为准。'
-                            if account['subscription'].get('source') == 'online' else
-                            f'登录记录中的订阅日期将在 {days} 天内到达。该记录并非实时账单信息，请以 ChatGPT 订阅页面为准。')))
+            online = account['subscription'].get('source') == 'online'
+            result.append(('subscriptionExpiry', f'{period}:{stage}', notice('订阅周期提醒' if online else '订阅登录记录提醒', language),
+                           notice('在线查询的订阅周期将在 {days} 天内截止，续订状态请以 ChatGPT 订阅页面为准。' if online else
+                                  '登录记录中的订阅日期将在 {days} 天内到达。该记录并非实时账单信息，请以 ChatGPT 订阅页面为准。', language, days=days)))
     return result
 
 
@@ -93,7 +97,7 @@ class AccountMonitor:
         self.adopt_identity(identity, aliases)
         before = self.previous.get(identity, {})
         delivered = True
-        for event in events(value, before, time.time(), self.preferences):
+        for event in events(value, before, time.time(), self.preferences, gateway_language(self.notification_data_dir)):
             delivered = self.deliver(identity, event) and delivered
         if delivered:
             self.previous[identity] = {b['id']+':'+w['kind']:w for b in value.get('limits', []) for w in b['windows']}
@@ -172,6 +176,7 @@ class AccountMonitor:
             return
         now = time.time()
         pending = []
+        language = gateway_language(self.notification_data_dir)
         with self.manager.lock:
             for kind in GLOBAL_REMINDERS:
                 if self.preferences[kind] and kind not in self.global_watch:
@@ -179,13 +184,13 @@ class AccountMonitor:
                     write_json(self.global_watch_path, self.global_watch)
             reset = value.get('lastResetAt')
             if self.preferences['globalReset'] and reset and reset > self.global_watch['globalReset']:
-                pending.append(('globalReset', str(reset), 'Codex 重置动态',
-                                '第三方来源报告了全局重置。个人剩余额度请查看账号卡片。\n数据：' + value['source']))
+                pending.append(('globalReset', str(reset), notice('Codex 重置动态', language),
+                                notice('第三方来源报告了全局重置。个人剩余额度请查看账号卡片。\n数据：{source}', language, source=value['source'])))
             signal = value.get('officialSignal')
             if (self.preferences['globalResetSignal'] and signal and signal.get('at') and
                     signal['at'] > self.global_watch['globalResetSignal']):
-                pending.append(('globalResetSignal', str(signal['at']), 'Codex 重置预告动态',
-                                '第三方来源收录了重置预告，尚未确认完成。\n数据：' + value['source']))
+                pending.append(('globalResetSignal', str(signal['at']), notice('Codex 重置预告动态', language),
+                                notice('第三方来源收录了重置预告，尚未确认完成。\n数据：{source}', language, source=value['source'])))
         for event in pending:
             self.deliver('global', event)
 
@@ -207,8 +212,9 @@ class AccountMonitor:
             self.manager.updates.check(background=True)
             update = self.manager.updates.status()
             if update.get('state') == 'available':
-                self.deliver('desktop', ('desktopUpdate', str(update['targetBuild']), 'Codex Desktop 有新版本',
-                                        '官方更新渠道发布了新版本，请在客户端管理的 Codex 版本与更新中查看。'))
+                language = gateway_language(self.notification_data_dir)
+                self.deliver('desktop', ('desktopUpdate', str(update['targetBuild']), notice('Codex Desktop 有新版本', language),
+                                        notice('官方更新渠道发布了新版本，请在客户端管理的 Codex 版本与更新中查看。', language)))
         if not any(self.preferences[k] for k in DEFAULTS if k not in (*GLOBAL_REMINDERS, 'desktopUpdate', 'autoContinue')):
             return
         with self.manager.lock:

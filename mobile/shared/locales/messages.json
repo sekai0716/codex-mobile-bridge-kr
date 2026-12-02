@@ -1860,6 +1860,36 @@
       "en": "Confirm",
       "ko": "확인",
       "zh": "确认"
+    },
+    "The gateway returned HTTP %d.": {
+      "en": "The gateway returned HTTP %d.",
+      "ko": "게이트웨이가 HTTP %d 응답을 반환했습니다.",
+      "zh": "网关返回了 HTTP %d。"
+    },
+    "Invalid version": {
+      "en": "Invalid version",
+      "ko": "버전 번호가 올바르지 않습니다.",
+      "zh": "版本号无效。"
+    },
+    "Update not ready": {
+      "en": "Update not ready",
+      "ko": "업데이트를 아직 설치할 수 없습니다.",
+      "zh": "更新尚未准备好。"
+    },
+    "Invalid update directory": {
+      "en": "Invalid update directory",
+      "ko": "업데이트 폴더가 올바르지 않습니다.",
+      "zh": "更新目录无效。"
+    },
+    "This app build has no Firebase project configured.": {
+      "en": "This app build has no Firebase project configured.",
+      "ko": "이 앱에는 Firebase 프로젝트가 설정되어 있지 않습니다.",
+      "zh": "此版本尚未配置 Firebase 项目。"
+    },
+    "Could not register for push notifications. Check Google Play services and your network connection.": {
+      "en": "Could not register for push notifications. Check Google Play services and your network connection.",
+      "ko": "푸시 알림을 등록할 수 없습니다. Google Play 서비스와 네트워크 연결을 확인하세요.",
+      "zh": "无法注册推送通知。请检查 Google Play 服务和网络连接。"
     }
   },
   "ios": {

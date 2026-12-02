@@ -95,6 +95,8 @@ class AntigravityTasksTests(unittest.TestCase):
             tasks = adapter.call('tasks', sid)['tasks']
             self.assertEqual([t['id'] for t in tasks], ['bg:12', CHILD_RUN, CHILD_DONE])
             self.assertEqual(tasks[0]['title'], '[常驻] Run dev server')
+            self.assertEqual((tasks[0]['titleKey'], tasks[0]['titleArg']),
+                             ('Persistent task: {label}', 'Run dev server'))
             self.assertEqual([t['cancellable'] for t in tasks], [True, True, False])
 
         # Offline keeps tasks readable but never cancellable

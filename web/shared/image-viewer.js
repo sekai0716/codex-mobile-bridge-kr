@@ -97,7 +97,7 @@
       if(!value||!canReuse(value,scope))return;
       reuse.disabled=true;
       try{if(await composer.add(value,scope)!==false&&dialog.open&&reuseValue===value&&canReuse(value,scope))dialog.close();}
-      catch(error){if(dialog.open&&reuseValue===value)status.textContent=error.message||t('첨부파일 업로드에 실패했습니다. 다시 시도해 보세요.');}
+      catch(error){if(dialog.open&&reuseValue===value)status.textContent=t(error.message||'첨부파일 업로드에 실패했습니다. 다시 시도해 보세요.');}
       finally{if(dialog.open&&reuseValue===value)reuse.disabled=false;}
     });
     save=document.createElement('a');save.id='image-preview-save';save.onclick=()=>dialog.close();

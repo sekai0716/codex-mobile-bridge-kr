@@ -56,6 +56,20 @@ class NativePushTests(unittest.TestCase):
     def test_validation_and_unregister(self):
         with self.assertRaises(ValueError):self.push.register({**self.body,'token':'bad'},'owner','https://codex.try2love.com')
         self.register();self.push.register({**self.body,'enabled':False},'owner','https://codex.try2love.com');self.assertEqual(self.push.devices,{})
+
+    def test_push_uses_device_language_and_existing_registrations_follow_gateway(self):
+        write_json(self.path/'ui-language.json', {'language': 'ko'})
+        self.register()
+        for selected, expected in [(None, '확인을 기다리는 작업이 있습니다.'), ('en', 'A task is waiting for your confirmation.'), ('zh', '有任务等待你确认')]:
+            if selected:
+                self.body['language'] = selected
+                self.register()
+            self.event()
+            self.push.drain(True)
+            config, device, event = self.sender.call_args.args
+            result = payload(device, event, config.get('language', 'zh'))
+            self.assertEqual(result['aps']['alert']['body'], expected)
+            self.assertNotIn('private text', str(result))
     def test_activity_only_matches_selected_chat(self):
         self.push.register({**self.body,'kind':'activity','thread':THREAD,'host':'remote'},'owner','https://codex.try2love.com')
         self.event();self.push.drain(True);self.sender.assert_not_called()

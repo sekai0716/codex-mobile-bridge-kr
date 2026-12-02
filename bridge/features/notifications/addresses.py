@@ -12,6 +12,7 @@ import uuid
 from pathlib import Path
 
 from bridge.features.notifications.channels import channels, publish, publish_bark, publish_pushplus, publish_webhook, settings, write_json, webhook_channel_config
+from bridge.features.notifications.messages import gateway_language, notice
 
 
 def gateway_ready(port, instance_id):
@@ -74,16 +75,17 @@ def entry_urls(preferences, hosts, quick_url='', external_status=None, lan_addre
     return list(dict.fromkeys(urls))
 
 
-def address_message(config, urls, first=False, test=False):
-    title = 'Codex Mobile Bridge · ' + ('入口通知测试' if test else '网关已启动' if first else '访问入口已更新')
+def address_message(config, urls, first=False, test=False, language='zh'):
+    title = 'Codex Mobile Bridge · ' + notice('入口通知测试' if test else '网关已启动' if first else '访问入口已更新', language)
     name = config.get('addressName') or 'Codex Mobile Bridge'
-    body = name + ('已启动。' if first else '的当前访问入口如下。')
-    body += '\n访问地址：\n' + '\n'.join(urls) + '\n局域网地址需在同一网络访问；固定域名需要先完成部署。\n请使用原网关登录方式访问。'
+    body = '\n'.join([notice('{name}已启动。' if first else '{name}的当前访问入口如下。', language, name=name),
+                      notice('访问地址：', language), *urls,
+                      notice('局域网地址需在同一网络访问；固定域名需要先完成部署。\n请使用原网关登录方式访问。', language)])
     return title, body
 
 
-def send_address(config, channel, urls, first=False, test=False, event_id=''):
-    title, body = address_message(config, urls, first, test)
+def send_address(config, channel, urls, first=False, test=False, event_id='', language='zh'):
+    title, body = address_message(config, urls, first, test, language)
     if channel == 'webhook' or channel.startswith('webhook:'):
         publish_webhook(webhook_channel_config(config, channel), title, body, urls[0], event='test' if test else 'gateway.started' if first else 'gateway.address_changed',
                         event_id=event_id or uuid.uuid4().hex,
@@ -199,7 +201,8 @@ class AddressNotifications:
             if channels(current).get(channel) != target:
                 continue
             try:
-                send_address(current, channel, urls, first=self.state['first'], event_id=self.state['eventId'])
+                send_address(current, channel, urls, first=self.state['first'], event_id=self.state['eventId'],
+                             language=gateway_language(self.data_dir))
                 records[target] = {'delivered': True, 'time': now, 'channel': channel}
             except Exception:
                 attempts = record.get('attempts', 0) + 1

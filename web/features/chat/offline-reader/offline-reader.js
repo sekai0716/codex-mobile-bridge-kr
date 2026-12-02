@@ -143,7 +143,8 @@
         for(const group of turn.processes)state.groups.set(group.key,group);
       }
     }
-    const meta=state?.meta||{title:payload.title,readOnly:true,connected:false,requests:[],offlineSync:payload.syncedAt,offlineGaps:payload.gaps===true};
+    const meta=state?.meta||{title:payload.title,titleIsDefault:payload.titleIsDefault,titleKey:payload.titleKey,titleArg:payload.titleArg,
+      readOnly:true,connected:false,requests:[],offlineSync:payload.syncedAt,offlineGaps:payload.gaps===true};
     return {...payload,rows,index:rows,turns,files:[],readOnly:true,connected:false,meta,session:meta};
   }
   async function firstPage(archiveId){
@@ -158,7 +159,9 @@
     if(mode==='recent'){
       const payload=await firstPage(item.archiveId);
       if(payload.id!==item.archiveId)throw Error('Offline session mismatch');
-      const meta={id:item.id,title:payload.title||item.title,host:item.host,provider:item.provider,cwd:item.cwd||'',status:'idle',connected:false,readOnly:true,
+      const titleSource=payload.title?payload:item;
+      const meta={id:item.id,title:titleSource.title,titleIsDefault:titleSource.titleIsDefault,titleKey:titleSource.titleKey,titleArg:titleSource.titleArg,
+        host:item.host,provider:item.provider,cwd:item.cwd||'',status:'idle',connected:false,readOnly:true,
         access:{source:'history'},capabilities:{},requests:[],offlineSync:payload.syncedAt,offlineGaps:payload.gaps===true};
       const reading={id:item.id,meta,groups:new Map(),messages:new Map(),turns:new Map(),before:payload.before};
       reads.set(item.archiveId,reading);

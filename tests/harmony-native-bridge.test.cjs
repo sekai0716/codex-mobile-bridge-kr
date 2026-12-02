@@ -31,6 +31,31 @@ test('Harmony native preferences use shared display replies and discard old docu
  f.guard.navigate('https://another.example');await new Promise(setImmediate);assert.equal(f.scripts.length,0);
  assert.equal(f.bridge.prompt('https://another.example','codexbridge-display:fixture-secret',JSON.stringify({...command,key:'password'})),null);
 });
+test('Harmony follows the system locale and accepts Korean changes only from the paired page', () => {
+ const f=fixture(), command='codexbridge-language:fixture-secret';
+ for (const lang of ['ko','zh','en','ko']) {
+  assert.equal(f.bridge.prompt(f.base,command,lang),'saved');
+  assert.equal(f.saved.get('language'),lang);
+ }
+ assert.equal(f.bridge.prompt('https://other.example',command,'zh'),null);
+ assert.equal(f.bridge.prompt(f.base,command,'other'),null);
+ assert.equal(f.saved.get('language'),'ko');
+ const locale=load('NativeLocale',vm.createContext({i18n:{System:{getSystemLanguage:()=>'ko-KR'}}}));
+ assert.equal(locale.language(''),'ko');
+ assert.equal(locale.language('zh-Hans'),'zh');
+ assert.equal(locale.language('fr-FR'),'en');
+ const folder='mobile/harmony/entry/src/main/ets/';
+ const sources=['pages/Index','pages/OfflinePage','services/TaskNotifications'].map(file=>fs.readFileSync(folder+file+'.ets','utf8')).join('\n');
+ const keys=new Set([...sources.matchAll(/'(?:[^'\n]*[\u3400-\u9fff][^'\n]*)'/gu)].map(match=>match[0].slice(1,-1)));
+ for (const key of keys) {
+  if (sources.includes("throw new Error('"+key+"')")) continue;
+  assert.doesNotMatch(locale.text(key,'ko'),/[\u3400-\u9fff]/u,key);
+  assert.doesNotMatch(locale.text(key,'en'),/[\u3400-\u9fff]/u,key);
+  assert.equal(locale.text(key,'zh'),key);
+ }
+ assert.equal(locale.text('下载失败，请重新下载','ko'),'다운로드하지 못했습니다. 다시 다운로드하세요.');
+ assert.equal(locale.text('用户的项目.md','ko'),'用户的项目.md');
+});
 test('Harmony touch expires and navigation invalidates every prior document generation',()=>{
  const f=fixture(),generation=f.guard.generation;
  f.guard.touch(100);assert.equal(f.guard.consumeTouch(10101),false);assert.equal(f.guard.consumeTouch(10102),false);

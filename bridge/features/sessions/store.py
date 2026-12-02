@@ -18,6 +18,11 @@ from pathlib import Path
 ROLLOUT_TIME_BYTES = 2 * 1024 * 1024
 
 
+def chat_title_fields(title, fallback=None):
+    """Keep the origin of a stored title when adding a display fallback."""
+    return {'title': title or fallback, 'titleIsDefault': not bool(title)}
+
+
 def rollout_activity(item):
     """Convert the serialized Rust event at the rollout boundary; never rewrite tool argument keys."""
     raw = item.get('type')
@@ -749,7 +754,7 @@ class SessionStore:
             source = self.get(parent)
         except KeyError:
             return {'id': parent, 'available': False}
-        return {'id': parent, 'available': True, 'title': source.get('name') or source.get('title') or '이름없는 채팅'}
+        return {'id': parent, 'available': True, **chat_title_fields(source.get('name') or source.get('title'), '이름없는 채팅')}
 
     def existing_ids(self, identifiers):
         """Metadata receipts for an already authorized lifecycle scope."""
@@ -1303,7 +1308,7 @@ class SessionStore:
             latest = rollout.stat()
             if (latest.st_ino, latest.st_size, latest.st_mtime_ns) != (rollout_stat.st_ino, rollout_stat.st_size, rollout_stat.st_mtime_ns):
                 return None
-            return {'id': thread_id, 'title': meta.get('name') or meta.get('title'), 'cwd': meta['cwd'],
+            return {'id': thread_id, **chat_title_fields(meta.get('name') or meta.get('title')), 'cwd': meta['cwd'],
                     'modelProvider': meta.get('model_provider'), 'latestModel': meta.get('model'),
                     'latestTokenUsageInfo': token_usage, 'tokenUsageFromHistory': True,
                     **({'_historyMetadata': {'id': thread_id, 'turns': list(metadata_turns.values())}} if metadata_turns else {}),
@@ -1395,7 +1400,7 @@ class SessionStore:
             if cached is not None:
                 self.history_cache.move_to_end(cache_key)
                 result = copy.deepcopy(cached)
-                result.update(title=meta.get('name') or meta.get('title'), cwd=meta['cwd'])
+                result.update(chat_title_fields(meta.get('name') or meta.get('title')), cwd=meta['cwd'])
                 result['modelProvider'] = meta.get('model_provider')
                 if meta.get('model'):
                     result['latestModel'] = meta['model']
@@ -1564,7 +1569,7 @@ class SessionStore:
         for turn in turns:
             turn['_nativeFileChanges'] = native_turn_file_changes(turn)
             turn['_nativeFileChangesBasis'] = 'recorded'
-        return {"id": thread_id, "title": meta.get("name") or meta.get("title"), "cwd": meta["cwd"],
+        return {"id": thread_id, **chat_title_fields(meta.get("name") or meta.get("title")), "cwd": meta["cwd"],
                 "latestModel": meta.get('model') or next((t['params']['model'] for t in reversed(turns) if (t.get('params') or {}).get('model')), None),
                 "latestReasoningEffort": next((t['params']['effort'] for t in reversed(turns) if (t.get('params') or {}).get('effort')), None),
                 "modelProvider": meta.get("model_provider"),

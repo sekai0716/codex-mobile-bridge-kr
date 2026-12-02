@@ -9,6 +9,7 @@ import uuid
 from pathlib import Path
 
 from bridge.features.notifications.channels import read_json, write_json
+from bridge.features.notifications.messages import gateway_language, notice
 
 
 _APNS_AUTH = {}
@@ -69,11 +70,14 @@ class MobilePush:
                 if old != key and self.devices[old]['token'] == token:
                     del self.devices[old]
             previous = self.devices.get(key, {})
+            language = body.get('language', previous.get('language'))
+            if language not in ('ko', 'en', 'zh'):
+                language = None
             feed = self.feed.read()
             if previous.get('streamId') != feed['streamId'] or (kind == 'activity' and previous.get('token') != token):
                 previous = {}
             self.devices[key] = {**previous, 'owner': owner, 'token': token, 'kind': kind,
-                'sourceIcon': body.get('sourceIcon') is True,
+                'sourceIcon': body.get('sourceIcon') is True, 'language': language,
                 'origin': origin, 'thread': thread, 'host': host, 'updated': time.time(),
                 'cursor': previous.get('cursor', feed['cursor']), 'streamId': feed['streamId'], 'next': 0}
             write_json(self.path, self.devices)
@@ -91,6 +95,8 @@ class MobilePush:
         config = self.config()
         with self.lock:
             snapshot = {k: dict(v) for k, v in self.devices.items()}
+        if any(not device.get('language') for device in snapshot.values()):
+            config = {**config, 'language': gateway_language(self.directory)}
         for key, device in snapshot.items():
             remove = not self.session_valid(device['owner'])
             changed = remove
@@ -141,14 +147,14 @@ class MobilePush:
                         write_json(self.path, self.devices)
 
 
-def payload(device, event):
+def payload(device, event, language='zh'):
     provider = desktop_provider(event['host']) or 'codex'
     route = {'origin': device['origin'], 'thread': event['threadId'], 'host': event['host'],
              'provider': provider,
              'sequence': str(event['sequence']), 'streamId': event.get('streamId', '')}
     # Push carries generic state only. Full inbox content stays behind gateway authentication.
-    title = ('运行遇到问题，需要你处理' if event['kind'] == 'attention' else
-             '本轮已结束' if event['kind'] == 'completion' else '有任务等待你确认')
+    title = notice('运行遇到问题，需要你处理' if event['kind'] == 'attention' else
+                   '本轮已结束' if event['kind'] == 'completion' else '有任务等待你确认', device.get('language') or language)
     client = {'claude': 'Claude', 'deepseek': 'DeepSeek Harness', 'codex': 'Codex', 'zcode': 'ZCode', 'antigravity': 'Antigravity'}[provider]
     heading = client + ' · Codex Bridge'
     if device['kind'] == 'fcm':
@@ -169,7 +175,7 @@ def payload(device, event):
 def send_provider(config, device, event):
     """Optional provider SDKs are loaded only on an explicitly configured source deployment."""
     import httpx
-    body = payload(device, event)
+    body = payload(device, event, config.get('language', 'zh'))
     if device['kind'] == 'fcm':
         from google.oauth2 import service_account
         from google.auth.transport.requests import Request

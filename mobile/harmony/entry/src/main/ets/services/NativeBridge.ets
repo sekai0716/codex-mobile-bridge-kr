@@ -40,7 +40,7 @@ export class NativeBridge {
     if (action === 'codexbridge-theme' && ['system', 'light', 'dark'].includes(value)) {
       this.prefs.save('theme', value).catch(() => {}); return 'saved';
     }
-    if (action === 'codexbridge-language' && ['zh', 'en'].includes(value)) {
+    if (action === 'codexbridge-language' && ['ko', 'zh', 'en'].includes(value)) {
       this.prefs.save('language', value).catch(() => {}); return 'saved';
     }
     if (action === 'codexbridge-display' && value.length <= 65536) {

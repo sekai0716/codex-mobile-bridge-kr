@@ -8,6 +8,27 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class MessageArchiveQueries(unittest.TestCase):
+    def test_title_provenance_update_in_android_and_ios_sql(self):
+        java = (ROOT / 'mobile/android/src/io/github/try2love/codexbridge/OfflineArchive.java').read_text()
+        swift = (ROOT / 'mobile/ios/BridgePreview/OfflineArchive.swift').read_text()
+        query = r"UPDATE sessions SET title=.*?WHERE account=\?6 AND id=\?7"
+        for source in [swift, java]:
+            sql = re.search(query, source, re.DOTALL).group(0)
+            sql = re.sub(r'"\s*\+\s*"', '', sql)
+            with self.subTest(source='iOS' if source is swift else 'Android'), sqlite3.connect(':memory:') as db:
+                db.execute('CREATE TABLE sessions(account,id,title,synced INTEGER,complete INTEGER,epoch INTEGER)')
+                db.execute("INSERT INTO sessions VALUES(1,'chat','未命名聊天',100,1,0)")
+                db.execute('ALTER TABLE sessions ADD COLUMN title_default INTEGER NOT NULL DEFAULT -1')
+                for synced, title, flag, expected in [
+                    (101, '未命名聊天', 0, ('未命名聊天', 0)),
+                    (99, 'old', 1, ('未命名聊天', 0)),
+                    (102, '未命名聊天', -1, ('未命名聊天', 0)),
+                    (103, '', 1, ('', 1)),
+                    (104, 'new title', -1, ('new title', -1)),
+                ]:
+                    db.execute(sql, {'1': synced, '2': title, '3': flag, '4': 1, '5': 0, '6': 1, '7': 'chat'})
+                    self.assertEqual(db.execute('SELECT title,title_default FROM sessions').fetchone(), expected)
+
     def test_native_schema_and_bounded_recent_lookup(self):
         swift = (ROOT / 'mobile/ios/BridgePreview/OfflineArchive.swift').read_text()
         java = (ROOT / 'mobile/android/src/io/github/try2love/codexbridge/OfflineArchive.java').read_text()

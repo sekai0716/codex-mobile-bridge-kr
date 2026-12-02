@@ -63,13 +63,13 @@ final class EventClient {
    return new JSONObject(out.toString("UTF-8"));
   }finally{if(pending!=null)pending.detach();c.disconnect();}
  }
- static void register(android.content.Context context,String token)throws Exception {
+ static void register(android.content.Context context,String token,String language)throws Exception {
   android.content.SharedPreferences prefs=context.getSharedPreferences("bridge",0);
   if(!prefs.getBoolean("nativePushEnabled",false))return;
   String origin=prefs.getString("active","");if(origin.isEmpty())return;
   JSONObject auth=request(origin,"/api/auth",null,null);if(!auth.optBoolean("authenticated"))return;
   String id=prefs.getString("pushDeviceID",null);if(id==null){id=java.util.UUID.randomUUID().toString();prefs.edit().putString("pushDeviceID",id).apply();}
-  request(origin,"/api/mobile/push",new JSONObject().put("kind","fcm").put("token",token).put("deviceId",id).put("sourceIcon",true),auth.getString("csrf"));
+  request(origin,"/api/mobile/push",new JSONObject().put("kind","fcm").put("token",token).put("deviceId",id).put("sourceIcon",true).put("language",language),auth.getString("csrf"));
   prefs.edit().putBoolean("pushRegistered:"+origin,true).apply();
  }
  static final class OfflineVerification {
@@ -91,7 +91,7 @@ final class EventClient {
    try(InputStream in=code==200?c.getInputStream():c.getErrorStream()){
     if(in==null)throw new HttpFailure(code);
     byte[] block=new byte[4096];int n;
-    while((n=in.read(block))!=-1){if(out.size()+n>65536)throw new IOException("响应过大");out.write(block,0,n);}
+    while((n=in.read(block))!=-1){if(out.size()+n>65536)throw new IOException("응답이 너무 큼");out.write(block,0,n);}
    }
    JSONObject message=new JSONObject(out.toString("UTF-8"));
    if(code==200&&(!"/api/auth".equals(path)||!Boolean.FALSE.equals(message.opt("authenticated"))))

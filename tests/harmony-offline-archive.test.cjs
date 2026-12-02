@@ -18,6 +18,34 @@ async function fixture(){
 }
 const message=(key,text,order,extra={})=>({key,version:'v1',role:extra.role||'assistant',text,order,row:{role:'assistant',order,...extra}});
 
+test('offline titles retain explicit, default and unknown provenance across migrations, devices and renames',async()=>{
+ const f=await fixture(),title='未命名聊天';
+ try{
+  const turns=[{id:'turn',questionTime:1,messages:[message('m','User content',1)]}];
+  await f.merge({title,turns});
+  for(const table of ['sessions','composer'])f.sql.exec('ALTER TABLE '+table+' DROP COLUMN title_default');
+  await f.archive.init();
+  async function check(titleText,flag){
+   const item=(await f.archive.list(f.account)).sessions.find(row=>row.id===f.session);
+   const page=await f.archive.page(f.account,f.session,{});
+   for(const row of [item,page]){
+    assert.equal(row.title,titleText);assert.equal(row.titleIsDefault,flag);
+    assert.equal(Object.hasOwn(row,'titleIsDefault'),flag!==undefined);
+   }
+  }
+  await check(title,undefined);
+  await f.merge({title,titleIsDefault:false,syncedAt:101});
+  await check(title,false);
+  await f.merge({title,titleIsDefault:true,syncedAt:100});
+  await f.merge({title,syncedAt:102});
+  await check(title,false);
+  await f.merge({title:'',titleIsDefault:true,syncedAt:103});
+  await check('',true);
+  await f.merge({title:'새 이름',syncedAt:104});
+  await check('새 이름',undefined);
+ }finally{f.close();}
+});
+
 test('Harmony archive pages native records and preserves Unicode body chunks without reading one chat JSON',async()=>{
  const f=await fixture();
  try{
@@ -60,7 +88,7 @@ test('Harmony composer archive preserves CAS across the offline reader and indep
  const f=await fixture();
  try{
   const call=(action,input={},who=f.account)=>f.archive.serial(()=>f.archive.composer(who,action,input));
-  const sessionId=f.session,value={title:'Draft only',draft:{text:'中文📝'},outbox:[{id:'queued'}]};
+  const sessionId=f.session,value={title:'Draft only',titleIsDefault:false,draft:{text:'中文📝'},outbox:[{id:'queued'}]};
   assert.equal((await call('composerRead',{sessionId})).value,null);
   const concurrent=await Promise.all(Array.from({length:2},()=>call('composerWrite',{sessionId,revision:0,value})));
   assert.deepEqual(concurrent.map(item=>item.applied),[true,false]);
@@ -70,7 +98,7 @@ test('Harmony composer archive preserves CAS across the offline reader and indep
   assert.equal((await f.archive.available())[0].id,f.account.id);
   const listing=await f.archive.list(f.account),page=await f.archive.page(f.account,sessionId,{});
   assert.equal(listing.composerWritable,true);assert.equal(listing.sessions.length,1);
-  assert.equal(page.title,'Draft only');assert.equal(page.rows.length,0);
+  assert.equal(page.title,'Draft only');assert.equal(page.titleIsDefault,false);assert.equal(page.rows.length,0);
   const other=await f.archive.bind('https://another.example','Other','a'.repeat(32),'c'.repeat(64));
   assert.equal((await call('composerRead',{sessionId},other)).value,null);
   assert.equal((await call('composerPending',{},other)).sessions.length,0);

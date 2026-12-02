@@ -84,7 +84,7 @@ function renderTurnDiffFile(timeline,row,file,index,card){
       notice.textContent='';more.hidden=offset===null;more.dataset.i18n='Load more diff';
     }catch(error){
       if(timeline.abort.signal.aborted)return;
-      failed=true;notice.textContent=error.message;more.hidden=false;more.dataset.i18n='다시 시도';
+      failed=true;notice.textContent=timelineText(error.message);more.hidden=false;more.dataset.i18n='다시 시도';
     }finally{loading=false;more.disabled=false;more.textContent=timelineText(more.dataset.i18n);}
   };
   disclosure.addEventListener('toggle',()=>{if(disclosure.open&&(offset===0||failed))load();});

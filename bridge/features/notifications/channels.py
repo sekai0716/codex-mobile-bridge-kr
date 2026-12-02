@@ -1,5 +1,6 @@
 """Opt-in phone notifications. Watching a chat never changes its execution owner."""
 from bridge.features.notifications.providers import PROVIDERS, desktop_provider, desktop_client
+from bridge.features.notifications.messages import gateway_language, notice
 
 import hashlib
 import base64
@@ -1088,9 +1089,12 @@ class Notifications:
                     return False
             client = {'claude': 'Claude', 'deepseek': 'DSH', 'zcode': 'ZCode', 'antigravity': 'Antigravity'}.get(provider, 'Codex')
             kind = 'attention' if completed == 'attention' else 'completion' if completed else 'request'
-            heading = client + (' 당신이 처리해야' if kind == 'attention' else ' 실행 완료' if completed else ' 당신의 확인이 필요합니다')
-            body = ('실행 중에 문제가 발생하면 채팅을 열어 수동으로 보고 계속하거나 모델을 조정하세요.。' if kind == 'attention' else
-                    f'완료된 실행이 {len(pending)}건 있습니다. 채팅에서 확인하세요.' if completed else f'처리를 기다리는 요청이 {len(pending)}개 있습니다. 채팅에서 확인하세요.')
+            language = gateway_language(self.data_dir, fallback='ko')
+            heading = notice('{client} 需要你处理' if kind == 'attention' else '{client} 运行完成' if completed else '{client} 需要你确认',
+                             language, client=client)
+            body = notice('运行遇到问题，请打开聊天检查后继续，或调整模型。' if kind == 'attention' else
+                          '有 {count} 项运行已完成，请打开聊天查看。' if completed else '有 {count} 个请求等待处理，请打开聊天查看。',
+                          language, count=len(pending))
             if config['includeTitle']:
                 body = title[:120] if channel == 'mobile' else title[:120] + '\n' + body
             if completed is True and config.get('includeAnswer'):

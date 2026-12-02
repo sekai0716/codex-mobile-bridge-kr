@@ -32,6 +32,13 @@ test('repeated native injection retains one set of handlers and one-click author
   await f.context.BridgeClipboard.copy(() => 'twice', f.button);
   assert.equal(f.writes.length, 1);
 });
+test('document-start injection restores a previously selected web language when the catalog loads', () => {
+  const f = fixture({ late: true });
+  f.context.BridgeI18n = { language: () => 'ko' };
+  f.events.DOMContentLoaded();
+  assert.equal(f.writes.at(-1).text, 'ko');
+  assert.match(f.writes.at(-1).command, /^codexbridge-language:/);
+});
 test('language sync skips unchanged values and retries a rejected native save', () => {
   let language = 'ko', accepted = false;
   const events = {}, writes = [], context = { BridgeI18n: { language: () => language },
