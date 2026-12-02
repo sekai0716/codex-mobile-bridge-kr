@@ -101,7 +101,7 @@ class HistoryControlTests(unittest.TestCase):
                 (THREAD, 't', i, json.dumps({'id': str(i), 'type': 'agentMessage', 'text': str(i)})) for i in range(1000)])
         before = db.read_bytes()
         store = SessionStore(self.root)
-        with patch.object(store, '_recent_lines', side_effect=AssertionError('full rollout read')):
+        with patch.object(store, '_recent_range', side_effect=AssertionError('full rollout read')):
             recent = store.history(THREAD, turn_limit=2, item_limit=40)
             older = store.history(THREAD, turn_limit=2, item_limit=140)
         self.assertEqual(len(recent['turns'][0]['items']), 40)

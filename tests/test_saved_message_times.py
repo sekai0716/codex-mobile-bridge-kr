@@ -244,7 +244,7 @@ class RolloutMessageTimeTests(unittest.TestCase):
         def read():
             with closing(sqlite3.connect(self.home / 'thread_history_1.sqlite')) as conn, conn:
                 conn.execute('UPDATE thread_history_projection_state SET next_rollout_byte_offset=?', (self.path.stat().st_size,))
-            with patch.object(self.store, '_recent_lines', side_effect=AssertionError('unbounded rollout reader')):
+            with patch.object(self.store, '_recent_range', side_effect=AssertionError('unbounded rollout reader')):
                 return self.store._indexed_history('thread', self.meta, 40)['turns'][0]['items'][0]
         self.assertEqual(read().get('timestamp'), STAMP)
         self.write(self.records(completed=STAMP + 1000))
@@ -263,7 +263,7 @@ class RolloutMessageTimeTests(unittest.TestCase):
             conn.execute('UPDATE thread_items SET item_id=?,item_type=?,started_at_ms=?,completed_at_ms=?',
                          ('native-reply', 'AgentMessage', STAMP - 1000, STAMP))
         with patch('bridge.features.sessions.store.ROLLOUT_TIME_BYTES', 64), \
-                patch.object(self.store, '_recent_lines', side_effect=AssertionError('no full rollout scan')):
+                patch.object(self.store, '_recent_range', side_effect=AssertionError('no full rollout scan')):
             row = self.store._indexed_history('thread', self.meta, 1)['turns'][0]['items'][0]
         self.assertEqual(row.get('timestamp'), STAMP)
         self.assertEqual(row.get('_timestampSource'), 'native-index-item-completed')
@@ -344,7 +344,7 @@ class RolloutMessageTimeTests(unittest.TestCase):
         for turn_limit in (None, 1):
             with self.subTest(turn_limit=turn_limit):
                 self.assertEqual(self.store._history('thread', self.meta, turn_limit)['turns'][0]['completedAt'], completion)
-        with patch.object(self.store, '_recent_lines', side_effect=AssertionError('unbounded rollout read')):
+        with patch.object(self.store, '_recent_range', side_effect=AssertionError('unbounded rollout read')):
             for _ in range(2):
                 indexed = self.store._indexed_history('thread', self.meta, 1)
                 self.assertEqual(indexed['turns'][0]['completedAt'], completion)

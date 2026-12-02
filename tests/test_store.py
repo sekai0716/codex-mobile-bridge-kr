@@ -6,7 +6,7 @@ from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
-from bridge.features.sessions.store import SessionStore
+from bridge.features.sessions.store import SessionStore, _history_lines
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -328,8 +328,10 @@ class RecentHistoryTests(unittest.TestCase):
                 total = boundary + 3 * 65536
                 raw = body + b'x' * (total - len(body) - 2) + b'"}'
                 self.path.write_bytes(raw)
-                self.assertEqual(self.store._recent_lines(self.path, 1), (raw[len(prefix):], False, 1))
-                self.assertEqual(self.store._recent_lines(self.path, 2), (raw, True, 2))
+                for limit, expected, complete in ((1, raw[len(prefix):], False), (2, raw, True)):
+                    segment, oldest, starts = self.store._recent_range(self.path, limit)
+                    self.assertEqual((oldest, starts), (complete, limit))
+                    self.assertEqual(b''.join(_history_lines([segment])), expected)
 
     def test_turn_context_labels_do_not_follow_later_thread_settings_or_cache(self):
         import json
@@ -396,6 +398,58 @@ class RecentHistoryTests(unittest.TestCase):
         with patch.object(self.store, '_history_tail', side_effect=AssertionError('new revision lost')):
             self.assertEqual(self.store.history('fixture', 1)['turns'][0]['turnId'], 'new')
 
+    def test_streaming_history_pins_the_file_and_preserves_split_records(self):
+        import json
+        import os
+        # Place CRLF across a block boundary, then read a multi-block record with no final newline.
+        start = b'{"type":"event_msg","payload":{"type":"task_started","turn_id":"t"}}'
+        content = '가' * 120000
+        message = json.dumps({'type': 'response_item', 'timestamp': 123,
+            'payload': {'type': 'message', 'role': 'assistant', 'id': 'a',
+                        'content': [{'type': 'output_text', 'text': content}]}}, ensure_ascii=False).encode()
+        self.path.write_bytes(start.ljust(128 * 1024 - 1) + b'\r\n' + message)
+        state = self.store.history('fixture')
+        item, = state['turns'][0]['items']
+        self.assertEqual((item['text'], item['timestamp']), (content, 123))
+        segments, _ = self.store._history_tail(self.path, 'fixture', None)
+        replacement = self.path.with_suffix('.new')
+        replacement.write_bytes(self.path.read_bytes())
+        os.replace(replacement, self.path)
+        with self.assertRaises(ValueError):
+            list(_history_lines(segments))
+
+    def test_large_history_decodes_each_record_once_with_bounded_reads(self):
+        from contextlib import contextmanager
+        from unittest.mock import Mock
+        import json
+        prefix = b'{"type":"response_item",'
+        message = prefix + b'"payload":{"type":"message","role":"assistant","id":"a","content":[{"text":"' + b'x' * 65536 + b'"}]}}'
+        self.path.write_bytes(b'{"type":"event_msg","payload":{"type":"task_started","turn_id":"t"}}\n'
+                              + (message + b'\n') * 80)
+        opened, loads = Path.open, json.loads
+        parsed_messages = 0
+
+        @contextmanager
+        def open_bounded(path, *args, **kwargs):
+            with opened(path, *args, **kwargs) as stream:
+                def read(size=-1):
+                    self.assertGreater(size, 0)
+                    self.assertLessEqual(size, 256 * 1024)
+                    return stream.read(size)
+                wrapper = Mock(wraps=stream)
+                wrapper.read.side_effect = read
+                yield wrapper
+
+        def count_message_reads(line, *args, **kwargs):
+            nonlocal parsed_messages
+            if isinstance(line, (bytes, bytearray)) and line.startswith(prefix):
+                parsed_messages += 1
+            return loads(line, *args, **kwargs)
+
+        with patch.object(Path, 'open', open_bounded), patch.object(json, 'loads', count_message_reads):
+            self.store.history('fixture')
+        self.assertEqual(parsed_messages, 80)
+
     def test_oversized_uncached_result_belongs_to_reader(self):
         start = b'{"type":"event_msg","payload":{"type":"task_started","turn_id":"t"}}\n'
         self.path.write_bytes(start)
@@ -412,7 +466,7 @@ class RecentHistoryTests(unittest.TestCase):
         import json
         tail = self.store.history('fixture', 20)
         tail['turns'].clear()
-        with patch.object(self.store, '_recent_lines', side_effect=AssertionError('reread')):
+        with patch.object(self.store, '_recent_range', side_effect=AssertionError('reread')):
             self.assertEqual(len(self.store.history('fixture', 20)['turns']), 20)
         with self.path.open('a', encoding='utf-8') as stream:
             stream.write(json.dumps({'type':'event_msg','payload':{'type':'task_started','turn_id':'new'}})+'\n')

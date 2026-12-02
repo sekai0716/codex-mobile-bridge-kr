@@ -189,6 +189,41 @@ def _records(lines):
             yield record
 
 
+def _verify_history_segment(stream, dev, ino, size, modified, *, error):
+    current = os.fstat(stream.fileno())
+    if ((current.st_dev, current.st_ino) != (dev, ino) or current.st_size < size
+            or current.st_size == size and current.st_mtime_ns != modified):
+        raise ValueError(error)
+
+
+def _history_lines(segments):
+    """Read the pinned prefix of each physical segment, holding at most one open file."""
+    for path, stat, start, end in segments:
+        stamp = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns)
+        with path.open('rb') as stream:
+            _verify_history_segment(stream, *stamp, error='过程记录已变化，正在更新')
+            stream.seek(start)
+            remaining = end - start
+            partial = bytearray()
+            while remaining:
+                block = stream.read(min(remaining, 128 * 1024))
+                if not block:
+                    raise ValueError('过程记录已变化，正在更新')
+                remaining -= len(block)
+                for line in block.splitlines(keepends=True):
+                    if not line.endswith((b'\r', b'\n')):
+                        partial.extend(line)
+                    elif partial:
+                        partial.extend(line)
+                        yield partial
+                        partial = bytearray()
+                    else:
+                        yield line
+            if partial:
+                yield partial
+            _verify_history_segment(stream, *stamp, error='过程记录已变化，正在更新')
+
+
 def _recorded_token_usage(payload):
     info = payload.get('info')
     last = info.get('last_token_usage') if isinstance(info, dict) else None
@@ -219,34 +254,39 @@ def _last_recorded_usage(raw, thread_id):
     return None
 
 
-def rollout_message_times(raw, thread_id, include_turns=False, include_labels=False, *, records=None):
-    """Native identities only; text and rollout positions are not clock evidence."""
-    times, completed_turns, labels, turn_id = {}, {}, {}, None
-    if records is None:
-        records = _records(line for line in raw.splitlines() if any(token in line for token in
-            (b'"task_started"', b'"response_item"', b'"item_completed"', b'"task_complete"', b'"turn_aborted"', b'"turn_context"')))
-    for record in records:
+class _RolloutClocks:
+    """Accumulate native timestamp evidence as each history record is decoded."""
+
+    def __init__(self, thread_id, *, include_labels=False):
+        self.thread_id = thread_id
+        self.include_labels = include_labels
+        self.turn_id = None
+        self.times = {}
+        self.completed_turns = {}
+        self.labels = {}
+
+    def observe(self, record):
         payload = record.get('payload') or {}
         kind = payload.get('type')
         if record.get('type') == 'event_msg' and kind == 'task_started':
-            turn_id = payload.get('turn_id') if payload.get('thread_id', thread_id) == thread_id else None
-            continue
-        if include_labels and record.get('type') == 'turn_context' and payload.get('thread_id', thread_id) == thread_id:
-            identity = payload.get('turn_id') or turn_id
+            self.turn_id = payload.get('turn_id') if payload.get('thread_id', self.thread_id) == self.thread_id else None
+            return
+        if self.include_labels and record.get('type') == 'turn_context' and payload.get('thread_id', self.thread_id) == self.thread_id:
+            identity = payload.get('turn_id') or self.turn_id
             if isinstance(identity, str) and identity:
-                labels[identity] = recorded_turn_label(payload)
-            continue
+                self.labels[identity] = recorded_turn_label(payload)
+            return
         if record.get('type') == 'event_msg' and kind in ('task_complete', 'turn_aborted'):
-            identity, stamp = payload.get('turn_id') or turn_id, record.get('timestamp')
-            if payload.get('thread_id', thread_id) == thread_id and isinstance(identity, str) and identity and stamp is not None:
-                completed_turns.setdefault(identity, []).append(stamp)
-            continue
-        if record.get('type') == 'response_item' and payload.get('thread_id', thread_id) == thread_id:
+            identity, stamp = payload.get('turn_id') or self.turn_id, record.get('timestamp')
+            if payload.get('thread_id', self.thread_id) == self.thread_id and isinstance(identity, str) and identity and stamp is not None:
+                self.completed_turns.setdefault(identity, []).append(stamp)
+            return
+        if record.get('type') == 'response_item' and payload.get('thread_id', self.thread_id) == self.thread_id:
             role = payload.get('role') if kind == 'message' else 'assistant' if kind in ('agent_message', 'agentMessage') else None
             native_kind = {'user': 'userMessage', 'assistant': 'agentMessage'}.get(role)
-            key = (payload.get('turn_id') or turn_id, payload.get('id'), native_kind, role)
+            key = (payload.get('turn_id') or self.turn_id, payload.get('id'), native_kind, role)
             stamp, source = record.get('timestamp'), 'rollout-response-item'
-        elif record.get('type') == 'event_msg' and kind == 'item_completed' and payload.get('thread_id') == thread_id:
+        elif record.get('type') == 'event_msg' and kind == 'item_completed' and payload.get('thread_id') == self.thread_id:
             item = payload.get('item') or {}
             role = {'AgentMessage': 'assistant', 'UserMessage': 'user'}.get(item.get('type'))
             native_kind = {'user': 'userMessage', 'assistant': 'agentMessage'}.get(role)
@@ -255,19 +295,32 @@ def rollout_message_times(raw, thread_id, include_turns=False, include_labels=Fa
             if type(stamp) not in (int, float):
                 stamp = record.get('timestamp')
         else:
-            continue
+            return
         if not all(isinstance(value, str) and value for value in key) or stamp is None:
-            continue
-        times.setdefault(key, {}).setdefault(source, []).append(stamp)
-    result = {}
-    for key, sources in times.items():
-        if all(len(values) == 1 for values in sources.values()):
-            source = 'rollout-item-completed' if 'rollout-item-completed' in sources else 'rollout-response-item'
-            result[key] = (sources[source][0], source)
-    if include_turns:
-        completed = {identity: values[0] for identity, values in completed_turns.items() if len(values) == 1}
-        return (result, completed, labels) if include_labels else (result, completed)
-    return result
+            return
+        self.times.setdefault(key, {}).setdefault(source, []).append(stamp)
+
+    def result(self, include_turns=False):
+        result = {}
+        for key, sources in self.times.items():
+            if all(len(values) == 1 for values in sources.values()):
+                source = 'rollout-item-completed' if 'rollout-item-completed' in sources else 'rollout-response-item'
+                result[key] = (sources[source][0], source)
+        if include_turns:
+            completed = {identity: values[0] for identity, values in self.completed_turns.items() if len(values) == 1}
+            return (result, completed, self.labels) if self.include_labels else (result, completed)
+        return result
+
+
+def rollout_message_times(raw, thread_id, include_turns=False, include_labels=False, *, records=None):
+    """Native identities only; text and rollout positions are not clock evidence."""
+    clocks = _RolloutClocks(thread_id, include_labels=include_labels)
+    if records is None:
+        markers = (b'"task_started"', b'"response_item"', b'"item_completed"', b'"task_complete"', b'"turn_aborted"', b'"turn_context"')
+        records = _records(line for line in raw.splitlines() if any(marker in line for marker in markers))
+    for record in records:
+        clocks.observe(record)
+    return clocks.result(include_turns)
 
 
 def apply_rollout_message_times(turns, times):
@@ -905,11 +958,11 @@ class SessionStore:
         return result
 
     @staticmethod
-    def _recent_lines(path, turn_limit, end=None):
-        """Read complete turns backwards without parsing the older rollout prefix."""
+    def _recent_range(path, turn_limit, end=None):
+        """Pin the byte range covering the requested complete turns."""
         with path.open('rb') as stream:
-            stream.seek(0, 2)
-            position = stream.tell()
+            stat = os.fstat(stream.fileno())
+            position = stat.st_size
             if end is not None:
                 if not 0 <= end <= position:
                     raise ValueError('聊天历史分界点无效')
@@ -919,8 +972,7 @@ class SessionStore:
                         raise ValueError('聊天历史分界点不在记录边界')
                 position = end
             if turn_limit is None:
-                stream.seek(0)
-                return stream.read(position), True, 0
+                return (path, stat, 0, position), True, 0
             starts, offset = 0, 0
             for start, line in _reverse_matching_lines(stream, position, (b'"task_started"',), split_cr=True):
                 try:
@@ -932,8 +984,7 @@ class SessionStore:
                     if starts >= turn_limit:
                         offset = start
                         break
-            stream.seek(offset)
-            return stream.read(position - offset), offset == 0, starts
+            return (path, stat, offset, position), offset == 0, starts
 
     @staticmethod
     def _segment_header(path):
@@ -951,8 +1002,8 @@ class SessionStore:
         # Only the parent's records before the recorded byte boundary survive.
         parts, seen, end = [], set(), None
         while True:
-            raw, complete, starts = self._recent_lines(path, limit, end)
-            parts.append(raw)
+            segment, complete, starts = self._recent_range(path, limit, end)
+            parts.append(segment)
             if not complete:
                 break
             header = self._segment_header(path)
@@ -978,7 +1029,8 @@ class SessionStore:
             if path is None:
                 complete = False
                 break
-        return b''.join(reversed(parts)), complete
+        parts.reverse()
+        return parts, complete
 
     def _parent_rollout(self, thread_id, parent):
         # history_base identifies a physical segment. A fork may retain its
@@ -1149,14 +1201,9 @@ class SessionStore:
         path = Path(name)
         if not self._rollout_in_home(path) or path.resolve(strict=True) != path:
             raise ValueError('会话记录路径不在 Codex 数据目录中')
-        def verify(stream):
-            stamp = os.fstat(stream.fileno())
-            if ((stamp.st_dev, stamp.st_ino) != (dev, ino) or stamp.st_size < size
-                    or stamp.st_size == size and stamp.st_mtime_ns != modified):
-                raise ValueError('聊天记录已改写，请重新准备传输')
         records = []
         with path.open('rb') as stream:
-            verify(stream)
+            _verify_history_segment(stream, dev, ino, size, modified, error='聊天记录已改写，请重新准备传输')
             stream.seek(offset)
             while stream.tell() < end:
                 position = stream.tell()
@@ -1172,7 +1219,7 @@ class SessionStore:
                         break
                 if record.get('type') in ('event_msg', 'turn_context', 'response_item'):
                     records.append(record)
-            verify(stream)
+            _verify_history_segment(stream, dev, ino, size, modified, error='聊天记录已改写，请重新准备传输')
             next_offset = stream.tell()
         return {'state': self._decode_history(thread_id, meta, records, next_offset == end, join_text=join_text),
                 'next': next_offset}
@@ -1453,16 +1500,14 @@ class SessionStore:
             if meta.get('model'):
                 result['latestModel'] = meta['model']
             return result
-        raw, complete = self._history_tail(resolved, thread_id, turn_limit)
-        cacheable = len(raw) <= 4 * 1024 * 1024
-        lines = raw.splitlines()
-        del raw
-        result = self._decode_history(thread_id, meta, _records(lines), complete, clock_records=_records(lines))
+        segments, complete = self._history_tail(resolved, thread_id, turn_limit)
+        cacheable = sum(end - start for _, _, start, end in segments) <= 4 * 1024 * 1024
+        result = self._decode_history(thread_id, meta, _records(_history_lines(segments)), complete)
         stored = self._cache_history(cache_key, result if cacheable else None)
         return copy.deepcopy(result) if stored else result
 
     @staticmethod
-    def _decode_history(thread_id, meta, records, complete, clock_records=None, join_text=None):
+    def _decode_history(thread_id, meta, records, complete, join_text=None):
         items, turns, current = [], [], None
         positions = {}
         completed = set()
@@ -1486,7 +1531,9 @@ class SessionStore:
         persisted_user_ids = []
         token_usage = None
         saved_citations = {}
+        clocks = _RolloutClocks(thread_id)
         for record in records:
+            clocks.observe(record)
             payload = record.get("payload", {})
             if record.get("type") == "event_msg" and payload.get("type") == "task_started":
                 current = {"turnId": payload.get("turn_id"), "status": "inProgress", "items": [],
@@ -1608,8 +1655,7 @@ class SessionStore:
                     key = (turn.get('turnId'), item.get('id'))
                     if item.get('type') == 'agentMessage' and not item.get('_syntheticId') and key in saved_citations:
                         item.setdefault('memoryCitation', saved_citations[key])
-        apply_rollout_message_times(turns, rollout_message_times(
-            b'', thread_id, records=records if clock_records is None else clock_records))
+        apply_rollout_message_times(turns, clocks.result())
         # Rollout parsing already visited these records. Retain the native patch
         # projection once so a later bounded item window need not reopen bodies.
         for turn in turns:
