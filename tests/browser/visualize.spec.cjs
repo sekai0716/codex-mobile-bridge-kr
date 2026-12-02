@@ -39,6 +39,78 @@ async function setup(page, context, baseURL, {source=fragment, text=marker, fail
 }
 
 const frame = page => page.frameLocator('.visualize-stage iframe');
+const design = `<div class="viz-carousel" aria-label="목록 시안">
+  <section id="flat" data-variant="소분류" aria-label="소분류 옵션"><output></output></section>
+  <section id="tree" data-variant="중분류" aria-label="중분류 옵션" hidden><output></output></section>
+</div>
+<script>
+const flat = {counts:true, spacing:66, color:'#abc', density:'normal'}, tree = {counts:false};
+const flatPanel = document.getElementById('flat'), treePanel = document.getElementById('tree');
+function showFlat(){flatPanel.querySelector('output').textContent=Object.values(flat).join(' ')}
+function showTree(){treePanel.querySelector('output').textContent=String(tree.counts)}
+showFlat();showTree();
+new Tweak({container:flatPanel,onChange:showFlat})
+  .addToggle(flat,'counts',{label:'거래 건수'})
+  .addSlider(flat,'spacing',{label:'행 간격', min:58, max:78, step:2, unit:'px'})
+  .addColorPicker(flat,'color',{label:'글자색'})
+  .addSelect(flat,'density',{label:'밀도',options:[{value:'normal',label:'보통'},'compact']});
+new Tweak({container:treePanel,onChange:showTree}).addToggle(tree,'counts',{label:'중분류 거래 건수'});
+</script>`;
+
+test('design variants keep controls and local edits when switching, resetting or opening fullscreen', async ({page,context,baseURL})=>{
+  const requests=await setup(page,context,baseURL,{source:design});
+  const preview=frame(page), panel=preview.locator('.bridge-viz-design-panel');
+  await expect(preview.getByText('1 / 2',{exact:true})).toBeVisible();
+  await expect(preview.locator('#flat')).toBeVisible();
+  await expect(preview.locator('#tree')).toBeHidden();
+  await panel.getByText('디자인 제어',{exact:true}).click();
+  await preview.getByRole('checkbox',{name:'거래 건수',exact:true}).uncheck();
+  await preview.getByRole('slider',{name:'행 간격'}).fill('74');
+  await preview.getByLabel('글자색').fill('#cc3355');
+  await preview.getByRole('combobox',{name:'밀도',exact:true}).selectOption('compact');
+  await expect(preview.locator('#flat output')).toHaveText('false 74 #cc3355 compact');
+  await expect(panel.getByText('74 px',{exact:true})).toBeVisible();
+
+  await preview.getByRole('button',{name:'다음 시안'}).click();
+  await expect(preview.getByText('2 / 2',{exact:true})).toBeVisible();
+  await expect(preview.locator('#tree')).toBeVisible();
+  await expect(preview.getByRole('slider',{name:'행 간격'})).toHaveCount(0);
+  const treeCount=preview.getByRole('checkbox',{name:'중분류 거래 건수'});
+  await treeCount.check();
+  await preview.getByRole('combobox',{name:'목록 시안'}).selectOption({label:'소분류'});
+  await expect(preview.locator('#flat output')).toHaveText('false 74 #cc3355 compact');
+  await page.getByRole('button',{name:'전체 화면'}).click();
+  await expect(preview.locator('#flat output')).toHaveText('false 74 #cc3355 compact');
+  await page.locator('.visualize-dialog').getByRole('button',{name:'닫기',exact:true}).click();
+  await panel.getByRole('button',{name:'제어값 초기화'}).click();
+  await expect(preview.locator('#flat output')).toHaveText('true 66 #abc normal');
+  await preview.getByRole('button',{name:'다음 시안'}).click();
+  await expect(treeCount).toBeChecked();
+  expect(await preview.locator('body').evaluate(node=>node.scrollWidth<=innerWidth)).toBe(true);
+  expect(requests.writes).toEqual([]);
+});
+
+test('design feedback follows the app language and previews a draft before touching the composer', async ({page,context,baseURL})=>{
+  const requests=await setup(page,context,baseURL,{source:design});
+  const preview=frame(page), panel=preview.locator('.bridge-viz-design-panel');
+  await panel.getByText('디자인 제어',{exact:true}).click();
+  await preview.getByRole('slider',{name:'행 간격'}).fill('70');
+  await page.evaluate(()=>BridgeI18n.setLanguage('en'));
+  await expect(panel.getByText('Design controls',{exact:true})).toBeVisible();
+  await expect(preview.getByRole('button',{name:'Next design'})).toBeVisible();
+  await page.evaluate(()=>BridgeI18n.setLanguage('zh'));
+  await expect(panel.getByText('设计控件',{exact:true})).toBeVisible();
+  await page.evaluate(()=>BridgeI18n.setLanguage('ko'));
+  const note=preview.getByRole('textbox',{name:'바꾸고 싶은 점을 적어 주세요…'});
+  await note.fill('목록을 간결하게 정리해 주세요.');
+  await panel.getByRole('button',{name:'변경 요청 확인'}).click();
+  await expect(page.locator('.visualize-followup')).toContainText('행 간격 = 70 px');
+  expect(await page.evaluate(()=>visualizePrompt)).toEqual([]);
+  await page.getByRole('button',{name:'메시지에 추가'}).click();
+  expect(await page.evaluate(()=>visualizePrompt)).toEqual(['목록을 간결하게 정리해 주세요.\n\n소분류 옵션\n행 간격 = 70 px']);
+  expect(requests.writes).toEqual([]);
+});
+
 test('visualize restores saved parameters after reopening the page', async ({page,context,baseURL}) => {
   await setup(page,context,baseURL);
   await frame(page).locator('#amount').fill('7');

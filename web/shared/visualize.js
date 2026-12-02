@@ -4,6 +4,11 @@
   const t = value => typeof BridgeI18n === 'undefined' ? value : BridgeI18n.t(value);
   const active = new Map();
   const theme = () => document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light';
+  const labels = () => ({
+    controls:t('Design controls'), reset:t('Reset controls'), pick:t('Select design'),
+    previous:t('Previous design'), next:t('Next design'),
+    feedback:t('Describe a change…'), review:t('Review change request'),
+  });
   function read(source, offset = 0) {
     if (!source.startsWith(marker, offset)) return null;
     const relativeEnd = source.slice(offset, offset + 8192).indexOf(endMarker, marker.length);
@@ -111,7 +116,8 @@
       if (disposed || !frame || event.source !== frame.contentWindow || event.origin !== 'null') return;
       if (data?.type === 'bridge-visualize-ready' && typeof data.instance === 'string' && /^[a-f0-9]{32}$/.test(data.instance) && data.instance !== instance) {
         instance = data.instance;
-        post({type:'bridge-visualize-content', text:source, theme:theme(), state:saved(stateKey)}); return;
+        post({type:'bridge-visualize-content', text:source, theme:theme(), state:saved(stateKey),
+          labels:labels(), canCompose:context.canCompose()}); return;
       }
       if (!instance || data?.instance !== instance || !card.isConnected || context.signal?.aborted) return;
       if (data.type === 'bridge-visualize-mounted') { clearTimeout(timer); status.textContent = ''; full.disabled = false; }
@@ -149,7 +155,8 @@
     if (context) observer.observe(card);
     else { status.textContent = t('이 채팅에서는 시각화를 사용할 수 없습니다.'); retry.hidden = true; }
     window.addEventListener('message', receive); context?.signal?.addEventListener('abort', dispose, {once:true});
-    active.set(card, {dispose, updateTheme:() => post({type:'bridge-visualize-theme', theme:theme()})});
+    active.set(card, {dispose, updateTheme:() => post({type:'bridge-visualize-theme', theme:theme()}),
+      updateLanguage:() => post({type:'bridge-visualize-labels', labels:labels()})});
     return card;
   }
   new MutationObserver(() => {
@@ -157,6 +164,7 @@
   }).observe(document.documentElement, {childList:true, subtree:true});
   new MutationObserver(() => { for (const controller of active.values()) controller.updateTheme(); })
     .observe(document.documentElement, {attributes:true, attributeFilter:['data-theme']});
+  document.addEventListener('bridge-language', () => { for (const controller of active.values()) controller.updateLanguage(); });
   window.BridgeVisualize = {read, create, install(markdown) {
     markdown.block.ruler.before('paragraph', 'visualize', (state, startLine, endLine, silent) => {
       const offset = state.bMarks[startLine] + state.tShift[startLine], value = read(state.src, offset);
