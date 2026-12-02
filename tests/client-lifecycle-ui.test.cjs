@@ -47,7 +47,7 @@ test('a real close dialog presents three distinct choices and defaults focus to 
  for(const expected of [false,true,null]){
   const ui=fixture(),result=ui.choose({id:'deepseek',name:'DSH'}),dialog=ui.dialog();
   const buttons=dialog.children.at(-1).children;assert.equal(dialog.tag,'dialog');assert.equal(dialog.open,true);assert.equal(buttons.length,3);
-  assert.match(buttons[0].textContent,/전화 액세스만 비활성화.*데스크톱 앱과 현재 작업을 계속 실행/);assert.match(buttons[1].textContent,/정상적으로 데스크톱 앱 종료.*모든 작업이 완료되고 대기 중인 승인이 없는 경우에만/);assert.equal(buttons[2].textContent,'취소');
+  assert.match(buttons[0].textContent,/모바일 연결만 끄기.*데스크톱 앱과 현재 작업을 계속 실행하세요\./);assert.match(buttons[1].textContent,/정상적으로 데스크톱 앱 종료.*모든 작업이 완료되고 대기 중인 승인이 없는 경우에만/);assert.equal(buttons[2].textContent,'취소');
   assert.equal(ui.document.activeElement,buttons[2]);assert.equal(dialog.attributes['aria-labelledby'],dialog.children[0].id);
   buttons[expected===null?2:expected?1:0].onclick();assert.equal(await result,expected);assert.equal(ui.document.body.children.length,0);
  }
@@ -55,7 +55,7 @@ test('a real close dialog presents three distinct choices and defaults focus to 
 test('manual DSH binding only offers disabling access and cancellation',async()=>{
  const ui=fixture(),pending=ui.choose({id:'deepseek',name:'DSH',bindingMode:'manual',canForceQuit:false});
  const buttons=ui.dialog().children.at(-1).children;
- assert.equal(buttons.length,2);assert.match(buttons[0].textContent,/전화 액세스만 비활성화/);
+ assert.equal(buttons.length,2);assert.match(buttons[0].textContent,/모바일 연결만 끄기/);
  assert.equal(ui.document.activeElement,buttons[1]);buttons[0].onclick();assert.equal(await pending,false);
 });
 

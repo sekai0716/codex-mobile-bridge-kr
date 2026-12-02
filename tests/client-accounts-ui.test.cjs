@@ -128,7 +128,9 @@ test('ZCode API applied state is distinct from official login and selecting a mo
   ui.panel.accept(value);assert.match(ui.text(),/구성됨/);assert.match(ui.text(),/적용되지 않음/);assert.match(ui.text(),/설정 적용/);
   const applied=ui.panel.rows.children.find(card=>card.accountRowId==='applied');assert.equal(applied.children[0].children[0].children[0].children[1].textContent,'구성됨');
   ui.setHandler(async()=>value);await ui.panel.choose(row('draft','api'));
-  assert.equal(ui.calls.length,1);assert.equal(ui.calls[0].action,'switch');assert.match(ui.prompts[0],/이 저장된 구성을 적용하기 전에 전화 액세스를 비활성화하고 원래 앱을 정상적으로 종료하십시오\. API 구성은 공식 로그인을 유지합니다\. 다시 시작한 후 채팅에서 해당 모델을 선택하십시오\. 구성을 적용하시겠습니까\?/);assert.match(ui.prompts[0],/이 저장된 구성을 적용하기 전에 전화 액세스를 비활성화하고 원래 앱을 정상적으로 종료하십시오\. API 구성은 공식 로그인을 유지합니다\. 다시 시작한 후 채팅에서 해당 모델을 선택하십시오\. 구성을 적용하시겠습니까\?/);assert.doesNotMatch(ui.prompts[0],/스위치가 다시 시작됩니다/);
+  assert.equal(ui.calls.length,1);assert.equal(ui.calls[0].action,'switch');
+  assert.deepEqual(ui.prompts,['저장한 연결 설정을 적용하려면 모바일 연결을 끄고 ZCode 앱을 정상 종료하세요. API 설정을 적용해도 공식 계정 로그인은 유지됩니다. 앱을 다시 시작한 뒤 채팅에서 해당 모델을 선택하세요. 설정을 적용할까요?']);
+  assert.doesNotMatch(ui.prompts[0],/스위치가 다시 시작됩니다/);
 });
 test('manual DSH account state hides editing and restores official controls after unbinding',()=>{
  const ui=fixture({desktop:true});ui.panel.openEditor({api:{}});

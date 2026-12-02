@@ -656,7 +656,7 @@ test('independent client removal confirms scope and does not quit or erase nativ
   const ui=fixture(),id=family+':'+'b'.repeat(32),client={id,family,kind:family==='codex'?'codex-local':'desktop-profile',name:'Independent',enabled:true,configured:true};ui.panel.clients=[client];
   ui.setHandler(async body=>body.action==='clients'?{clients:[]}:{removed:id});
   await ui.panel.manageClient(client);const control=ui.panel.removalControls.get(id);assert.ok(control);const remove=control.querySelector('button');
-  await remove.onclick();assert.equal(ui.calls.length,0);assert.match(ui.errors.at(-1),/구성을 제거하기 전에 이 클라이언트에 대한 모바일 액세스를 비활성화하십시오\./);
+  await remove.onclick();assert.equal(ui.calls.length,0);assert.equal(ui.errors.at(-1),'이 앱의 모바일 연결을 끈 뒤 설정을 삭제하세요.');
   client.enabled=false;ui.confirm(false);await remove.onclick();assert.equal(ui.calls.length,0);assert.match(ui.prompts.at(-1),/이 클라이언트 구성을 삭제하시겠습니까\? 해당 애플리케이션, 계정, 채팅 및 구성 파일은 보존됩니다\./);
   ui.confirm(true);await remove.onclick();assert.deepEqual(JSON.parse(JSON.stringify(ui.calls[0])),{action:'client-profiles',operation:'remove',family,entry:id,confirmed:true});
   assert.equal(ui.panel.removalControls.has(id),false);assert.equal(ui.selected.at(-1),null);assert.ok(!ui.calls.some(row=>['stop','quit','initialize'].includes(row.action)));
