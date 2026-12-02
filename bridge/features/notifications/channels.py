@@ -1010,13 +1010,21 @@ class Notifications:
             if message.get('type') != 'agentMessage' and message.get('role') != 'assistant':
                 continue
             text = message.get('text') or message.get('content')
-            if isinstance(text, str) and text.strip():
-                text = ' '.join(text.split())
-                return text[:280] + ('…' if len(text) > 280 else '')
+            if isinstance(text, str):
+                words = []
+                length = 0
+                for match in re.finditer(r'\S{1,281}', text):
+                    word = match.group()
+                    length += len(word) + bool(words)
+                    words.append(word)
+                    if length > 280:
+                        return ' '.join(words)[:280] + '…'
+                if words:
+                    return ' '.join(words)
         return ''
 
     def _dispatch(self, config, row, title, channel, target, keys, completed, *, answer_previews=None):
-        if completed is True and config.get('includeAnswer') and answer_previews:
+        if keys and completed is True and config.get('includeAnswer') and answer_previews:
             row = {**row, '_answerPreviews': {
                 self._delivery_key(row, turn_id, completion=True, target=target): preview
                 for turn_id, preview in answer_previews.items() if preview}}
@@ -1290,7 +1298,10 @@ class Notifications:
 
     def _scan_desktops(self, config, targets):
         manager = self.desktop_sessions
-        if not targets or manager is None or time.monotonic() < self.desktop_poll_at:
+        if not targets or manager is None:
+            self.desktop_details.clear()
+            return False
+        if time.monotonic() < self.desktop_poll_at:
             return False
         self.desktop_poll_at = time.monotonic() + 10
         with self.lock:
@@ -1299,6 +1310,9 @@ class Notifications:
         listed = time.monotonic()
         rows = manager.notification_rows()
         logging.debug('notification stage=desktop-list work_ms=%.1f count=%d', (time.monotonic() - listed) * 1000, len(rows))
+        listed_keys = {(row['host'], row['id']) for row in rows}
+        for key in self.desktop_details.keys() - listed_keys:
+            del self.desktop_details[key]
         if not rows:
             return False
         # Rotate bounded history reads so one large client's history cannot block
@@ -1310,8 +1324,10 @@ class Notifications:
         for row in rows:
             if self.closed.is_set():
                 break
+            key = (row['host'], row['id'])
             client = desktop_client(row['host'])
             if not client or not manager.enabled(client):
+                self.desktop_details.pop(key, None)
                 continue
             try:
                 selected = manager.resolve_instance(row['provider'], client) if ':' in client else manager
@@ -1319,6 +1335,7 @@ class Notifications:
                 continue
             current = self._effective(row)
             if not (current['notifyOnRequest'] or current['notifyOnCompletion']):
+                self.desktop_details.pop(key, None)
                 continue
             title = row.get('title') or '채팅'
             requests = [r for r in row.get('requests', []) if isinstance(r, dict) and r.get('id')]
@@ -1327,8 +1344,8 @@ class Notifications:
             for channel, target in targets.items():
                 keys = [self._delivery_key(row, r['id'], target=target) for r in requests]
                 changed = self._dispatch(config, row, title, channel, target, keys, False) or changed
-            key = (row['host'], row['id'])
-            signature = (row.get('updatedAt'), row.get('status'), row.get('error'))
+            include_answer = bool(config.get('includeAnswer'))
+            signature = (row.get('updatedAt'), row.get('status'), row.get('error'), include_answer)
             cached = self.desktop_details.get(key)
             if cached is None or cached[0] != signature or row.get('status') == 'active':
                 if reads >= 8:
@@ -1341,14 +1358,17 @@ class Notifications:
                                  row['provider'], (time.monotonic() - read_started) * 1000)
                     if detail.get('connected') is False or not isinstance(detail.get('turns'), list):
                         continue
-                    cached = (signature, detail['turns'])
+                    turns = [{k: turn[k] for k in ('turnId', 'status', 'sequence', 'willRetry', 'endReason') if k in turn}
+                             for turn in detail['turns']]
+                    previews = {turn['turnId']: self._answer_preview(turn) for turn in detail['turns']
+                                if turn.get('turnId')} if include_answer else {}
+                    cached = (signature, turns, previews)
                     self.desktop_details[key] = cached
                 except (OSError, ValueError):
                     continue
             for channel, target in targets.items():
                 keys = self._completion_pending({**current, 'title': title}, cached[1], target)
-                previews = {t['turnId']: self._answer_preview(t) for t in cached[1] if t.get('turnId')} if config.get('includeAnswer') else {}
-                changed = self._dispatch(config, row, title, channel, target, keys, True, answer_previews=previews) or changed
+                changed = self._dispatch(config, row, title, channel, target, keys, True, answer_previews=cached[2]) or changed
                 keys = self._attention_pending({**current, 'title': title}, cached[1], target)
                 changed = self._dispatch(config, row, title, channel, target, keys, 'attention') or changed
         return changed

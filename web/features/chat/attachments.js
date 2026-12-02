@@ -107,6 +107,7 @@ class ChatAttachments {
         ...draft,status:'failed',needsReselect:true,error:'文件尚未上传，请重新选择后上传。',
       });
     });
+    for(const row of this.rows)if(!restored.includes(row))this.releaseSource(row);
     this.rows.splice(0,this.rows.length,...restored);
     this.save(this.key,this.rows);this.render();
   }
@@ -124,7 +125,6 @@ class ChatAttachments {
     this.error='';const key=this.key,rows=this.rows;
     for(const file of files){
       const row={id:uuid(),name:file.name,size:file.size,file,status:'pending'};
-      if(typeof File!=='undefined'&&file instanceof File&&typeof URL?.createObjectURL==='function')row.objectUrl=URL.createObjectURL(file);
       rows.push(row);
     }
     this.render();this.onDraftChange?.();this.uploadPending(key,rows);
@@ -134,13 +134,20 @@ class ChatAttachments {
       if(row.status!=='pending'||!rows.includes(row))continue;
       row.status='uploading';if(this.key===key)this.render();
       try{
-        const result=await this.upload(key,row.id,row.file);Object.assign(row,result,{status:'ready'});
+        const result=await this.upload(key,row.id,row.file);
+        if(this.drafts.get(key)!==rows||!rows.includes(row))continue;
+        Object.assign(row,result,{status:'ready'});
+        // The file is only needed for retries and thumbnail generation. A surface
+        // without a server preview owns its local image URL until the row leaves.
+        const file=row.file;
+        delete row.file;
+        if(row.image&&!this.preview&&typeof File!=='undefined'&&file instanceof File&&globalThis.URL?.createObjectURL){
+          try{row.objectUrl=URL.createObjectURL(file);}catch{}
+        }
         if(row.image&&this.thumbnail){
           try{
-            const thumb=await this.thumbnail(key,row.id,row.file);
+            const thumb=await this.thumbnail(key,row.id,file);
             Object.assign(row,thumb,{thumb:thumb.mime||thumb.image||'image/webp'});
-            if(row.objectUrl&&typeof URL?.revokeObjectURL==='function')URL.revokeObjectURL(row.objectUrl);
-            delete row.objectUrl;
           }catch{}
         }
       }
@@ -152,41 +159,51 @@ class ChatAttachments {
   ids(){return this.rows.filter(r=>!r.reference).map(r=>r.id);}
   references(){return this.rows.filter(r=>r.reference).map(r=>({...r.reference}));}
   setLocked(value){this.locked=value;this.render();}
+  releaseSource(row){
+    if(row.objectUrl){URL.revokeObjectURL(row.objectUrl);delete row.objectUrl;}
+    delete row.file;
+  }
   clear(key,ids){
     const rows=this.drafts.get(key)||[];
     for(let i=rows.length-1;i>=0;i--)if(ids.includes(rows[i].id)){
-      if(rows[i].objectUrl&&typeof URL?.revokeObjectURL==='function')URL.revokeObjectURL(rows[i].objectUrl);
+      this.releaseSource(rows[i]);
       rows.splice(i,1);
     }
     if(this.drafts.get(key)===rows){this.save(key,rows);if(this.key===key)this.render();}
   }
   forget(matches){
-    for(const [key,rows] of this.drafts)if(matches(key)){for(const row of rows)if(row.objectUrl&&typeof URL?.revokeObjectURL==='function')URL.revokeObjectURL(row.objectUrl);rows.splice(0);this.drafts.delete(key);try{sessionStorage.removeItem('attachments:'+key);}catch{}}
+    for(const [key,rows] of this.drafts)if(matches(key)){for(const row of rows)this.releaseSource(row);rows.splice(0);this.drafts.delete(key);try{sessionStorage.removeItem('attachments:'+key);}catch{}}
     try{for(let i=sessionStorage.length-1;i>=0;i--){const key=sessionStorage.key(i);if(key?.startsWith('attachments:')&&matches(key.slice(12)))sessionStorage.removeItem(key);}}catch{}
     if(this.key&&matches(this.key)){this.key=null;this.rows=[];this.error='';this.render();}
   }
   reset(){
-    for(const rows of this.drafts.values())for(const row of rows)if(row.objectUrl&&typeof URL?.revokeObjectURL==='function')URL.revokeObjectURL(row.objectUrl);
+    for(const rows of this.drafts.values())for(const row of rows)this.releaseSource(row);
     this.key=null;this.rows=[];this.drafts.clear();this.error='';this.render();
   }
   async thumbnailBlob(file){
-    let width,height,source;
-    if(typeof createImageBitmap==='function'){
-      source=await createImageBitmap(file);width=source.width;height=source.height;
-    }else if(typeof Image==='function'&&typeof URL?.createObjectURL==='function'){
-      source=await new Promise((resolve,reject)=>{const image=new Image();image.onload=()=>resolve(image);image.onerror=()=>reject(new Error('사진을 디코딩할 수 없습니다.'));image.src=URL.createObjectURL(file);});
-      width=source.naturalWidth;height=source.naturalHeight;
-    }else throw Error('미리보기 이미지를 만들 수 없습니다.');
-    const scale=Math.min(1,640/Math.max(width,height)),canvas=document.createElement('canvas');
-    canvas.width=Math.max(1,Math.round(width*scale));canvas.height=Math.max(1,Math.round(height*scale));
-    const context=canvas.getContext('2d');context.drawImage(source,0,0,canvas.width,canvas.height);
-    const close=()=>{if('close' in source&&typeof source.close==='function')source.close();};
+    let width,height,source,decodeUrl;
+    const canvas=document.createElement('canvas');
+    try{
+      if(typeof createImageBitmap==='function'){
+        source=await createImageBitmap(file);width=source.width;height=source.height;
+      }else if(typeof Image==='function'&&typeof URL?.createObjectURL==='function'){
+        decodeUrl=URL.createObjectURL(file);
+        source=await new Promise((resolve,reject)=>{const image=new Image();image.onload=()=>resolve(image);image.onerror=()=>reject(new Error('사진을 디코딩할 수 없습니다.'));image.src=decodeUrl;});
+        width=source.naturalWidth;height=source.naturalHeight;
+      }else throw Error('미리보기 이미지를 만들 수 없습니다.');
+      const scale=Math.min(1,640/Math.max(width,height));
+      canvas.width=Math.max(1,Math.round(width*scale));canvas.height=Math.max(1,Math.round(height*scale));
+      canvas.getContext('2d').drawImage(source,0,0,canvas.width,canvas.height);
+    }finally{
+      source?.close?.();
+      if(decodeUrl)URL.revokeObjectURL(decodeUrl);
+    }
     const encode=type=>canvas.convertToBlob
       ?canvas.convertToBlob({type,quality:.8})
       :new Promise((resolve,reject)=>canvas.toBlob(value=>value?resolve(value):reject(new Error('미리보기 이미지를 만들 수 없습니다.')),type,.8));
     let blob=await encode('image/webp');
     if(blob.type!=='image/webp')blob=await encode('image/jpeg');
-    close();return {data:blob,width:canvas.width,height:canvas.height,mime:blob.type||'image/jpeg'};
+    return {data:blob,width:canvas.width,height:canvas.height,mime:blob.type||'image/jpeg'};
   }
   render(){
     const t=BridgeI18n.t,node=(tag,text,cls)=>{const n=document.createElement(tag);if(text)n.textContent=text;if(cls)n.className=cls;return n;};
@@ -208,7 +225,8 @@ class ChatAttachments {
         retry.onclick=()=>{if(this.locked||!this.canUpload())return;row.status='pending';this.uploadPending(this.key,this.rows);};card.append(retry);
       }
       const remove=node('button','×','attachment-remove');remove.type='button';remove.disabled=this.locked&&!globalThis.window?.OfflineChatReader?.enabled;remove.setAttribute('aria-label',t('移除附件')+' '+row.name);
-      remove.onclick=()=>{this.rows.splice(this.rows.indexOf(row),1);this.error='';this.save(this.key,this.rows);this.render();this.onDraftChange?.();};card.append(remove);this.root.append(card);
+      const key=this.key;
+      remove.onclick=()=>{this.error='';this.clear(key,[row.id]);this.onDraftChange?.();};card.append(remove);this.root.append(card);
     }
     this.root.hidden=!this.rows.length&&!this.error;this.onChange?.();
   }

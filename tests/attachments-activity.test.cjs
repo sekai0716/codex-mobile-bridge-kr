@@ -26,12 +26,12 @@ test('temporarily missing turn history does not resurrect a read completion',()=
  a.update([{id:'a',host:'local',connected:true,status:'idle',turnId:null,turnStatus:null}]);
  a.update([status('a','local','idle')]);assert.equal(a.indicator('local|a'),null);
 });
-function fixture(){
+function fixture(globals={}){
  let count=0,thumbCalls=[],upload=async(key,id,file)=>({id,name:file.name,size:file.size,image:null});
  const calls=[],saved=storage(),events=new Map();
  const node=tag=>({tag,children:[],dataset:{},append(...values){this.children.push(...values);},replaceChildren(){this.children=[];},setAttribute(){},addEventListener(type,handler){(events.get(type)||events.set(type,new Set()).get(type)).add(handler);}});
  const root=node('div'),button=node('button'),input=node('input'),paste=node('textarea'),drop=node('form');
- const ctx=vm.createContext({document:{createElement:node},sessionStorage:saved,root,button,input,paste,drop,uuid:()=>String(++count),BridgeI18n:{t:v=>v},preview:(key,id)=>key+'/preview/'+id,thumbnail:async(key,id,f)=>{thumbCalls.push([key,id,f.name]);return {id,thumb:'image/webp',thumbWidth:6,thumbHeight:6};},upload:(...args)=>{calls.push(args);return upload(...args);}});
+ const ctx=vm.createContext({document:{createElement:node},sessionStorage:saved,root,button,input,paste,drop,uuid:()=>String(++count),BridgeI18n:{t:v=>v},preview:(key,id)=>key+'/preview/'+id,thumbnail:async(key,id,f)=>{thumbCalls.push([key,id,f.name]);return {id,thumb:'image/webp',thumbWidth:6,thumbHeight:6};},upload:(...args)=>{calls.push(args);return upload(...args);},...globals});
  vm.runInContext(fs.readFileSync(path.join(__dirname,'../web/features/chat/attachments.js'),'utf8'),ctx);
  const panel=vm.runInContext('new ChatAttachments({root,button,input,upload,paste,drop,preview,thumbnail})',ctx);panel.open('local|one');
  return {panel,calls,saved,root,button,input,events,thumbCalls,setUpload:f=>upload=f};
@@ -75,6 +75,59 @@ test('removing a pending upload or logging out prevents delayed results restorin
  const id=ui.panel.ids()[0];ui.root.children[0].children.at(-1).onclick();finish({id,name:'a.txt',size:12});await tick();assert.equal(ui.panel.rows.length,0);
  ui.panel.add([file('b.txt')]);ui.panel.reset();finish({id:'2',name:'b.txt',size:12});await tick();assert.equal(ui.panel.rows.length,0);
  assert.equal(ui.saved.getItem('attachments:local|one'),'[]');
+});
+
+test('only a failed upload keeps its source for retry and a removed upload never starts a thumbnail',async()=>{
+ const {File}=require('node:buffer'),source=new File(['data'],'sample.png');
+ const ui=fixture({File,URL});ui.setUpload(async()=>{throw Error('offline');});
+ ui.panel.add([source]);await tick();
+ const row=ui.panel.rows[0];assert.equal(row.file,source);assert.equal(row.objectUrl,undefined);
+ ui.setUpload(async(key,id)=>({id,image:'image/png'}));
+ ui.root.children[0].children.find(node=>node.textContent==='重试').onclick();await tick();
+ assert.equal(row.file,undefined);assert.equal(row.objectUrl,undefined);assert.equal(row.status,'ready');
+ const thumbCount=ui.thumbCalls.length;let resolve;
+ ui.setUpload(()=>new Promise(done=>{resolve=done;}));ui.panel.add([source]);
+ const pending=ui.panel.rows[1];ui.panel.restoreDraftRows([row]);
+ assert.equal(pending.file,undefined);resolve({id:pending.id,image:'image/png'});await tick();
+ assert.equal(ui.thumbCalls.length,thumbCount);assert.equal(ui.panel.rows.length,1);
+});
+
+test('local-only image previews survive draft switching and release their URL on every removal path',async t=>{
+ const {File,resolveObjectURL}=require('node:buffer'),urls=[];
+ t.after(()=>urls.forEach(url=>URL.revokeObjectURL(url)));
+ const ui=fixture({File,URL});ui.panel.preview=null;
+ ui.setUpload(async(key,id)=>({id,image:'image/png'}));
+ for(const remove of [
+   ()=>ui.root.children[0].children.at(-1).onclick(),
+   row=>ui.panel.clear('local|one',[row.id]),
+   ()=>ui.panel.restoreDraftRows([]),
+   ()=>ui.panel.forget(()=>true),
+   ()=>ui.panel.reset(),
+ ]){
+   ui.panel.open('local|one');ui.panel.add([new File(['data'],'sample.png')]);await tick();
+   const row=ui.panel.rows[0],url=row.objectUrl;urls.push(url);
+   ui.panel.open('remote|one');assert.equal(resolveObjectURL(url).size,4);ui.panel.open('local|one');
+   ui.panel.restoreDraftRows(ui.panel.draftRows());assert.equal(ui.root.children[0].children[0].src,url);
+   remove(row);assert.equal(resolveObjectURL(url),undefined);assert.equal(row.file,undefined);
+ }
+});
+
+test('thumbnail decoding releases the input before encoding and on decode or draw failure',async()=>{
+ const {File,resolveObjectURL}=require('node:buffer'),input=new File(['data'],'sample.png');
+ let failDecode=false,url,closed=0;
+ const canvas={getContext:()=>({drawImage(){}}),convertToBlob:async({type})=>new Blob([],{type})};
+ const fallback=fixture({URL,document:{createElement:()=>canvas},Image:class {
+   naturalWidth=1280;naturalHeight=640;
+   set src(value){url=value;queueMicrotask(()=>failDecode?this.onerror():this.onload());}
+ }}).panel;
+ const thumb=await fallback.thumbnailBlob(input);
+ assert.equal(thumb.width,640);assert.equal(thumb.height,320);assert.equal(resolveObjectURL(url),undefined);
+ failDecode=true;await assert.rejects(()=>fallback.thumbnailBlob(input),/디코딩/);assert.equal(resolveObjectURL(url),undefined);
+ const bitmap=fixture({document:{createElement:()=>canvas},createImageBitmap:async()=>({width:2,height:2,close(){closed++;}})}).panel;
+ canvas.convertToBlob=async()=>{assert.equal(closed,1);throw Error('encode');};
+ await assert.rejects(()=>bitmap.thumbnailBlob(input),/encode/);
+ canvas.getContext=()=>({drawImage(){throw Error('draw');}});
+ await assert.rejects(()=>bitmap.thumbnailBlob(input),/draw/);assert.equal(closed,2);
 });
 test('invalid files and excess count reject the selection, and send lock prevents changes',async()=>{
  const ui=fixture();ui.panel.add([file('empty',0)]);assert.equal(ui.calls.length,0);

@@ -3346,20 +3346,29 @@ class Bridge:
         if not session.attach_lock.acquire(blocking=False):
             return False
         try:
-            session.watched = False
             with self.submit_lock:
                 queued = any(k.startswith(session.id + ':') and v['status'] == 'queued' for k, v in self.submissions.items())
             with session.condition:
-                if session.viewers or queued or not session.activity_only:
+                if session.notification_connecting:
+                    # A scheduled probe may still be waiting to take attach_lock.
+                    return False
+                session.watched = False
+                if (session.viewers or queued or not session.activity_only or session.runtime == 'cli'
+                        or session.connecting or session.activating):
                     return True
-                if (session.connected or session.discovering) and session.runtime != "cli":
+                if session.connected or session.discovering:
                     try:
                         self.ipc.follow(session.id, session.owner, False, host=self.native_host)
                     except IPCError:
                         pass
+                # A sidebar can keep this session alive after the passive follow
+                # ends. Release the snapshot and ignore late broadcasts from its owner.
+                session.state = None
+                session.owner = None
                 session.connected = False
                 session.discovering = False
                 session.revision = None
+                session.changed()
             return True
         finally:
             session.attach_lock.release()

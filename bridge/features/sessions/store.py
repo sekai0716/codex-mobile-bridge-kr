@@ -18,6 +18,54 @@ from pathlib import Path
 ROLLOUT_TIME_BYTES = 2 * 1024 * 1024
 
 
+def _rollout_revision(stat):
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
+def _reverse_matching_lines(stream, end, markers, *, split_cr=False):
+    """Yield (offset, line) backwards, materializing only candidate records."""
+    position = line_end = end
+    overlap = max(map(len, markers)) - 1
+    marker_pattern = re.compile(b'|'.join(re.escape(marker) for marker in markers))
+    right_prefix = b''
+    pending_match = False
+    while position:
+        size = min(position, 64 * 1024)
+        position -= size
+        stream.seek(position)
+        block = stream.read(size)
+        # Keep offsets in the original bytes, including CRLF. The history
+        # reader also accepts bare CR, like its forward splitlines parser.
+        separators = block.replace(b'\r', b'\n') if split_cr else block
+        # Search the block once. The prefix recognizes a marker split across
+        # blocks, without collecting the rest of an unrelated long record.
+        matches = [m.start() for m in marker_pattern.finditer(block + right_prefix) if m.start() < len(block)]
+        if pending_match:
+            matches.append(len(block))
+        pending_match = False
+        before = len(block) + 1
+        for index in reversed(matches):
+            if index >= before:
+                continue  # Already processed this record.
+            start = separators.rfind(b'\n', 0, index) + 1
+            before = start
+            if start == 0 and position:
+                pending_match = True
+                break
+            stop = separators.find(b'\n', index)
+            if stop < 0:
+                stop = line_end - position
+            if stop <= len(block):
+                yield position + start, block[start:stop]
+            else:
+                stream.seek(position + start)
+                yield position + start, stream.read(stop - start)
+        first_break = separators.find(b'\n')
+        if first_break >= 0:
+            line_end = position + first_break
+        right_prefix = block[:overlap]
+
+
 def chat_title_fields(title, fallback=None):
     """Keep the origin of a stored title when adding a display fallback."""
     return {'title': title or fallback, 'titleIsDefault': not bool(title)}
@@ -592,31 +640,21 @@ class SessionStore:
                     if identity in self.input_time_cache:
                         self.input_time_cache.move_to_end(identity)
                         return self.input_time_cache[identity]
-                position, pending, found, value = before.st_size, b'', False, None
-                while position and not found:
-                    length = min(position, 64 * 1024)
-                    position -= length
-                    stream.seek(position)
-                    lines = (stream.read(length) + pending).split(b'\n')
-                    pending = lines.pop(0)
-                    if not position:
-                        lines.insert(0, pending); pending = b''
-                    for line in reversed(lines):
-                        if b'"user_message"' not in line and b'"item_completed"' not in line:
-                            continue
-                        try:
-                            event = json.loads(line)
-                        except (ValueError, UnicodeError):
-                            continue
-                        payload = event.get('payload')
-                        if event.get('type') != 'event_msg' or not isinstance(payload, dict) or payload.get('thread_id', thread_id) != thread_id:
-                            continue
-                        if payload.get('type') == 'user_message':
-                            found, value = True, event.get('timestamp')
-                        elif payload.get('type') == 'item_completed' and (payload.get('item') or {}).get('type') == 'UserMessage':
-                            found, value = True, payload.get('completed_at_ms', event.get('timestamp'))
-                        if found:
-                            break
+                value = None
+                for _, line in _reverse_matching_lines(stream, before.st_size, (b'"user_message"', b'"item_completed"')):
+                    try:
+                        event = json.loads(line)
+                    except (ValueError, UnicodeError):
+                        continue
+                    payload = event.get('payload')
+                    if event.get('type') != 'event_msg' or not isinstance(payload, dict) or payload.get('thread_id', thread_id) != thread_id:
+                        continue
+                    if payload.get('type') == 'user_message':
+                        value = event.get('timestamp')
+                        break
+                    if payload.get('type') == 'item_completed' and (payload.get('item') or {}).get('type') == 'UserMessage':
+                        value = payload.get('completed_at_ms', event.get('timestamp'))
+                        break
                 after = os.fstat(stream.fileno())
                 if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
                         after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns):
@@ -883,27 +921,19 @@ class SessionStore:
             if turn_limit is None:
                 stream.seek(0)
                 return stream.read(position), True, 0
-            parts, pending, starts = [], b'', 0
-            while position:
-                size = min(position, 65536)
-                position -= size
-                stream.seek(position)
-                chunk = stream.read(size) + pending
-                lines = chunk.splitlines(keepends=True)
-                pending = lines.pop(0) if position else b''
-                for line in reversed(lines):
-                    parts.append(line)
-                    if b'"task_started"' not in line:
-                        continue
-                    try:
-                        record = json.loads(line)
-                    except ValueError:
-                        continue
-                    if record.get('type') == 'event_msg' and record.get('payload', {}).get('type') == 'task_started':
-                        starts += 1
-                        if starts >= turn_limit:
-                            return b''.join(reversed(parts)), position == 0 and len(parts) == len(lines), starts
-            return b''.join(reversed(parts)), True, starts
+            starts, offset = 0, 0
+            for start, line in _reverse_matching_lines(stream, position, (b'"task_started"',), split_cr=True):
+                try:
+                    record = json.loads(line)
+                except ValueError:
+                    continue
+                if record.get('type') == 'event_msg' and record.get('payload', {}).get('type') == 'task_started':
+                    starts += 1
+                    if starts >= turn_limit:
+                        offset = start
+                        break
+            stream.seek(offset)
+            return stream.read(position - offset), offset == 0, starts
 
     @staticmethod
     def _segment_header(path):
@@ -1322,7 +1352,7 @@ class SessionStore:
         def result(data):
             return data if include_usage else data[:3] if include_labels else data[:2] if include_turns else data[0]
 
-        key = ('message-times', thread_id, str(rollout), stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns)
+        key = (rollout, _rollout_revision(stat), thread_id, 'message-times')
         with self.history_lock:
             if key in self.history_cache:
                 self.history_cache.move_to_end(key)
@@ -1330,11 +1360,28 @@ class SessionStore:
         raw = _rollout_metadata_tail(rollout, stat.st_size)
         usage = _last_recorded_usage(raw, thread_id)
         times = (*rollout_message_times(raw, thread_id, True, True), usage)
+        self._cache_history(key, times)
+        return result(times)
+
+    def _cache_history(self, key, value):
+        path, revision, _, _ = key
         with self.history_lock:
-            self.history_cache[key] = times
+            # A slower reader of the previous revision can finish after the
+            # current one. Only the current reader may replace cached windows.
+            try:
+                if _rollout_revision(path.stat()) != revision:
+                    return False
+            except OSError:
+                return False
+            for old in list(self.history_cache):
+                if old[0] == path and old[1] != revision:
+                    del self.history_cache[old]
+            if value is None:
+                return False
+            self.history_cache[key] = value
             while len(self.history_cache) > 8:
                 self.history_cache.popitem(last=False)
-        return result(times)
+            return True
 
     @staticmethod
     def _agent_source(meta):
@@ -1394,26 +1441,25 @@ class SessionStore:
         if not self._rollout_in_home(resolved):
             raise ValueError("세션 레코드 경로가 다음 위치에 없습니다. Codex 데이터 디렉토리에")
         stat = resolved.stat()
-        cache_key = (str(resolved), stat.st_ino, stat.st_size, stat.st_mtime_ns, turn_limit)
+        cache_key = (resolved, _rollout_revision(stat), thread_id, turn_limit)
         with self.history_lock:
             cached = self.history_cache.get(cache_key)
             if cached is not None:
                 self.history_cache.move_to_end(cache_key)
-                result = copy.deepcopy(cached)
-                result.update(chat_title_fields(meta.get('name') or meta.get('title')), cwd=meta['cwd'])
-                result['modelProvider'] = meta.get('model_provider')
-                if meta.get('model'):
-                    result['latestModel'] = meta['model']
-                return result
+        if cached is not None:
+            result = copy.deepcopy(cached)
+            result.update(chat_title_fields(meta.get('name') or meta.get('title')), cwd=meta['cwd'])
+            result['modelProvider'] = meta.get('model_provider')
+            if meta.get('model'):
+                result['latestModel'] = meta['model']
+            return result
         raw, complete = self._history_tail(resolved, thread_id, turn_limit)
+        cacheable = len(raw) <= 4 * 1024 * 1024
         lines = raw.splitlines()
+        del raw
         result = self._decode_history(thread_id, meta, _records(lines), complete, clock_records=_records(lines))
-        with self.history_lock:
-            if len(raw) <= 4 * 1024 * 1024:
-                self.history_cache[cache_key] = result
-            while len(self.history_cache) > 8:
-                self.history_cache.popitem(last=False)
-        return copy.deepcopy(result)
+        stored = self._cache_history(cache_key, result if cacheable else None)
+        return copy.deepcopy(result) if stored else result
 
     @staticmethod
     def _decode_history(thread_id, meta, records, complete, clock_records=None, join_text=None):

@@ -72,6 +72,10 @@ class HistoryControlTests(unittest.TestCase):
             {'id': str(i), 'type': 'agentMessage', 'text': 'row ' + str(i), 'timestamp': 1700000000 + i} for i in range(10000)]}]
         state['requests'] = [{'id': 9, 'method': 'item/commandExecution/requestApproval', 'params': {'command': 'pwd'}}]
         session = self.bridge.session(THREAD)
+        # Large snapshots can arrive after the initial follow returns. Measure
+        # projection work only once the fixture has delivered its live history.
+        with session.condition:
+            self.assertTrue(session.condition.wait_for(lambda: session.connected, timeout=10))
         with patch.object(model, 'normalize_item', wraps=model.normalize_item) as normalize:
             first = self.bridge.timeline_read(THREAD)
             self.assertLessEqual(normalize.call_count, 40)

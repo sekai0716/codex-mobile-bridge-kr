@@ -1,6 +1,7 @@
 """Desktop notices reuse delivery boundaries without sending external messages."""
 import tempfile
 import unittest
+import weakref
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -88,6 +89,47 @@ class DesktopNotificationTests(unittest.TestCase):
         self.desktop.call.reset_mock()
         self.scan()
         self.desktop.call.assert_not_called()
+
+    def test_cache_releases_message_bodies_and_disappeared_chats(self):
+        class Message(dict):
+            pass
+
+        message = Message(role='assistant', text='private body ' * 1000)
+        reference = weakref.ref(message)
+        self.turns['claude'][0]['messages'] = [message]
+        del message
+        self.scan()
+        self.turns['claude'][0].pop('messages')
+        self.assertIsNone(reference())
+
+        self.rows.pop(0)
+        self.scan()
+        self.assertEqual(set(self.manager.desktop_details), {('desktop:deepseek', 'same-native-id')})
+        self.rows.clear()
+        self.scan()
+        self.assertFalse(self.manager.desktop_details)
+
+    def test_cached_desktop_turns_keep_preview_and_failure_boundaries(self):
+        self.scan()
+        save_settings(self.root, {'includeAnswer': True})
+        self.turns['claude'].append({'turnId': 'c', 'status': 'completed', 'sequence': 2,
+                                    'messages': [{'role': 'assistant', 'text': '  안녕\t세상  '}]})
+        self.turns['deepseek'].append({'turnId': 'd', 'status': 'failed', 'endReason': 'interrupted'})
+        for row in self.rows:
+            row['updatedAt'] += 1
+        events = self.scan()
+        self.assertEqual([event['kind'] for event in events], ['completion'])
+        self.assertIn('안녕 세상', events[0]['body'])
+        self.assertEqual(events, self.scan())
+
+    def test_preview_truncates_normalized_unicode_at_280_characters(self):
+        for text in ('\t\n', '한' * 280, '한' * 281, '한' * 279 + '\t\n 가',
+                     'a\u00a0' * 2000, ' ' * 4000 + '가나다'):
+            with self.subTest(length=len(text)):
+                normalized = ' '.join(text.split())
+                turn = {'status': 'completed', 'messages': [{'role': 'assistant', 'text': text}]}
+                self.assertEqual(self.manager._answer_preview(turn),
+                                 normalized[:280] + ('…' if len(normalized) > 280 else ''))
 
     def test_history_read_budget_does_not_delay_permissions(self):
         self.rows[:] = [{**self.rows[0], 'id': str(i), 'requests': [{'id': 'ask'}]} for i in range(20)]

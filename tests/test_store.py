@@ -29,7 +29,8 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(self.store.list(exclude_sources=('ide',), limit=1)[0]['id'], 'ordinary-fork')
         self.assertTrue(next(row for row in rows if row['id'] == 'orphan')['orphanedSideChat'])
         self.assertEqual({row['id'] for row in self.store.attached_children('test')}, {'side', 'archived-side'})
-        self.assertEqual(self.store.attached_parent('side'), {'id': 'test', 'available': True, 'title': 'Saved chat'})
+        self.assertEqual(self.store.attached_parent('side'),
+                         {'id': 'test', 'available': True, 'title': 'Saved chat', 'titleIsDefault': False})
         self.assertEqual(self.store.attached_parent('orphan'), {'id': 'missing', 'available': False})
         self.assertIsNone(self.store.attached_parent('ordinary-fork'))
         self.assertEqual(SessionStore(self.root, source='desktop').attached_parent('other-parent-side'),
@@ -315,6 +316,21 @@ class RecentHistoryTests(unittest.TestCase):
             self.assertEqual(tail['turns'], full['turns'][-limit:])
             self.assertEqual(tail['turnsPagination']['hasLoadedOldest'], limit >= 120)
 
+    def test_reverse_search_matches_split_marker_and_returns_exact_original_bytes(self):
+        previous = b'{"type":"event_msg","payload":{"type":"task_started","turn_id":"old"}}'
+        current = previous.replace(b'"old"', b'"new"')
+        for separator in (b'\n', b'\r\n', b'\r'):
+            with self.subTest(separator=separator):
+                prefix = previous + separator
+                body = prefix + current + separator + b'{"nested":{"type":"task_started"},"data":"'
+                # The real marker straddles a backward 64 KiB block boundary.
+                boundary = len(prefix) + current.index(b'"task_started"') + 4
+                total = boundary + 3 * 65536
+                raw = body + b'x' * (total - len(body) - 2) + b'"}'
+                self.path.write_bytes(raw)
+                self.assertEqual(self.store._recent_lines(self.path, 1), (raw[len(prefix):], False, 1))
+                self.assertEqual(self.store._recent_lines(self.path, 2), (raw, True, 2))
+
     def test_turn_context_labels_do_not_follow_later_thread_settings_or_cache(self):
         import json
         records=[]
@@ -355,6 +371,42 @@ class RecentHistoryTests(unittest.TestCase):
         state['turns'][0]['items'][1]['text']=f'![preview]({image})'
         files=artifact_paths(state,self.home)
         self.assertIn(str(image),{item['reference'] for item in files.values()})
+
+    def test_slow_history_reader_cannot_restore_obsolete_cached_windows(self):
+        old_turn = b'{"type":"event_msg","payload":{"type":"task_started","turn_id":"old"}}\n'
+        new_turn = old_turn.replace(b'"old"', b'"new"')
+        self.path.write_bytes(old_turn)
+        self.store.history('fixture', 2)
+        self.store._indexed_message_times('fixture', self.path, self.path.stat())
+        self.assertEqual(len(self.store.history_cache), 2)
+        read_tail = self.store._history_tail
+
+        def append_during_read(path, thread_id, limit):
+            old_tail = read_tail(path, thread_id, limit)
+            with path.open('ab') as stream:
+                stream.write(new_turn)
+            with patch.object(self.store, '_history_tail', read_tail):
+                self.store.history(thread_id, 1)
+            return old_tail
+
+        with patch.object(self.store, '_history_tail', append_during_read):
+            earlier = self.store.history('fixture', 1)
+        self.assertEqual(earlier['turns'][0]['turnId'], 'old')
+        self.assertEqual(len(self.store.history_cache), 1)
+        with patch.object(self.store, '_history_tail', side_effect=AssertionError('new revision lost')):
+            self.assertEqual(self.store.history('fixture', 1)['turns'][0]['turnId'], 'new')
+
+    def test_oversized_uncached_result_belongs_to_reader(self):
+        start = b'{"type":"event_msg","payload":{"type":"task_started","turn_id":"t"}}\n'
+        self.path.write_bytes(start)
+        self.store.history('fixture')
+        with self.path.open('ab') as stream:
+            stream.write(b' ' * (4 * 1024 * 1024) + b'{}\n')
+        with patch('bridge.features.sessions.store.copy.deepcopy', side_effect=AssertionError('copied uncached result')):
+            first = self.store.history('fixture')
+            first['turns'].clear()
+            self.assertEqual(self.store.history('fixture')['turns'][0]['turnId'], 't')
+        self.assertFalse(self.store.history_cache)
 
     def test_cache_does_not_share_mutations_and_invalidates_after_append(self):
         import json

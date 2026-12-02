@@ -177,16 +177,48 @@ class DiscoveryTests(unittest.TestCase):
 
     def test_release_only_notification_subscription_preserves_phone_reader(self):
         session = self.bridge.notification_session(support.THREAD)
-        until = time.monotonic()+2
-        while not session.connected and time.monotonic()<until:time.sleep(.01)
-        self.assertTrue(session.connected)
+        with session.condition:
+            self.assertTrue(session.condition.wait_for(lambda: session.connected and not session.notification_connecting, 2))
+            owner, snapshot = session.owner, session.state
         session.viewers = 1
-        self.bridge.release_notification_session(session)
+        self.assertTrue(self.bridge.release_notification_session(session))
         self.assertTrue(session.connected)
+        self.assertIs(session.state, snapshot)
         session.viewers = 0
-        self.bridge.release_notification_session(session)
+        self.assertTrue(self.bridge.release_notification_session(session))
         self.assertFalse(session.connected)
         self.assertFalse(session.watched)
+        self.assertIsNone(session.state)
+        self.assertIsNone(session.owner)
+        self.bridge._event({'method': 'thread-stream-state-changed', 'version': 11, 'sourceClientId': owner,
+                            'params': {'hostId': self.bridge.native_host, 'conversationId': session.id,
+                                       'change': {'type': 'snapshot', 'revision': 10, 'conversationState': snapshot}}})
+        self.assertIsNone(session.state)
+        # After the ordinary probe interval, accept a fresh owner snapshot again.
+        session.retry_at = 0
+        self.assertIs(self.bridge.notification_session(support.THREAD), session)
+        with session.condition:
+            self.assertTrue(session.condition.wait_for(lambda: session.connected, 2))
+        self.assertEqual(session.owner, owner)
+        self.assertEqual(session.state, snapshot)
+
+    def test_release_keeps_user_owned_and_inflight_sessions(self):
+        for case in ('queued', 'opened', 'connecting', 'activating', 'cli', 'probe'):
+            with self.subTest(case=case):
+                session = LiveSession(support.THREAD)
+                session.activity_only = case != 'opened'
+                session.watched = session.connected = True
+                session.connecting, session.activating = case == 'connecting', case == 'activating'
+                session.notification_connecting = case == 'probe'
+                session.runtime = 'cli' if case == 'cli' else 'desktop'
+                session.state = {'id': session.id, 'turns': []}
+                pending = {session.id + ':pending': {'status': 'queued'}} if case == 'queued' else {}
+                with patch.dict(self.bridge.submissions, pending, clear=True), patch.object(self.bridge.ipc, 'follow') as follow:
+                    self.assertEqual(self.bridge.release_notification_session(session), case != 'probe')
+                self.assertTrue(session.connected)
+                self.assertIsNotNone(session.state)
+                self.assertEqual(session.watched, case == 'probe')
+                follow.assert_not_called()
 
     def test_slow_cli_observation_does_not_hold_the_notification_scanner(self):
         entered, release, returned = threading.Event(), threading.Event(), threading.Event()
