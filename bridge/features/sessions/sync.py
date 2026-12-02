@@ -162,7 +162,7 @@ def _conditional(index, rows, version, known=None, ifVersion=None):
             **({'reusedBytes': reused_bytes} if reused_bytes else {})}
 
 
-def page(timeline, mode, *, known=None, ifVersion=None, omitTurn=(), indexOnly=False, heldText=(), **options):
+def page(timeline, mode, *, known=None, ifVersion=None, omitTurn=(), indexOnly=False, heldText=(), queue_revision=None, **options):
     if mode == 'range':
         options.setdefault('limit', 100)
     selected, before, has_more, complete = select_page(timeline, mode, **options)
@@ -186,7 +186,7 @@ def page(timeline, mode, *, known=None, ifVersion=None, omitTurn=(), indexOnly=F
             row['originalQuestion'] = row['key'] in timeline.initial_users
     index_fields = ('key', 'version', 'role', 'kind', 'turnId', 'turnStatus', 'turnStartedAt', 'turnCompletedAt',
                     'turnCompletionKnown', 'timestamp', 'originalQuestion', 'phase', 'interaction', 'editable', 'forkable',
-                    'editMessageId', 'forkMessageId', 'revertMessageId', 'revertStepIndex', 'order',
+                    'editMessageId', 'forkMessageId', 'revertMessageId', 'revertStepIndex', 'requestId', 'order',
                     'detailCursor', 'processCursor', 'model', 'effort')
     index = [{**{key: row[key] for key in index_fields if key in row},
               **({'model': row.get('model'), 'effort': row.get('effort')} if assistant_output(row) else {})}
@@ -216,8 +216,11 @@ def page(timeline, mode, *, known=None, ifVersion=None, omitTurn=(), indexOnly=F
     if mode == 'range' and not selected and timeline.meta.get('syncSourceComplete'):
         deleted = sorted(key for key in {*list(known or ()), options['start'], options['end']}
                          if key not in present)
-    version = digest([[{k: v for k, v in item.items() if k != 'order'} for item in index],
-                      list(turns), before, has_more, coverage])
+    page_state = [[{k: v for k, v in item.items() if k != 'order'} for item in index],
+                  list(turns), before, has_more, coverage]
+    if queue_revision:
+        page_state.append(queue_revision)
+    version = digest(page_state)
     result = _conditional(index, [] if indexOnly else rows, version, known, ifVersion)
     if heldText:
         # The client can reuse a text body proved identical to this authorized
@@ -322,25 +325,38 @@ def wait_for_watch(read, wait_ms, source=None):
     return {**value, 'waitSupported': True}
 
 
-def watch(timeline, *, ifVersion=None):
+def watch(timeline, *, ifVersion=None, queue_revision=None):
     control = timeline.meta.get('syncControl', {key: timeline.meta.get(key) for key in
         ('status', 'connected', 'connecting', 'requests', 'goal', 'access', 'permissionMode', *CONTEXT_FIELDS)})
-    version = digest([timeline.meta.get('syncSourceRevision'), control,
+    source = [timeline.meta.get('syncSourceRevision'), control,
                       [(row['key'], row['version'], row.get('turnStatus'), row.get('status'), row.get('timestamp'), row.get('model'), row.get('effort'))
-                       for row in timeline.rows[-20:]]])
+                       for row in timeline.rows[-20:]]]
+    if queue_revision:
+        source.append(queue_revision)
+    version = digest(source)
     return {'version': version, 'notModified': version == ifVersion}
 
 
-def read(timeline, mode, **options):
+def read(timeline, mode, *, queue_meta=None, **options):
     if mode == 'process':
         return process(timeline, **options)
     if mode == 'body':
         return body(timeline, **options)
+    # 두 버전은 같은 스냅숏의 표시 순서와 내용만 추적한다. 다른 세션의
+    # 원장 변경이나 타임라인 시퀀스만으로 동일한 페이지를 다시 받지 않는다.
+    queue_revision = None
+    if mode in ('recent', 'watch'):
+        meta = timeline.meta if queue_meta is None else queue_meta
+        if meta.get('submissions'):
+            revisions = [[row['id'], row['version']] if row.get('version') else row for row in meta['submissions']]
+            queue_revision = digest([meta.get('draftAccountIdentity'), revisions])
     if mode == 'watch':
-        return watch(timeline, **options)
-    result = page(timeline, mode, **options)
+        return watch(timeline, queue_revision=queue_revision, **options)
+    result = page(timeline, mode, queue_revision=queue_revision, **options)
     if mode == 'recent':
-        result['sourceVersion'] = watch(timeline)['version']
+        result['sourceVersion'] = watch(timeline, queue_revision=queue_revision)['version']
+        if queue_meta is not None:
+            result['meta'].update(queue_meta)
     return result
 
 

@@ -1,5 +1,148 @@
 'use strict';
 
+// These rows belong to one open chat. Only the original submission handler writes
+// to the gateway. A preview is never included in timeline snapshots or drafts.
+class ComposerSendFeedback {
+  constructor(timeline) {
+    this.timeline = timeline;
+    this.entries = new Set();
+    this.root = ComposerUI.node('div', 'outgoing-messages');
+    timeline.viewport.append(this.root);
+    timeline.abort.signal.addEventListener('abort', () => {
+      this.entries.clear();
+      this.root.remove();
+    }, {once:true});
+  }
+
+  begin(id, text, attachments, mode) {
+    const node = ComposerUI.node('div', 'message user outgoing-message');
+    const label = ComposerUI.node('small', 'muted');
+    label.setAttribute('role', 'status');
+    const body = ComposerUI.node('div', 'message-body', text);
+    node.append(body);
+    if (attachments.length) {
+      node.append(ComposerUI.node('div', 'muted', attachments.join(' · ')));
+    }
+    node.append(label);
+    const entry = {id, node, body, label, mode};
+    this.entries.add(entry);
+    this.status(entry, 'sending');
+    this.root.append(node);
+    this.timeline.jumpBottom();
+    return entry;
+  }
+
+  status(entry, status) {
+    if (!this.entries.has(entry)) return;
+    const key = {sending:'正在发送…', accepted:'已发送到会话', queued:'等待当前任务完成'}[status];
+    entry.status = status;
+    entry.node.dataset.status = status;
+    entry.label.dataset.i18n = key;
+    entry.label.textContent = ComposerUI.t(key);
+  }
+
+  remove(entry) {
+    if (this.entries.delete(entry)) entry.node.remove();
+  }
+
+  clear() {
+    for (const entry of this.entries) this.remove(entry);
+  }
+
+  reuse(entry, id, queue) {
+    entry.id = id;
+    // Another tab or an interrupted request may already have published this ID.
+    if (queue.some(row => row.id === id && row.status === 'queued')) return this.remove(entry);
+    for (const {row} of this.timeline.rows.values()) {
+      if (row.role === 'user' && row.requestId === id) return this.remove(entry);
+    }
+  }
+
+  queueRow(row) {
+    for (const entry of this.entries) {
+      if (entry.id !== row.id) continue;
+      // The gateway reserves an unknown ledger entry before invoking the owner.
+      // The in-flight request still owns feedback until its outcome is available.
+      if (row.status === 'unknown') return false;
+      this.remove(entry);
+    }
+    return true;
+  }
+
+  userRow(row, isNew) {
+    for (const entry of this.entries) {
+      if (row.requestId === entry.id ||
+          (!row.requestId && entry.turnId && row.turnId === entry.turnId && row.originalQuestion)) {
+        return this.remove(entry);
+      }
+    }
+    if (!isNew || row.requestId || !row.text) return;
+    for (const entry of this.entries) {
+      if (!entry.turnId && !entry.anonymousKey && entry.mode !== 'queue' && row.text === entry.body.textContent) {
+        // Equal text from an unidentified owner is never a receipt. A newly
+        // visible body can stand in for at most one otherwise identical preview.
+        entry.anonymousKey = row.key;
+        entry.body.hidden = true;
+        if (entry.checkedAfterReceipt) this.remove(entry);
+        return;
+      }
+    }
+  }
+
+  awaitingSnapshot() {
+    return [...this.entries].filter(entry => entry.status === 'queued' ||
+      (entry.status === 'accepted' && !entry.turnId && !entry.checkedAfterReceipt));
+  }
+
+  checkedSnapshot(entries, meta) {
+    if (!meta || meta.loadingHistory) return;
+    for (const entry of entries) {
+      if (entry.status === 'queued') {
+        const rows = meta.submissions;
+        if (Array.isArray(rows) && !rows.some(row => row.id === entry.id && row.status === 'queued')) this.remove(entry);
+      } else if (entry.status === 'accepted') {
+        entry.checkedAfterReceipt = true;
+        // The POST already acknowledged delivery. A separately rendered native
+        // copy can take over presentation without assigning it our request ID.
+        if (entry.anonymousKey && this.timeline.rows.has(entry.anonymousKey)) this.remove(entry);
+      }
+    }
+  }
+
+  refreshAfterReceipt() {
+    if (this.timeline.sync) this.timeline.sync.resume();
+    else this.timeline.read('timeline', {limit:1}).catch(() => {});
+  }
+
+  received(entry, result, workMode) {
+    if (!this.entries.has(entry)) return;
+    if (result.status === 'queued' && result.queueOwner !== 'native' && workMode !== 'goal') {
+      entry.body.hidden = false;
+      this.status(entry, 'queued');
+      // The queue can dispatch between watches. Confirm absence using a
+      // snapshot requested after this receipt, even if the watch version repeats.
+      this.refreshAfterReceipt();
+      return;
+    }
+    const turnId = result.turnId || result.result?.turn?.id || result.result?.turnId;
+    if (result.status === 'accepted' && workMode !== 'goal') {
+      this.status(entry, 'accepted');
+      if (entry.mode !== 'send' || typeof turnId !== 'string' || !turnId) {
+        this.refreshAfterReceipt();
+        return;
+      }
+      entry.turnId = turnId;
+      entry.body.hidden = false;
+      // The native echo may arrive before the POST reveals the turn ID.
+      for (const {row} of this.timeline.rows.values()) {
+        if (row.role === 'user' && row.turnId === turnId) this.userRow(row, false);
+      }
+    } else {
+      this.remove(entry);
+    }
+  }
+}
+
 class ComposerSubmitControl {
   static nextId = 0;
   constructor({ form, send, stop, mode, frame, preferences, getState, isCollapsed, onError }) {

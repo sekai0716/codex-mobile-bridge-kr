@@ -220,7 +220,7 @@ test('creating a new chat unchecks archived filter and renderQueue tolerates mis
   $:(id)=>{assert.equal(id,'queued');return queued;},
   el:mkNode,t:value=>value,codexDraftScope:null,composerDrafts:null,sessionStorage:null,chatKey:()=> 'local|t',
   currentId:'t',currentHost:'local',openMessageManagement(){},api:async()=>{},sessionUrl:()=> '',toast(){},
-  state:{},window:{BridgeSharedRelay:false,confirm:()=>true},accountsPanel:null,threadLookup:null,ignoreSubmission:async()=>{},
+  state:{},window:{BridgeSharedRelay:false,confirm:()=>true},accountsPanel:null,threadLookup:null,chatTimeline:null,ignoreSubmission:async()=>{},
  });
  vm.runInContext(section('function renderQueue(rows){','function uuid(){'),queueCtx);
  queueCtx.renderQueue([{id:'missing-text',status:'unknown'},{id:'reply-row',status:'queued',text:'<send_user_message_question_reply>ok'}]);

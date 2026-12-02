@@ -35,6 +35,26 @@ class QueueSendNowTests(unittest.TestCase):
     def writes(self):
         return [r for r in self.fixture.requests if r['method'] in ('thread-follower-start-turn', 'thread-follower-steer-turn')]
 
+    def test_connected_writes_do_not_project_display_history_at_admission(self):
+        session = self.bridge.live[THREAD]
+        with patch.object(session, 'timeline_view', side_effect=AssertionError('display history requested')):
+            with session.condition:
+                session.state['threadRuntimeStatus'] = {'type': 'idle'}
+                session.changed()
+            identifier = str(uuid.uuid4())
+            self.assertEqual(self.bridge.send(THREAD, 'immediate', identifier)['status'], 'accepted')
+            with session.condition:
+                session.state['threadRuntimeStatus'] = {'type': 'active'}
+                session.changed()
+            queued = self.queue()
+            replay = self.bridge.send(THREAD, 'queued instructions', queued, 'queue', work_mode='plan')
+            self.assertTrue(replay['duplicate'])
+            self.assertEqual(replay['status'], 'queued')
+        writes = self.writes()
+        self.assertEqual(len(writes), 1)
+        self.assertEqual(writes[0]['targetClientId'], 'owner')
+        self.assertEqual(writes[0]['params']['turnStart']['request']['clientUserMessageId'], identifier)
+
     def test_active_queue_promotes_same_id_without_changing_work_mode_or_other_queue(self):
         first = self.queue()
         second = self.queue('next queued message')

@@ -1271,7 +1271,7 @@ catch(error){
   return;
 }finally{if(chatOpenPending===pending)chatOpenPending=null;}
 if(!active()){initialSync?.cancel();return;}
-timeline=chatTimeline=new ChatTimeline({cacheKey,active,syncTarget,initialSync,
+timeline=chatTimeline=new ChatTimeline({cacheKey,active,syncTarget,initialSync,sendFeedback:true,
   renderCachedContext:usage=>{
     if(active()&&listIdentity===authIdentity&&(!state||state.loadingHistory&&!state.contextUsage)){
       renderCodexContext({...usage,id,draftAccountIdentity:state?.draftAccountIdentity,preview:true,offline});
@@ -1408,6 +1408,7 @@ function renderCodexWorkModes(view=state,mode=composerToolbar?.actionMode()||'se
 }
 function renderState(view){
   const accountChanged=state?.draftAccountIdentity&&view.draftAccountIdentity!==state.draftAccountIdentity;
+  if(state?.draftAccountIdentity!==view.draftAccountIdentity)chatTimeline?.outgoing?.clear();
   applyEntryCapabilities(view);
   const reader=globalThis.window?.OfflineChatReader;
   if(!reader?.enabled&&view.connected&&view.draftAccountIdentity&&currentId){
@@ -1751,6 +1752,7 @@ const queuedSends=new Set();
 function renderQueue(rows){
   $('queued').replaceChildren();
   threadLookup?.watch(state, $('queued'));
+  if(chatTimeline?.outgoing?.entries.size)rows=rows.filter(row=>chatTimeline.outgoing.queueRow(row));
   const pending=codexDraftScope&&composerDrafts?.pendingRecords(codexDraftScope,{temporary:sessionStorage,temporaryKey:'pending:'+chatKey()})||[];
   if(rows.length||pending.length){const manage=el('button','plain',t('메시지 관리'));manage.type='button';manage.onclick=openMessageManagement;$('queued').append(manage);}
   const target=currentId,host=currentHost,account=codexDraftScope?.account;
@@ -1847,18 +1849,27 @@ $('composer').onsubmit=async event=>{
   const matchingLegacy=legacy?.id&&legacy.gateway===draftGateway&&legacy.target===submittedKey&&(!legacy.account||legacy.account===scope?.account);
   const sameLegacy=matchingLegacy&&['text','mode','workMode','skills','attachments','references','uiLocale'].every(field=>JSON.stringify(legacy[field])===JSON.stringify(body[field]));
   const attempt=uuid(),target=currentId,targetHost=currentHost;
-  let pending,usedDurable=false;
+  const timeline=chatTimeline,feedback=timeline?.outgoing,account=state?.draftAccountIdentity,gateway=draftGateway;
+  const sameScope=()=>currentId===target&&currentHost===targetHost&&state?.draftAccountIdentity===account&&draftGateway===gateway;
+  const sameView=()=>sameScope()&&timeline===chatTimeline;
+  let pending,preview,usedDurable=false;
   sending=true;
   try{
     if(matchingLegacy&&legacy.text===body.text&&!sameLegacy){$('send-error').textContent=t('이전 전송이 아직 확인되지 않았습니다. 채팅 기록을 확인하거나 확인되지 않은 기록을 먼저 해결하세요.');renderQueue(state?.submissions||[]);messageManagement?.reconcile();return;}
-    if(scope&&composerDrafts){pending=await composerDrafts.beginSend(scope,body,sameLegacy?legacy.id:uuid(),attempt,!!sameLegacy);usedDurable=!!pending;if(!pending&&composerDrafts.pendingSend(scope)){pending={blocked:true};}if(usedDurable&&sameLegacy&&!pending.blocked){composerDrafts.temporaryPending.delete(legacyKey);try{sessionStorage.removeItem(legacyKey);}catch{}}}
-    if(pending?.blocked){$('send-error').textContent=t('이전 전송이 아직 확인되지 않았습니다. 채팅 기록을 확인하거나 확인되지 않은 기록을 먼저 해결하세요.');renderQueue(state?.submissions||[]);messageManagement?.reconcile();return;}
-    if(!pending){pending=sameLegacy?legacy:{id:uuid(),gateway:draftGateway,target:submittedKey,account:scope?.account||'',...body};
+    const submissionId=sameLegacy?legacy.id:uuid();
+    preview=feedback?.begin(submissionId,text,attachments.rows.map(row=>row.name).filter(Boolean),mode);
+    if(scope&&composerDrafts){pending=await composerDrafts.beginSend(scope,body,submissionId,attempt,!!sameLegacy);usedDurable=!!pending;if(!pending&&composerDrafts.pendingSend(scope)){pending={blocked:true};}if(usedDurable&&sameLegacy&&!pending.blocked){composerDrafts.temporaryPending.delete(legacyKey);try{sessionStorage.removeItem(legacyKey);}catch{}}}
+    if(pending?.blocked){if(preview)feedback.remove(preview);if(sameView()){$('send-error').textContent=t('이전 전송이 아직 확인되지 않았습니다. 채팅 기록을 확인하거나 확인되지 않은 기록을 먼저 해결하세요.');renderQueue(state?.submissions||[]);messageManagement?.reconcile();}return;}
+    if(!pending){pending=sameLegacy?legacy:{id:submissionId,gateway,target:submittedKey,account:scope?.account||'',...body};
       pending={...pending,attempts:[...(sameLegacy&&Array.isArray(legacy.attempts)?legacy.attempts:[]),attempt],untracked:!!(sameLegacy&&(legacy.untracked||!Array.isArray(legacy.attempts)))};composerDrafts.temporaryPending.set(legacyKey,pending);try{sessionStorage.setItem(legacyKey,JSON.stringify(pending));}catch{} }
+    if(preview&&sameView()&&(pending.id!==submissionId||sameLegacy))feedback.reuse(preview,pending.id,state?.submissions||[]);
     attachments.setLocked(true);renderCodexWorkModes(state,mode);$('send').disabled=true;$('send-error').textContent='';
     const result=await api(sessionUrl(target,'send',targetHost),{...body,id:pending.id});
     if(result.status==='ignored')throw Error(t('이 확인되지 않은 기록은 무시되었습니다. 다시 보내기 전에 메시지를 새로 고치고 편집하세요.'));
-    if(result.status==='unknown')throw Error(t('메시지가 전달되었을 수 있습니다. 채팅 기록을 확인하세요. 다시 클릭하면 두 번 제출되지 않습니다.'));
+    if(result.status==='cancelled')throw Error(t('已撤回'));
+    if(!['accepted','queued'].includes(result.status))throw Error(t(result.message||'메시지가 전달되었을 수 있습니다. 채팅 기록을 확인하세요. 다시 클릭하면 두 번 제출되지 않습니다.'));
+    if(preview)feedback.received(preview,result,workMode);
+    if(sameView())toast(workMode==='goal'?(result.activation?.status==='queued'?t('目标已创建，启动已排队'):result.activation?t('目标已创建，正在启动'):t('已提交目标请求，等待桌面确认')):result.status==='queued'?t('已加入待发送队列'):t('会话已接收，等待显示'));
     if(result.queueOwner==='native'&&currentId===target&&currentHost===targetHost&&
         scope?.account===codexDraftScope?.account&&scope?.gateway===draftGateway)threadLookup?.refreshQueue();
     bumpRecency(target,targetHost);
@@ -1870,13 +1881,12 @@ $('composer').onsubmit=async event=>{
     if(confirmed&&sameRevision&&$('message').value===rawText&&JSON.stringify(codexQuotes?.quotes||[])===submittedQuotes){
       if(!usedDurable)try{sessionStorage.removeItem('draft:'+chatKey(target,targetHost));}catch{}
       workModes.submitted(chatKey(target,targetHost),workMode);
-      if(currentId===target&&currentHost===targetHost&&composerDrafts.key(codexDraftScope)===composerDrafts.key(scope)){
+      if(sameScope()&&(scope||sameView())&&composerDrafts.key(codexDraftScope)===composerDrafts.key(scope)){
         restoringComposer=true;$('message').value='';codexQuotes?.reset();selectedSkills.clear();renderSkillPills();restoringComposer=false;
         composerToolbar.saveOfflineDraft?.(codexOfflineDraft.read());
         window.BridgePresentation?.resizeMessage();
       }
     }
-    toast(workMode==='goal'?(result.activation?.status==='queued'?t('目标已创建，启动已排队'):result.activation?t('目标已创建，正在启动'):t('已提交目标请求，等待桌面确认')):result.status==='queued'?t('已加入待发送队列'):t('会话已接收，等待显示'));
   }catch(error){
     // Only an explicit pre-submission rejection permits changing this request.
     // Unknown delivery and network failures retain their original pending ID.
@@ -1884,10 +1894,11 @@ $('composer').onsubmit=async event=>{
       if(usedDurable)await composerDrafts.settleSend(scope,pending.id,attempt,'reject');
       else {let saved=composerDrafts.temporaryPending.get(legacyKey);try{saved=JSON.parse(sessionStorage.getItem(legacyKey))||saved;}catch{}if(saved?.id===pending.id&&saved.attempts?.includes(attempt)){saved.attempts=saved.attempts.filter(value=>value!==attempt);if(!saved.untracked&&!saved.attempts.length){composerDrafts.temporaryPending.delete(legacyKey);try{sessionStorage.removeItem(legacyKey);}catch{}}else{composerDrafts.temporaryPending.set(legacyKey,saved);try{sessionStorage.setItem(legacyKey,JSON.stringify(saved));}catch{}}}}
     }
-    if(currentId===target&&currentHost===targetHost){$('send-error').textContent=t(error.message);window.BridgePresentation?.showError();}
-    if(error.code!=='send_not_submitted'&&currentId===target&&currentHost===targetHost)await messageManagement?.reconcile();
+    if(preview)feedback.remove(preview);
+    if(sameView()){$('send-error').textContent=t(error.message);window.BridgePresentation?.showError();if(preview)renderQueue(state?.submissions||[]);}
+    if(error.code!=='send_not_submitted'&&sameView())await messageManagement?.reconcile();
   }
-  finally{sending=false;attachments.setLocked(!!window.OfflineChatReader?.enabled);renderCodexWorkModes();$('send').disabled=!state||state.loadingHistory||state.activating||!attachments.ready()||!currentAccess().canSend;composerToolbar.requestSync?.();}
+  finally{if(preview?.status==='sending')feedback.remove(preview);sending=false;attachments.setLocked(!!window.OfflineChatReader?.enabled);renderCodexWorkModes();$('send').disabled=!state||state.loadingHistory||state.activating||!attachments.ready()||!currentAccess().canSend;composerToolbar.requestSync?.();}
 };
 $('message').onkeydown=event=>{if(event.key==='Enter'&&(event.metaKey||event.ctrlKey)){event.preventDefault();$('composer').requestSubmit();}};
 function chatCommandActions(chat,provider,button){
@@ -2470,7 +2481,7 @@ const accountsPanel=window.BridgeSharedRelay||typeof AccountsPanel==='undefined'
   if(codexActiveAccountId!==undefined&&codexActiveAccountId!==value.activeId){
     codexAccountRevision++;
     const host=codexAccountEntry==='desktop'?'local':codexAccountEntry;
-    if(currentHost===host){saveDraft();renderCodexContext(null);codexQuota.clear();window.BridgeOfflineReads?.current?.close();}
+    if(currentHost===host){chatTimeline?.outgoing?.clear();saveDraft();renderCodexContext(null);codexQuota.clear();window.BridgeOfflineReads?.current?.close();}
     void window.BridgeOfflineComposer?.invalidate?.('codex',host)?.catch(()=>{});
     browserNavigation.invalidate();if(typeof ChatTimeline!=='undefined')ChatTimeline.clearCache?.();
     clearCodexProvisionalDrafts();clearQuoteComposer();codexDraftScope=null;codexDraftTouched=false;

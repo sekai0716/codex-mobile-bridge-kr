@@ -59,7 +59,7 @@ function timelineFilePath(path,cwd){
 // History and live changes share stable keys, but never share a request queue.
 class ChatTimeline {
   static clearCache(key){if(key)recentTimelinePages.delete(key);else recentTimelinePages.clear();window.BridgeChatHistoryCache?.forget(key);}
-  constructor({url, request, renderMeta, renderCachedContext, renderText, status, onAction, onFile, onReady, canEdit = () => true, elements = {}, active = () => true, cacheKey = '', syncTarget, initialSync}) {
+  constructor({url, request, renderMeta, renderCachedContext, renderText, status, onAction, onFile, onReady, sendFeedback = false, canEdit = () => true, elements = {}, active = () => true, cacheKey = '', syncTarget, initialSync}) {
     Object.assign(this,{url,request,renderMeta,renderCachedContext,renderText,status,onAction,onFile,onReady,active,cacheKey,syncTarget});
     this.canEdit=()=>!this.cached&&canEdit();
     this.viewport=elements.viewport||document.getElementById('timeline');
@@ -67,6 +67,7 @@ class ChatTimeline {
     this.older=elements.older||document.getElementById('older');
     this.newer=elements.newer||document.getElementById('newer');
     this.abort=new AbortController();this.rows=new Map();this.nodes=new Map();this.details=new Map();
+    if(sendFeedback)this.outgoing=new ComposerSendFeedback(this);
     this.agentNames=new Map();
     this.activityGroups=new ChatActivityGroups(summary=>this.holdDisclosure(summary));
     this.mermaidScope=window.BridgeMermaidCards?.createScope();
@@ -203,7 +204,12 @@ class ChatTimeline {
     this.anchor=this.capture();
     requestAnimationFrame(()=>this.suppress=false);
   }
-  read(action,params={}){return this.request(this.url(action)+'&'+new URLSearchParams(params),undefined,this.abort.signal);}
+  async read(action,params={}){
+    const pending=this.outgoing?.entries.size&&['timeline','changes'].includes(action)?this.outgoing.awaitingSnapshot():[];
+    const page=await this.request(this.url(action)+'&'+new URLSearchParams(params),undefined,this.abort.signal);
+    if(pending.length)this.outgoing.checkedSnapshot(pending,page.meta);
+    return page;
+  }
   async start(){
     if(this.sync){
       const sync=this.sync;this.historyStatus();
@@ -276,6 +282,9 @@ class ChatTimeline {
     }
     this.cached=cached;
     const anchor=this.capture(),bottom=this.following;
+    // A reset may replay an old identical user message. Only rows beyond an
+    // overlapping native tail can be newly arrived feedback for this view.
+    const resetTail=reset&&this.outgoing?.entries.size?page.rows.find(row=>row.key===this.lastRenderedKey):null;
     if(reset){this.generation++;this.activityGroups?.clear();window.BridgeMermaidCards?.clearScope(this.mermaidScope);this.mermaidScope=window.BridgeMermaidCards?.createScope();this.rows.clear();this.nodes.clear();this.details.clear();this.files.clear();this.container.replaceChildren();this.epoch=page.epoch;this.retryCount=0;}
     let filesChanged=false;
     for(const file of page.files||[]){
@@ -292,6 +301,8 @@ class ChatTimeline {
     for(const row of page.rows){
       const previous=this.rows.get(row.key);
       if(previous&&previous.sequence>page.sequence)continue;
+      if(!cached&&row.role==='user'&&this.outgoing?.entries.size)
+        this.outgoing.userRow(row,!previous&&!history&&(!reset||resetTail&&row.order>resetTail.order));
       this.rows.set(row.key,{row,sequence:page.sequence});
       const {order,turnStatus,turnError,turnStartedAt,turnCompletedAt,turnCompletionKnown,...presentation}=row;
       const stamp=JSON.stringify([presentation,!!cached&&!!row.attachments?.length]),old=this.nodes.get(row.key);
@@ -317,6 +328,7 @@ class ChatTimeline {
       ordered=ordered.slice(-160);this.before=this.epoch+'.'+ordered[0].key;this.hasMore=true;this.windowRevision++;
     }
     this.syncRows(ordered);
+    this.lastRenderedKey=ordered.at(-1)?.key;
     if(!cached)this.resolveAgentNames(page.rows);
     if(reset||history||this.sync){this.before=page.before;this.hasMore=page.hasMore;this.windowRevision++;}
     this.refreshActions();this.historyStatus();this.restore(anchor,bottom);

@@ -16,7 +16,7 @@ function fixture({durable=true,request,local=storage(),temporary=storage(),coord
   const context={composerToolbar:{actionMode:()=>nodes['send-mode'].value==='auto'
       ?deriveComposerAction({running:context.state.status==='active'}).mode:nodes['send-mode'].value},
     $:id=>nodes[id],t:value=>value,BridgeI18n:{locale:()=> 'ko-KR'},
-    codexQuotes:null,sending:false,currentId:'fixture',currentHost:'local',state:{},currentAccess:()=>({canSend:true}),
+    codexQuotes:null,chatTimeline:null,sending:false,currentId:'fixture',currentHost:'local',state:{},currentAccess:()=>({canSend:true}),
     attachments:{ready:()=>true,ids:()=>['attachment'],references:()=>[],rows:[{id:'attachment'}],setLocked(){},clear(){}},
     renderCodexWorkModes(){},workModes:{value:()=> 'default',render(){},submitted(){}},invalidSkills:new Set(),selectedSkills:new Set(['skill']),
     codexProvisionalDrafts:new Map(),composerDrafts:drafts,codexDraftScope:durable?scope:null,messageManagement:null,renderQueue(){},
