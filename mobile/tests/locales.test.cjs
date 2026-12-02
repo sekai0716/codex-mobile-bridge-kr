@@ -62,6 +62,8 @@ public class LocaleProbe {
   if(!MobileLocaleData.text(key,"zh").equals(MobileLocaleData.zh.get(key)))throw new AssertionError("Chinese table");
   if(!MobileLocaleData.text(key,"ko").equals(MobileLocaleData.ko.get(key)))throw new AssertionError("Korean table");
   if(!MobileLocaleData.text("信道暂不可达","ko-KR").equals("연결 경로에 일시적으로 접속할 수 없습니다."))throw new AssertionError("Korean connection notice");
+  if(!MobileLocaleData.text("스캔하여 연결","ko-KR").equals("QR 코드로 연결"))throw new AssertionError("Korean QR connection label");
+  if(!MobileLocaleData.text("스캔하여 연결","zh").equals("扫码连接电脑"))throw new AssertionError("Chinese QR connection label");
  }
 }`);
     const compiled=spawnSync(javac,['-encoding','UTF-8','-d',folder,source,path.join(folder,'LocaleProbe.java')],{encoding:'utf8'});assert.equal(compiled.status,0,compiled.stderr);

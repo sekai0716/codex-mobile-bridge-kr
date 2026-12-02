@@ -100,6 +100,15 @@ test('Git, attachment, account and connection messages use the selected language
 
 test('history transfer errors and mobile connection controls switch languages without changing user paths',()=>{
   const ui=loadLanguagePacks();
+  for(const [source,expected] of [
+    ['전화 액세스만 비활성화',['모바일 연결만 끄기','Disable phone access only','仅停用手机接入']],
+    ['전화 연결 해제',['기기 연결 해제','Unlink phone','解除绑定']],
+    ['手机访问地址（HTTPS）',['모바일 접속 주소(HTTPS)','Phone access address (HTTPS)','手机访问地址（HTTPS）']],
+    ['入口通知',['접속 주소 알림','Gateway address notifications','入口通知']],
+    ['스캔하여 연결',['QR 코드로 연결','Scan to connect','扫码连接电脑']],
+  ]){
+    assert.deepEqual(['ko','en','zh'].map(language=>ui.translateTo(source,language)),expected,source);
+  }
   for(const [language,reason,channel] of [
     ['ko','전송 파일 조각이 올바르지 않습니다.','연결 경로'],
     ['en','Invalid transfer chunk.','Connection channels'],

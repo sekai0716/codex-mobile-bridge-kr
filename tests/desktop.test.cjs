@@ -1316,7 +1316,7 @@ test('SSH phone URL can stay blank and explains domain DNS and trusted IP HTTPS 
       assert.match(text,/Phone access URL \(optional\)/);assert.match(text,/DNS record.*public IP/);
       assert.match(text,/trusted HTTPS certificate matching that IP/);assert.doesNotMatch(text,/[\u4e00-\u9fff]/);
     }else{
-      assert.match(text,/휴대폰 접속 주소\(선택 사항\)/);assert.match(text,/도메인의 경우 DNS 레코드가 공용 IP 서버를 가리키도록 하고 HTTPS 인증서와 역방향 프록시를 구성합니다\. https:\/\/bridge\.example\.com\.와 같이 전체 URL를 입력하세요\./);assert.match(text,/저장 시 https:\/\/server-public-IP를 입력하려면 공백으로 남겨두세요\. SSH 서버 주소 또는 별칭 HostName은 공개 IP여야 합니다\. 서버에는 여전히 IP 및 역방향 프록시와 일치하는 신뢰할 수 있는 HTTPS 인증서가 필요합니다\. SSH만으로는 충분하지 않습니다\./);
+      assert.match(text,/모바일 접속 주소\(선택 사항\)/);assert.match(text,/도메인의 경우 DNS 레코드가 공용 IP 서버를 가리키도록 하고 HTTPS 인증서와 역방향 프록시를 구성합니다\. https:\/\/bridge\.example\.com\.와 같이 전체 URL를 입력하세요\./);assert.match(text,/저장 시 https:\/\/server-public-IP를 입력하려면 공백으로 남겨두세요\. SSH 서버 주소 또는 별칭 HostName은 공개 IP여야 합니다\. 서버에는 여전히 IP 및 역방향 프록시와 일치하는 신뢰할 수 있는 HTTPS 인증서가 필요합니다\. SSH만으로는 충분하지 않습니다\./);
     }
   }
 });

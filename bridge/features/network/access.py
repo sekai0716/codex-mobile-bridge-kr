@@ -218,7 +218,7 @@ def _korean_guide(p, url, https_port, ip_entry, upstream, ssh_example):
     heading = '공인 IP의 HTTPS 접속 설정' if server and ip_entry else '고정 HTTPS 주소 설정'
     intro = f'''# Codex Mobile Bridge · {heading}
 
-휴대폰 접속 주소: {url}/
+모바일 접속 주소: {url}/
 PC 게이트웨이 포트: {p['port']}
 역방향 프록시 대상: {upstream}
 
@@ -256,7 +256,7 @@ PC, 게이트웨이, Codex 앱을 실행해 두세요. Docker는 외부 접속�
     return intro + steps + f'''
 ## 연결 확인과 유지보수
 
-PC 앱에서 ‘고정 주소 확인’을 누른 뒤 휴대폰의 Wi-Fi를 끄고 모바일 데이터로 {url}/에 접속하세요. 로그인, 채팅 동기화, ntfy 링크가 동작하는지 확인하세요. PC에서의 검사만으로 휴대폰 외부 접속 여부를 확인할 수는 없습니다.
+PC 앱에서 ‘고정 접속 주소 확인’을 누른 뒤 휴대폰의 Wi-Fi를 끄고 모바일 데이터로 {url}/에 접속하세요. 로그인, 채팅 동기화, ntfy 링크가 동작하는지 확인하세요. PC에서의 검사만으로 휴대폰 외부 접속 여부를 확인할 수는 없습니다.
 502 또는 504가 표시되면 프록시 대상과 SSH 터널을 확인하세요. 403이 표시되면 각 프록시가 외부 Host를 유지하는지, 설정을 저장한 뒤 게이트웨이를 재시작했는지 확인하세요. 인증서 오류는 서버 인증서와 포트, 인증서 로그를 확인하세요.
 
 시작·갱신: `docker compose up -d`
