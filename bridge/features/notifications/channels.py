@@ -1236,12 +1236,13 @@ class Notifications:
                 with self.lock:
                     with session.condition:
                         metadata = {k: session.state[k] for k in ('title', 'cwd') if (session.state or {}).get(k)}
-                        rows = self.watches()
-                        legacy = next((r for r in rows if r['id'] == row['id'] and r['host'] == row['host']), None)
-                        if legacy is not None and any(legacy.get(k) != v for k, v in metadata.items()):
-                            legacy.update(metadata)
-                            write_json(self.data_dir/'notification-watches.json', rows)
-                        current = self._effective(row)
+                    rows = self.watches()
+                    legacy = next((r for r in rows if r['id'] == row['id'] and r['host'] == row['host']), None)
+                    if legacy is not None and any(legacy.get(k) != v for k, v in metadata.items()):
+                        legacy.update(metadata)
+                        write_json(self.data_dir/'notification-watches.json', rows)
+                    current = self._effective(row, legacy_rows=rows)
+                    with session.condition:
                         if not session.connected:
                             # Allow an asynchronous initial snapshot to arrive, then
                             # retire unanswered probes until a later discovery.
@@ -1253,7 +1254,16 @@ class Notifications:
                             continue  # Saved history is not a live pending approval.
                         requests = session.pending_requests()
                         live_running = session.state.get('threadRuntimeStatus', {}).get('type') == 'active' or any(t.get('status') == 'inProgress' for t in ordered_turns(session.state))
-                        self.mobile_push.update_activity(row, 'waiting' if requests else 'running' if live_running else 'ready')
+                        phase = 'waiting' if requests else 'running' if live_running else 'ready'
+                        sequence = session.sequence
+                    # Serialize phase updates between scans without blocking the
+                    # chat. Never dispatch a snapshot replaced while push was busy.
+                    self.mobile_push.update_activity(row, phase)
+                    with session.condition:
+                        if not session.connected:
+                            continue
+                        if session.sequence != sequence:
+                            requests = session.pending_requests()
                         title = session.state.get('title') or '채팅'
                         turns = [{k: t[k] for k in ('turnId', 'status', 'willRetry') if k in t} for t in ordered_turns(session.state)]
                         previews = {t['turnId']: self._answer_preview(t) for t in ordered_turns(session.state)

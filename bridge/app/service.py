@@ -3341,17 +3341,23 @@ class Bridge:
                 session.retry_at = 0
                 session.changed()
             return True
-        # A follow may be waiting for a snapshot. Never invert its lock order
-        # against the notification worker holding session.condition.
-        if not session.attach_lock.acquire(blocking=False):
-            return False
-        try:
-            with self.submit_lock:
-                queued = any(k.startswith(session.id + ':') and v['status'] == 'queued' for k, v in self.submissions.items())
+        # The scanner may already own the session condition. Yield to a
+        # concurrent follow or queue mutation, then retry on the next scan.
+        with ExitStack() as held:
+            for lock in (session.attach_lock, session.action_lock):
+                if not lock.acquire(blocking=False):
+                    return False
+                held.callback(lock.release)
             with session.condition:
                 if session.notification_connecting:
                     # A scheduled probe may still be waiting to take attach_lock.
                     return False
+                if not self.submit_lock.acquire(blocking=False):
+                    return False
+                try:
+                    queued = any(k.startswith(session.id + ':') and v['status'] == 'queued' for k, v in self.submissions.items())
+                finally:
+                    self.submit_lock.release()
                 session.watched = False
                 if (session.viewers or queued or not session.activity_only or session.runtime == 'cli'
                         or session.connecting or session.activating):
@@ -3370,8 +3376,6 @@ class Bridge:
                 session.revision = None
                 session.changed()
             return True
-        finally:
-            session.attach_lock.release()
 
     def notification_session(self, thread_id):
         # Follow only; never parse saved history or activate an unloaded owner.
