@@ -279,6 +279,65 @@ class AccountsTests(unittest.TestCase):
         self.assertIsNone(self.manager.index['activeId'])
         self.assertNotIn('fixture failure',json.dumps(self.manager.public()))
 
+    def test_switch_between_same_email_workspaces_with_removed_active_profile(self):
+        email = 'fixture@example.test'
+        claims = base64.urlsafe_b64encode(json.dumps({'sub': 'fixture-user', 'email': email}).encode()).decode().rstrip('=')
+        token = 'e30.' + claims + '.fixture'
+        first = {'id': 'a'*32, 'name': 'First workspace', 'kind': 'chatgpt', 'email': email,
+                 'accountId': 'workspace-a', 'tokenOwner': ['workspace-a', 'fixture-user', email]}
+        second = {'id': 'b'*32, 'name': 'Second workspace', 'kind': 'chatgpt', 'email': email,
+                  'accountId': 'workspace-b', 'tokenOwner': ['workspace-b', 'fixture-user', email]}
+        for row in (first, second):
+            private_json(self.manager.directory(row['id'])/'auth.json', {
+                'tokens': {'account_id': row['accountId'], 'id_token': token, 'refresh_token': row['accountId'] + '-saved'}
+            })
+        live_auth = self.home/'auth.json'
+        private_json(live_auth, {'tokens': {'account_id': 'workspace-a', 'id_token': token,
+                                            'refresh_token': 'workspace-a-refreshed'}})
+        first_auth = live_auth.read_bytes()
+        second_auth = (self.manager.directory(second['id'])/'auth.json').read_bytes()
+
+        # 이전 버전은 이미 지운 프로필의 ID를 저장할 수 있었다.
+        private_json(self.manager.root/'index.json', {
+            **self.manager.index, 'accounts': [first, second],
+            'activeId': 'f'*32, 'activeStamp': {'config': 'old-config'}
+        })
+        self.manager = self.bridge.accounts = Accounts(self.bridge)
+        self.manager.wait_stopped = Mock()
+        self.manager.wait_ready = Mock()
+
+        rpc = Mock()
+        rpc.request.side_effect = lambda method, params: {
+            'config/read': {'config': {}},
+            'config/batchWrite': {'status': 'ok'},
+            'account/read': {'account': {'type': 'chatgpt', 'email': email}},
+        }[method]
+        with patch('bridge.features.accounts.accounts.ManagedRPC') as desktop_rpc, \
+                patch('bridge.features.accounts.cli_sync.ManagedRPC') as cli_rpc:
+            desktop_rpc.return_value.__enter__.return_value = rpc
+            cli_rpc.return_value.__enter__.return_value = rpc
+            for row, expected_auth in ((second, second_auth), (first, first_auth)):
+                self.switch(row)
+                wait_for_account_worker(self)
+                self.assertEqual(self.manager.state['phase'], 'complete')
+                self.assertEqual(self.manager.state['cliSync']['status'], 'verified')
+                self.assertEqual(self.manager.index['activeId'], row['id'])
+                self.assertEqual(live_auth.read_bytes(), expected_auth)
+        self.assertEqual(self.app.start.call_count, 2)
+        self.assertEqual((self.manager.directory(second['id'])/'auth.json').read_bytes(), second_auth)
+        self.assertEqual((self.home/'history.jsonl').read_text(), 'preserve history')
+
+    def test_deleting_previous_profile_clears_tracking_and_keeps_live_files(self):
+        previous = self.api()
+        self.manager.mark_active(previous['id'])
+        private_bytes(self.home/'config.toml', b'model="external-change"\n')
+        before = self.manager.snapshot_files()
+        self.manager.control({'action': 'delete', 'id': previous['id']})
+        index = json.loads((self.manager.root/'index.json').read_text())
+        self.assertIsNone(index['activeId'])
+        self.assertIsNone(index['activeStamp'])
+        self.assertEqual(self.manager.snapshot_files(), before)
+
     def test_switch_and_failed_switch_do_not_load_saved_chats_or_query_models(self):
         from bridge.features.notifications.channels import read_json
         for failure in (False, True):
@@ -333,6 +392,23 @@ class AccountsTests(unittest.TestCase):
             migration.return_value.restore.side_effect=restore
             self.manager.recover({'confirmed':True});wait_for_account_worker(self)
         self.assertEqual(events,['restore','start']);self.assertEqual(self.manager.state['phase'],'restored')
+
+    def test_manual_recovery_restores_files_without_the_old_profile(self):
+        backup = self.manager.root/'rollback.json'
+        private_json(backup, {'files': self.original, 'activeId': 'f'*32,
+                              'desktopExecutable': '/fixture/Desktop'})
+        private_bytes(self.home/'config.toml', b'model="interrupted-switch"\n')
+        private_json(self.home/'auth.json', {'tokens': {'account_id': 'different-workspace'}})
+        self.manager.phase('interrupted')
+        with patch('bridge.features.accounts.accounts.DesktopApp', return_value=self.app):
+            self.manager.recover({'confirmed': True})
+            wait_for_account_worker(self)
+        self.assertEqual(self.manager.state['phase'], 'restored')
+        self.assertEqual(self.manager.snapshot_files(), self.original)
+        self.assertIsNone(self.manager.index['activeId'])
+        self.assertIsNone(self.manager.index['activeStamp'])
+        self.assertFalse(backup.exists())
+        self.app.start.assert_called_once()
 
     def test_failed_recovery_stays_blocked_across_gateway_restart(self):
         row=self.api();self.manager.prepare=self.prepare

@@ -509,12 +509,7 @@ class LocalCliSync:
                     accounts.mark_active(row['id'])
                 except Exception:
                     accounts.restore_files(before)
-                    if old_id:
-                        accounts.mark_active(old_id)
-                    else:
-                        accounts.index['activeId'] = None
-                        accounts.index['activeStamp'] = None
-                        accounts.save()
+                    accounts.restore_active(old_id)
                     raise
                 finally:
                     import shutil
@@ -614,12 +609,7 @@ class LocalCliSync:
             self._codex_idle()
             with accounts.gate, accounts.lock:
                 accounts.restore_files(snapshot['files'])
-                if snapshot.get('activeId'):
-                    accounts.mark_active(snapshot['activeId'])
-                else:
-                    accounts.index['activeId'] = None
-                    accounts.index['activeStamp'] = None
-                    accounts.save()
+                accounts.restore_active(snapshot.get('activeId'))
             return {'status': 'restored'}
         if provider == 'claude':
             if self._claude_backup:

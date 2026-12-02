@@ -180,6 +180,7 @@ class Accounts:
         self.api_model_timers = {}
         self.api_model_retry_at = {}
         self.index = read_json(self.root/'index.json', {'accounts': [], 'activeId': None, 'desktopExecutable': ''})
+        self._clear_missing_active()
         self.state = read_json(self.root/'switch.json', {'phase': 'idle'})
         self.shared_daemon_stop = read_json(self.root/'shared-daemon-stop.json',
                                            self.state.get('sharedDaemonStop') or {})
@@ -226,14 +227,24 @@ class Accounts:
                 self.saved_model_catalogs[identifier] = catalog
             return catalog
 
+    def _find_saved_row(self, identifier):
+        return next((row for row in self.index['accounts'] if row['id'] == identifier), None)
+
     def row(self, identifier):
         self.directory(identifier)
-        row = next((r for r in self.index['accounts'] if r['id'] == identifier), None)
+        row = self._find_saved_row(identifier)
         if row is None:
             raise ValueError('账号不存在，请刷新列表')
         return row
 
+    def _clear_missing_active(self):
+        # 삭제 또는 재등록으로 프로필이 사라졌다면 선택 기록과 검증값을 함께 지운다.
+        identifier = self.index.get('activeId')
+        if identifier is not None and self._find_saved_row(identifier) is None:
+            self.index.update(activeId=None, activeStamp=None)
+
     def save(self):
+        self._clear_missing_active()
         self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
         private_json(self.root/'index.json', self.index)
 
@@ -279,6 +290,10 @@ class Accounts:
             auth = self.home/'auth.json'
             self.index['activeStamp']['auth'] = hashlib.sha256(auth.read_bytes()).hexdigest() if auth.is_file() else None
         self.save()
+
+    def restore_active(self, identifier):
+        """이전 로그인 파일을 복원한 뒤 남아 있는 프로필만 활성 상태로 기록한다."""
+        self.mark_active(identifier if self._find_saved_row(identifier) is not None else None)
 
     def public(self):
         with self.lock:
@@ -1495,11 +1510,23 @@ class Accounts:
                 bridge.catalog_reader.cache.clear()
 
     def retain_current(self, snapshot):
-        current_id = self.index.get('activeId')
-        if current_id and self.row(current_id)['kind'] == 'chatgpt' and snapshot['auth.json']:
-            auth = json.loads(base64.b64decode(snapshot['auth.json']))
-            if token_owner(auth) and token_owner(auth) == self.row(current_id).get('tokenOwner'):
-                private_bytes(self.directory(current_id)/'auth.json', base64.b64decode(snapshot['auth.json']))
+        current = self._find_saved_row(self.index.get('activeId'))
+        if not snapshot['auth.json'] or (current and current['kind'] != 'chatgpt'):
+            return
+        content = base64.b64decode(snapshot['auth.json'])
+        try:
+            owner = token_owner(json.loads(content))
+        except (ValueError, AttributeError):
+            if current:
+                raise
+            return
+        if not owner:
+            return
+        if current is None and all(owner[:2]):
+            # 활성 기록이 없으면 현재 파일의 워크스페이스와 계정 주체로 저장된 프로필을 찾는다.
+            current = self.info.match({'kind': 'chatgpt', 'owner': owner})
+        if current and owner == current.get('tokenOwner'):
+            private_bytes(self.directory(current['id'])/'auth.json', content)
 
     def _switch(self, row, app):
         try:
@@ -1588,7 +1615,7 @@ class Accounts:
                     app.start()
                     self.wait_ready(app)
                     with self.lock:
-                        self.mark_active(backup['activeId'])
+                        self.restore_active(backup['activeId'])
                     if self.state.get('cliSync', {}).get('status') == 'pending':
                         self.state['cliSync'] = {'status': 'not-applied', 'desktopStatus': 'restored'}
                     self.phase('restored', error='切换未完成，已恢复原接入；请检查桌面程序或重新登录')
@@ -1638,7 +1665,7 @@ class Accounts:
                         app.start()
                         self.wait_ready(app)
                         with self.lock:
-                            self.mark_active(backup['activeId'])
+                            self.restore_active(backup.get('activeId'))
                             self.phase('restored', error=None)
                         (self.root/'rollback.json').unlink(missing_ok=True)
                 except Exception:

@@ -55,6 +55,19 @@ class LocalCliSyncTests(unittest.TestCase):
         self.assertEqual(self.accounts.index['activeId'], row['id'])
         self.assertEqual(json.loads((self.home/'auth.json').read_text(encoding='utf-8'))['OPENAI_API_KEY'], 'fixture-key')
 
+    def test_restore_saved_codex_files_after_profile_removal(self):
+        before = self.accounts.snapshot_files()
+        row = self.accounts.add_api({'name': 'Fixture', 'baseUrl': 'https://api.example/v1',
+                                     'apiKey': 'fixture-key', 'model': 'fixture-model'})['accounts'][-1]
+        private_bytes(self.home/'config.toml', b'model="selected"\n')
+        private_json(self.home/'auth.json', {'OPENAI_API_KEY': 'fixture-key'})
+        self.accounts.mark_active(row['id'])
+        result = self.sync.restore('codex', {'files': before, 'activeId': 'f'*32})
+        self.assertEqual(result['status'], 'restored')
+        self.assertEqual(self.accounts.snapshot_files(), before)
+        self.assertIsNone(self.accounts.index['activeId'])
+        self.assertIsNone(self.accounts.index['activeStamp'])
+
     def test_live_codex_daemon_blocks_shared_config_mutation(self):
         self.bridge.cli_sessions.daemon_may_be_running.return_value = True
         with patch('bridge.features.accounts.cli_sync.DesktopApp') as desktop:
