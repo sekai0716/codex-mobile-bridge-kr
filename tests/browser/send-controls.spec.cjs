@@ -67,10 +67,10 @@ async function prepare(page,initialRows=[],sync=false){
       if(path.pathname.endsWith('/queue-send')){
         const body=JSON.parse(options.body);fixture.queueWrites.push(body);
         const finish=()=>{
+          const row=fixture.meta.submissions.find(item=>item.id===body.id);
+          fixture.meta={...fixture.meta,submissions:fixture.meta.submissions.filter(item=>item.id!==body.id)};
           if(sync){
-            const row=fixture.meta.submissions.find(item=>item.id===body.id);
             fixture.dispatchedAt=performance.now();fixture.syncVersion=3;
-            fixture.meta={...fixture.meta,submissions:[]};
             fixture.extraRows=[...fixture.extraRows,{key:'native-input',text:row.text,role:'user',kind:'userMessage',order:3,version:'1'}];
           }
           return response({status:'accepted',id:body.id});
