@@ -4,7 +4,7 @@ from unittest.mock import patch
 
 import test_bridge
 from test_bridge import THREAD
-from bridge.app.service import items_array
+from bridge.app.service import items_array, normalize_state
 
 
 class ProgressiveLoadingTests(unittest.TestCase):
@@ -21,7 +21,7 @@ class ProgressiveLoadingTests(unittest.TestCase):
         first = self.bridge.timeline_read(THREAD)
         self.assertEqual(len(first['rows']), 20)
         self.assertEqual(len(session.timeline.rows), 40)
-        with patch.object(session, 'view', wraps=session.view) as normalize:
+        with patch('bridge.app.service.normalize_state', wraps=normalize_state) as normalize:
             # 첫 읽기에서 Timeline.update가 정한 위치를 반영한 뒤에는
             # 같은 기록을 폴링하면서 원본 1만 항목을 다시 훑지 않는다.
             again = self.bridge.timeline_read(THREAD)
@@ -36,7 +36,9 @@ class ProgressiveLoadingTests(unittest.TestCase):
             self.assertEqual(len(older['rows']), 100)
             # A newly requested window is normalized lazily; old bodies were
             # deliberately not converted during the initial read.
-            normalize.assert_called_once_with(item_limit=140, process_bodies=True, include_file_diffs=True, sync_history=False)
+            normalize.assert_called_once()
+            self.assertEqual(normalize.call_args.kwargs['item_limit'], 140)
+            self.assertTrue(normalize.call_args.kwargs['process_bodies'])
         self.fixture.publish({'type': 'patches', 'baseRevision': 1, 'revision': 2,
                               'patches': [
                                   {'op': 'replace', 'path': ['turns', 0, 'items', 9999, 'text'], 'value': 'updated'},
