@@ -11,6 +11,11 @@ from bisect import bisect_right
 _STRING = re.compile(rb'["\\\x00-\x1f]')
 _NUMBER = re.compile(rb'-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[Ee][+-]?[0-9]+)?\Z')
 _SPACE = b' \r\n\t'
+# Bound peak memory on the native decoder path. Larger IPC frames and native
+# streams without a declared length still use the incremental reader.
+_BOUNDED_FRAME_BYTES = 8 * 1024 * 1024
+_MAX_DEPTH = 128
+_MAX_SCALAR_BYTES = 129
 # Fields read as identifiers, routing/permission metadata or file evidence
 # retain their original values. Other history leaves are presentation bodies.
 _ITEM_METADATA = frozenset({
@@ -188,12 +193,21 @@ class FrameReader:
                 raise ValueError('Invalid JSON escape')
         raise ValueError('Unterminated JSON string')
 
-    def retain_decoded(self, value, path=()):
+    def retain_decoded(self, value, path=(), *, depth=None):
         """Apply history-leaf storage to an already bounded decoded record."""
+        if depth is not None:
+            if depth > _MAX_DEPTH:
+                raise ValueError('JSON nesting exceeds IPC decoder budget')
+            depth += 1
         if isinstance(value, dict):
-            return {key: self.retain_decoded(part, (*path, key)) for key, part in value.items()}
+            # A patch's value has the history policy of its destination, even
+            # if the sender serializes the value before the path.
+            patch = depth is not None and path[:3] == ('params', 'change', 'patches') and len(path) == 4
+            return {key: self.retain_decoded(part,
+                    self.patch_target(value.get('path')) if patch and key == 'value' else (*path, key), depth=depth)
+                    for key, part in value.items()}
         if isinstance(value, list):
-            return [self.retain_decoded(part, (*path, index)) for index, part in enumerate(value)]
+            return [self.retain_decoded(part, (*path, index), depth=depth) for index, part in enumerate(value)]
         if not isinstance(value, str) or len(value) <= 4096:
             return value
         retain = self.history_leaf(path)
@@ -201,14 +215,21 @@ class FrameReader:
             return value
         if self.storage is None:
             self.storage = _Storage()
-        raw = value.encode('utf-8', errors='surrogatepass')
+        # Keep the same sparse seek index as streamed bodies. Paging a large
+        # stored item can then start near its requested character offset.
+        index, digest, size = [(0, 0)], hashlib.sha256(), 0
         with self.storage.lock:
             offset = self.storage.end
             self.storage.file.seek(offset)
-            self.storage.file.write(raw)
-            self.storage.end += len(raw)
-        return StoredString(value[:1024], self.storage, offset, len(raw), len(value),
-                            hashlib.sha256(raw).hexdigest(), [(0, 0)])
+            for start in range(0, len(value), 64 * 1024):
+                chunk = value[start:start + 64 * 1024].encode('utf-8', errors='surrogatepass')
+                if size - index[-1][1] >= 64 * 1024:
+                    index.append((start, size))
+                self.storage.file.write(chunk)
+                size += len(chunk)
+                digest.update(chunk)
+            self.storage.end += size
+        return StoredString(value[:1024], self.storage, offset, size, len(value), digest.hexdigest(), index)
 
     def history_leaf(self, path):
         if path[:1] == ('pending-patch-value',):
@@ -257,7 +278,7 @@ class FrameReader:
         return value
 
     def value(self, path=(), depth=0):
-        if depth > 128:
+        if depth > _MAX_DEPTH:
             raise ValueError('JSON nesting exceeds IPC decoder budget')
         marker = self.space()
         if marker == b'"':
@@ -296,7 +317,7 @@ class FrameReader:
                 if separator != b',':
                     raise ValueError('Expected a JSON separator')
         atom = bytearray()
-        while marker and marker not in b',]}' + _SPACE and len(atom) <= 128:
+        while marker and marker not in b',]}' + _SPACE and len(atom) < _MAX_SCALAR_BYTES:
             atom.extend(self.take())
             marker = self.peek()
         if atom not in (b'true', b'false', b'null') and not _NUMBER.fullmatch(atom):
@@ -306,10 +327,40 @@ class FrameReader:
     def read(self, *, allow_eof=False):
         if allow_eof and not self.peek():
             return None
+        if self.remaining is not None and self.remaining + len(self.buffer) - self.pos <= _BOUNDED_FRAME_BYTES:
+            return self._read_bounded()
         message = self.value()
         if not isinstance(message, dict) or self.space():
             raise ValueError('Invalid JSON frame')
         return message
+
+    def _read_bounded(self):
+        """Decode one bounded IPC frame and spool its large history leaves."""
+        def number(convert):
+            def parse(atom):
+                if len(atom) > _MAX_SCALAR_BYTES:
+                    raise ValueError('Invalid JSON scalar')
+                return convert(atom)
+            return parse
+
+        def invalid_constant(_):
+            raise ValueError('Invalid JSON scalar')
+
+        raw = bytearray()
+        while self.peek():
+            raw.extend(self.buffer[self.pos:])
+            self.pos = len(self.buffer)
+        try:
+            # Explicit decoding keeps the wire UTF-8 only. json.loads(bytes)
+            # also accepts BOM-marked UTF-16 and UTF-32 inputs.
+            message = json.loads(raw.decode('utf-8'), parse_int=number(int),
+                                 parse_float=number(float), parse_constant=invalid_constant)
+        except RecursionError as exc:
+            raise ValueError('JSON nesting exceeds IPC decoder budget') from exc
+        del raw
+        if not isinstance(message, dict):
+            raise ValueError('Invalid JSON frame')
+        return self.retain_decoded(message, depth=0)
 
 
 class JsonLine:

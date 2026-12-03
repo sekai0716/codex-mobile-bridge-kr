@@ -205,6 +205,44 @@ class LargeSnapshotTests(unittest.TestCase):
 
 
 class FrameBudgetTests(unittest.TestCase):
+    @staticmethod
+    def read_frame(packet, chunk=1024 * 1024):
+        stream = Mock()
+        stream.recv.side_effect = (packet[i:i+chunk] for i in range(0, len(packet), chunk))
+        return FrameReader(stream, len(packet), chunk).read()
+
+    def test_bounded_snapshot_keeps_binary_previews_and_retrievable_unicode_body(self):
+        text = ('source line\n한글🚀' * 15000) + '\nlast line'
+        image = 'data:image/png;base64,' + 'QUJD' * 25000
+        url = 'https://example.test/' + 'x' * 5000
+        item = {'id': 'native-item', 'text': text, 'imageUrl': image, 'url': url}
+        state = {'turns': [{'items': [item]}]}
+        packet = json.dumps({'params': {'change': {'conversationState': state}}},
+                            ensure_ascii=False).encode('utf-8')
+
+        decoded = self.read_frame(packet, chunk=32768)['params']['change']['conversationState']['turns'][0]['items'][0]
+        with patch('bridge.clients.codex.ipc_json._BOUNDED_FRAME_BYTES', 0):
+            streamed = self.read_frame(packet, chunk=32768)['params']['change']['conversationState']['turns'][0]['items'][0]
+        for key in ('text', 'imageUrl'):
+            self.assertIsInstance(decoded[key], StoredString)
+            self.assertEqual(decoded[key].digest, streamed[key].digest)
+            self.assertEqual(decoded[key].slice(68000, 70000), item[key][68000:70000])
+        self.assertEqual(decoded['url'], url)
+        self.assertIs(type(decoded['url']), str)
+        self.assertEqual(decoded['id'], item['id'])
+
+    def test_bounded_frame_preserves_streaming_validation(self):
+        invalid = [b'{"v":NaN}', b'{"v":Infinity}', b'{"v":' + b'1' * 130 + b'}',
+                   b'{"v":' + b'[' * 128 + b'0' + b']' * 128 + b'}',
+                   b'{"v":"\xff"}', '{"v":1}'.encode('utf-16'), b'[]', b'{}{}']
+        for packet in invalid:
+            with self.subTest(length=len(packet), prefix=packet[:12]):
+                with self.assertRaises(ValueError):
+                    self.read_frame(packet)
+                with patch('bridge.clients.codex.ipc_json._BOUNDED_FRAME_BYTES', 0):
+                    with self.assertRaises(ValueError):
+                        self.read_frame(packet)
+
     def test_receive_uses_bounded_chunks_and_accepts_fragmented_header(self):
         stream = Mock()
         stream.recv.side_effect = [b'\x01', b'\x00\x00', b'\x00']
@@ -250,14 +288,14 @@ class FrameBudgetTests(unittest.TestCase):
                 payload = {'path': target, 'value': text} if order == 'before' else {'value': text, 'path': target}
                 source = {'params': {'change': {'patches': [payload, {'value': text, 'path': ['title']}]}}}
                 packet = json.dumps(source, ensure_ascii=False).encode()
-                stream = Mock()
-                stream.recv.side_effect = (packet[i:i+17] for i in range(0, len(packet), 17))
-                result = FrameReader(stream, len(packet), 17).read()['params']['change']['patches']
-                self.assertEqual(result[0]['path'], target)
-                self.assertIsInstance(result[0]['value'], StoredString)
-                self.assertEqual(result[0]['value'].slice(1331, 14402), text[1331:14402])
-                self.assertEqual(result[1]['value'], text)
-                self.assertIs(type(result[1]['value']), str)
+                for bound in (0, len(packet)):
+                    with self.subTest(bound=bound), patch('bridge.clients.codex.ipc_json._BOUNDED_FRAME_BYTES', bound):
+                        result = self.read_frame(packet, chunk=17)['params']['change']['patches']
+                        self.assertEqual(result[0]['path'], target)
+                        self.assertIsInstance(result[0]['value'], StoredString)
+                        self.assertEqual(result[0]['value'].slice(1331, 14402), text[1331:14402])
+                        self.assertEqual(result[1]['value'], text)
+                        self.assertIs(type(result[1]['value']), str)
 
     def test_outbound_budget_does_not_expand_with_snapshot_budget(self):
         self.assertEqual(DesktopIPC.MAX_REQUEST, 64 * 1024 * 1024)
