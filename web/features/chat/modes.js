@@ -196,7 +196,7 @@ class WorkModes {
         actions.append(button(this.statusBusy==='active'?t('목표 재개 중…'):t('목표 재개'),'goal-status primary',()=>this.setStatus('active'),this.busy()));
       }
       if(goal.status==='paused'&&caps?.goalEdit!==false)actions.append(button(t('목표 수정'),'goal-edit secondary',()=>{this.editing=true;this.editText=goal.objective;this.render();this.goalRoot.querySelector('.goal-editor')?.focus();},this.busy()));
-      actions.append(button(this.cancelBusy?t('목표 삭제 중…'):t('명확한 목표'),'goal-cancel secondary',()=>this.cancel(),this.busy()));
+      actions.append(button(this.cancelBusy?t('목표 삭제 중…'):t('关闭目标'),'goal-cancel secondary',()=>this.cancel(),this.busy()));
       this.goalRoot.append(node('p',t(caps?.goalPauseStops?'대상을 일시 중지하면 현재 대상 작업이 중지됩니다.。':'목표를 일시중지하거나 지워도 현재 응답은 중단되지 않습니다. 중지하려면 중지를 사용하세요.'),'muted'));
       if(goal.status==='active')this.goalRoot.append(node('p',t('목표를 편집하기 전에 일시중지하세요.'),'muted'));
       if(this.editing&&goal.status==='paused'){

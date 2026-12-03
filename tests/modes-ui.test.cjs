@@ -78,13 +78,24 @@ test('paused and active goals expose resume and pause actions',async()=>{
  assert.match(ui.text(),/Goal active|목표 활성/);
 });
 
-test('limited goals can pause and complete goals can be cleared',()=>{
- const ui=fixture();
+test('pause and clear use distinct goal labels and actions',async()=>{
+ const ui=fixture(),actions=[];
+ ui.panel.onStatus=payload=>actions.push(payload.status);
+ ui.panel.onCancel=()=>actions.push('clear');
  ui.panel.render({status:'idle',connected:true,host:'local',goal:{objective:'Work',status:'usageLimited'}},'send',false);
- assert.match(ui.text(),/목표 사용량 한도 도달/);assert.match(ui.text(),/명확한 목표/);
- assert.ok(ui.find(n=>(n.className||'').includes('goal-status')));
+ assert.match(ui.text(),/목표 사용량 한도 도달/);
+ const pause=ui.find(n=>(n.className||'').includes('goal-status'));
+ const clear=ui.find(n=>(n.className||'').includes('goal-cancel'));
+ assert.equal(pause.textContent,'목표 일시 중지');
+ assert.equal(clear.textContent,'목표 삭제');
+ await pause.onclick();
+ await ui.find(n=>(n.className||'').includes('goal-cancel')).onclick();
+ assert.deepEqual(actions,['paused','clear']);
+ ui.language();ui.panel.render();
+ assert.match(ui.text(),/Pause goal/);assert.match(ui.text(),/Clear goal/);
  ui.panel.render({status:'idle',connected:true,host:'local',goal:{objective:'Work',status:'complete'}},'send',false);
- assert.match(ui.text(),/목표 완료/);assert.ok(ui.find(n=>(n.className||'').includes('goal-cancel')));
+ assert.match(ui.text(),/Goal completed/);
+ assert.ok(ui.find(n=>(n.className||'').includes('goal-cancel')));
 });
 
 test('Goal mode is disabled when the desktop runtime is unavailable',()=>{
