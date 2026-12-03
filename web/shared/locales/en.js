@@ -3024,6 +3024,7 @@ const messages={
   "设定目标后持续执行，直到完成、暂停或取消。": "Keep working toward a goal until complete, paused, or cancelled.",
   "正在开启原生目标…": "Starting native goal…",
   "目标等待处理": "Goal needs attention",
+  "问题解决后，先选择“暂停目标”，再选择“恢复目标”。": "After resolving the issue, select “Pause goal”, then “Resume goal”.",
   "目标已达到用量限制": "Goal reached usage limit",
   "目标已达到预算限制": "Goal reached budget limit",
   "目标已完成": "Goal completed",

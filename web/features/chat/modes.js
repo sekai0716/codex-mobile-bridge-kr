@@ -174,7 +174,7 @@ class WorkModes {
     const node=(tag,text,cls)=>{const el=document.createElement(tag);el.textContent=text;if(cls)el.className=cls;return el;};
     const button=(text,cls,onclick,disabled)=>{const el=node('button',text,cls);el.type='button';el.disabled=!!disabled;el.onclick=onclick;return el;};
     if(goal){
-      const labels={active:'목표 활성',paused:'목표가 일시중지됨',blocked:'목표에 주의가 필요함',usageLimited:'목표 사용량 한도 도달',budgetLimited:'목표가 예산 한도에 도달했습니다.',complete:'목표 완료'};
+      const labels={active:'목표 활성',paused:'목표가 일시중지됨',blocked:'目标等待处理',usageLimited:'목표 사용량 한도 도달',budgetLimited:'목표가 예산 한도에 도달했습니다.',complete:'목표 완료'};
       const details=document.createElement('details');details.open=expanded;
       details.append(node('summary',t(labels[goal.status]||'목표 상태')));
       details.append(node('p',goal.objective));
@@ -197,6 +197,9 @@ class WorkModes {
       }
       if(goal.status==='paused'&&caps?.goalEdit!==false)actions.append(button(t('목표 수정'),'goal-edit secondary',()=>{this.editing=true;this.editText=goal.objective;this.render();this.goalRoot.querySelector('.goal-editor')?.focus();},this.busy()));
       actions.append(button(this.cancelBusy?t('목표 삭제 중…'):t('关闭目标'),'goal-cancel secondary',()=>this.cancel(),this.busy()));
+      if(goal.status==='blocked'&&caps?.goalPause!==false&&caps?.goalResume!==true){
+        this.goalRoot.append(node('p',t('问题解决后，先选择“暂停目标”，再选择“恢复目标”。'),'muted'));
+      }
       this.goalRoot.append(node('p',t(caps?.goalPauseStops?'대상을 일시 중지하면 현재 대상 작업이 중지됩니다.。':'목표를 일시중지하거나 지워도 현재 응답은 중단되지 않습니다. 중지하려면 중지를 사용하세요.'),'muted'));
       if(goal.status==='active')this.goalRoot.append(node('p',t('목표를 편집하기 전에 일시중지하세요.'),'muted'));
       if(this.editing&&goal.status==='paused'){

@@ -78,6 +78,29 @@ test('paused and active goals expose resume and pause actions',async()=>{
  assert.match(ui.text(),/Goal active|목표 활성/);
 });
 
+test('a blocked goal explains how to reach Resume outside the collapsed details',async()=>{
+ const ui=fixture(),view={...idle,goal:{objective:'Work',status:'blocked'}};
+ const guide='막힌 문제가 해결되면 ‘목표 일시 중지’를 누른 뒤 ‘목표 재개’를 누르세요.';
+ const actions=[];
+ ui.panel.onStatus=({status})=>{
+  actions.push(status);
+  ui.panel.render({...view,goal:{...view.goal,status}});
+ };
+ ui.panel.render(view,'send',false);
+ assert.equal(ui.goalRoot.firstElementChild.open,false);
+ assert.equal(ui.goalRoot.firstElementChild.firstElementChild.textContent,'목표 진행 불가');
+ assert.ok(ui.goalRoot.children.some(n=>n.textContent===guide));
+ ui.panel.render({...view,capabilities:{goal:true,goalPause:false}});
+ assert.doesNotMatch(ui.text(),/막힌 문제가 해결되면/);
+ ui.panel.render(view);
+ await ui.find(n=>n.textContent==='목표 일시 중지').onclick();
+ assert.doesNotMatch(ui.text(),/막힌 문제가 해결되면/);
+ await ui.find(n=>n.textContent==='목표 재개').onclick();
+ assert.deepEqual(actions,['paused','active']);
+ ui.language();ui.panel.render(view);
+ assert.match(ui.text(),/After resolving the issue, select “Pause goal”, then “Resume goal”/);
+});
+
 test('pause and clear use distinct goal labels and actions',async()=>{
  const ui=fixture(),actions=[];
  ui.panel.onStatus=payload=>actions.push(payload.status);
