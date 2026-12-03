@@ -1788,7 +1788,7 @@ function renderQueue(rows){
           const current=()=>chatTimeline===timeline&&!timeline?.abort?.signal.aborted&&draftGateway===gateway&&
             currentId===target&&currentHost===host&&codexDraftScope?.account===account;
           const attempt=uuid();
-          const trace=startCodexSendRender(timeline,current,attempt,'queue-send',row.id,performance.now());
+          const trace=startCodexSendRender(timeline,current,attempt,'queue-send',row.id,globalThis.performance?.now());
           queuedSends.add(key);now.disabled=true;
           try{
             const result=await api(sessionUrl(target,'queue-send',host),{id:row.id,version:row.version,expectedAccount:account,
@@ -1831,7 +1831,7 @@ function composerCanSend(){
 function uuid(){const bytes=crypto.getRandomValues(new Uint8Array(16));bytes[6]=(bytes[6]&15)|64;bytes[8]=(bytes[8]&63)|128;const h=[...bytes].map(x=>x.toString(16).padStart(2,'0')).join('');return h.slice(0,8)+'-'+h.slice(8,12)+'-'+h.slice(12,16)+'-'+h.slice(16,20)+'-'+h.slice(20);}
 $('composer').onsubmit=async event=>{
   event.preventDefault();
-  const startedAt=performance.now();
+  const startedAt=globalThis.performance?.now();
   if(composerToolbar.localCompose){
     const key='pending:'+chatKey();
     let provisional=composerDrafts?.temporaryPending.get(key);

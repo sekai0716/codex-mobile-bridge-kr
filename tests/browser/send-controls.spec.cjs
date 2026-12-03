@@ -868,7 +868,8 @@ test('queued message exposes Send now and repeated clicks keep its ID and the cu
   const now=page.locator('#queued').getByRole('button',{name:'지금 보내기',exact:true});
   await expect(now).toBeVisible();await page.screenshot({path:testInfo.outputPath('queued-send-now.png')});
   await now.click();await expect(now).toBeDisabled();await now.dispatchEvent('click');
-  expect(await page.evaluate(()=>sendControlsFixture.queueWrites)).toEqual([{id,version,expectedAccount:'c'.repeat(64)}]);
+  expect(await page.evaluate(()=>sendControlsFixture.queueWrites)).toEqual([{id,version,expectedAccount:'c'.repeat(64),
+    diagnosticAttempt:expect.stringMatching(/^[0-9a-f-]{36}$/)}]);
   await page.evaluate(()=>sendControlsFixture.finishQueue());
   await expect(now).toHaveCount(0);await expect(page.locator('#message')).toHaveValue('보내지 않은 새 초안');
   expect(await page.evaluate(()=>sendControlsFixture.writes.length)).toBe(0);
