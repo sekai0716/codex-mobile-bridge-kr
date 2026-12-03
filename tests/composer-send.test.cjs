@@ -16,7 +16,7 @@ function fixture({durable=true,request,local=storage(),temporary=storage(),coord
   const context={composerToolbar:{actionMode:()=>nodes['send-mode'].value==='auto'
       ?deriveComposerAction({running:context.state.status==='active'}).mode:nodes['send-mode'].value},
     $:id=>nodes[id],t:value=>value,BridgeI18n:{locale:()=> 'ko-KR'},
-    codexQuotes:null,sending:false,currentId:'fixture',currentHost:'local',state:{},currentAccess:()=>({canSend:true}),
+    codexQuotes:null,sending:false,currentId:'fixture',currentHost:'local',state:{},chatTimeline:null,currentAccess:()=>({canSend:true}),
     attachments:{ready:()=>true,ids:()=>['attachment'],references:()=>[],rows:[{id:'attachment'}],setLocked(){},clear(){}},
     renderCodexWorkModes(){},workModes:{value:()=> 'default',render(){},submitted(){}},invalidSkills:new Set(),selectedSkills:new Set(['skill']),
     codexProvisionalDrafts:new Map(),composerDrafts:drafts,codexDraftScope:durable?scope:null,messageManagement:null,renderQueue(){},
@@ -34,6 +34,22 @@ function fixture({durable=true,request,local=storage(),temporary=storage(),coord
     submit:()=>nodes.composer.onsubmit({preventDefault(){}}),
     pending:()=>durable?drafts.pendingSend(scope):JSON.parse(temporary.getItem('pending:local|fixture'))};
 }
+
+test('late acknowledgement refreshes the matching chat and account only',async()=>{
+  for(const change of ['none','account','gateway','view']){
+    let receipt,refreshes=0;
+    const ui=fixture({request:()=>new Promise(resolve=>receipt=resolve)});
+    ui.context.chatTimeline={sync:{refreshLatest(){refreshes++;}}};
+    const task=ui.submit();
+    while(!receipt)await new Promise(setImmediate);
+    if(change==='account')ui.context.state={draftAccountIdentity:'other'};
+    if(change==='gateway')ui.context.draftGateway='other';
+    if(change==='view')ui.context.chatTimeline={sync:{refreshLatest(){refreshes++;}}};
+    receipt({status:'accepted'});await task;
+    assert.equal(ui.calls.length,1);
+    assert.equal(refreshes,change==='none'?1:0);
+  }
+});
 
 for(const durable of [true,false]){
   for(const [status,mode] of [['idle','send'],['active','queue']])test(`default composer ${status} submits ${mode} with ${durable?'durable':'legacy'} tracking`,async()=>{

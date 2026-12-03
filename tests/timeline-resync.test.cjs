@@ -20,7 +20,9 @@ test('history expansion during catch-up restarts bounded resync without clearing
 });
 
 function syncProjection(){
- const context=vm.createContext({queueMicrotask,window:{},chatTurnStopped:status=>['interrupted','failed'].includes(status)});
+ const events={addEventListener(){},removeEventListener(){}};
+ const context=vm.createContext({queueMicrotask,AbortController,document:events,window:{...events,BridgeChatSync:{foreground:()=>true}},
+  chatTurnStopped:status=>['interrupted','failed'].includes(status)});
  vm.runInContext(fs.readFileSync('web/features/chat/timeline-sync.js','utf8'),context);
  return vm.runInContext('({mergeChatSyncRows,carryChatSyncContext,ChatTimelineSync})',context);
 }
@@ -39,6 +41,71 @@ test('opening process disclosure drains every page and closing cancels further r
  sync.read=async()=>{calls.push({});sync.disclosure('turn',false);return {rows:[],next:'next'};};
  sync.disclosure('turn',true);await new Promise(setImmediate);
  assert.equal(calls.length,1);
+});
+
+test('a held history range cannot block the next watch or overwrite the active row',async()=>{
+ const {ChatTimelineSync}=syncProjection(),abort=new AbortController(),renders=[];
+ const sync=new ChatTimelineSync({target:{},host:{abort,active:()=>true,following:true,
+  renderSync:page=>renders.push({status:page.value?.meta.status,rows:Array.from(page.rows,row=>row.text)})}});
+ const row=(key,text)=>({key,text,role:'user'});
+ const recent=(version,rows)=>({sourceVersion:version,index:rows,rows,meta:{status:'active'}});
+ const versions=[recent('one',[row('anchor','Anchor'),row('active','Running')]),
+  recent('two',[row('anchor','Anchor'),row('active','Finished')])];
+ sync.mergeRecent(recent('base',[row('anchor','Anchor')]));
+ sync.keepRange({start:'older',end:'anchor'});
+ sync.enabled=true;
+ let release,watched=0,ranges=0,beforeRelease;
+ const range=new Promise(resolve=>release=resolve);
+ sync.pause=async()=>{};
+ sync.read=async mode=>{
+  if(mode==='watch'){
+   watched++;
+   if(watched===3){
+    beforeRelease={ranges,text:renders.at(-1).rows.at(-1)};
+    release({rows:[row('older','Old row'),row('anchor','Anchor'),row('active','Stale')]});
+    await new Promise(setImmediate);
+    abort.abort();return null;
+   }
+   return {version:versions[0].sourceVersion};
+  }
+  if(mode==='range'){ranges++;return range;}
+  assert.equal(mode,'recent');return versions.shift();
+ };
+ await sync.updates();
+ assert.equal(watched,3);
+ assert.deepEqual(beforeRelease,{ranges:1,text:'Finished'});
+ assert.deepEqual(renders.at(-1).rows,['Old row','Anchor','Finished']);
+});
+
+test('a disjoint recent page paints immediately at the bottom and preserves a history reader cursor',()=>{
+ const {ChatTimelineSync}=syncProjection(),abort=new AbortController(),renders=[];
+ const sync=new ChatTimelineSync({target:{},host:{abort,active:()=>true,following:false,
+  renderSync:page=>renders.push({status:page.value?.meta.status,before:page.before,rows:Array.from(page.rows,row=>row.key)})}});
+ const recent=(key,before,status)=>({sourceVersion:key,index:[{key}],rows:[{key}],before,hasMore:true,meta:{status}});
+ sync.mergeRecent(recent('old','old-cursor','idle'));
+ sync.mergeRecent(recent('new','new-cursor','active'));
+ assert.deepEqual(renders.at(-1),{status:'active',before:'old-cursor',rows:['old']});
+ assert.equal(sync.deferred.sourceVersion,'new');
+ sync.host.following=true;sync.latest();
+ assert.deepEqual(renders.at(-1),{status:'active',before:'new-cursor',rows:['new']});
+ sync.mergeRecent(recent('next','next-cursor','active'));
+ assert.deepEqual(renders.at(-1),{status:'active',before:'next-cursor',rows:['next']});
+});
+
+test('a late manual history reply cannot repopulate a replaced recent window',async()=>{
+ const {ChatTimelineSync}=syncProjection(),abort=new AbortController();
+ const sync=new ChatTimelineSync({target:{},host:{abort,active:()=>true,following:true,renderSync(){}}});
+ const recent=(key,before)=>({sourceVersion:key,index:[{key}],rows:[{key}],before,hasMore:true,meta:{status:'active'}});
+ let resolve,signal;
+ sync.read=(_mode,_params,_source,current)=>{signal=current;return new Promise(done=>resolve=done);};
+ sync.mergeRecent(recent('old','old-cursor'));
+ const older=sync.readOlder('old-cursor',20);
+ sync.mergeRecent(recent('new','new-cursor'));
+ assert.equal(signal.aborted,true);
+ resolve({rows:[{key:'stale'}],before:'stale-cursor',hasMore:true});
+ await older;
+ assert.equal(sync.before,'new-cursor');
+ assert.deepEqual(Array.from(sync.rows,row=>row.key),['new']);
 });
 test('a visible running process drains its older pages without waiting for a disclosure click',async()=>{
  const {ChatTimelineSync}=syncProjection(),calls=[];

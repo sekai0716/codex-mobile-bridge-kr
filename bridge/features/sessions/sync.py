@@ -162,7 +162,7 @@ def _conditional(index, rows, version, known=None, ifVersion=None):
             **({'reusedBytes': reused_bytes} if reused_bytes else {})}
 
 
-def page(timeline, mode, *, known=None, ifVersion=None, omitTurn=(), indexOnly=False, heldText=(), **options):
+def page(timeline, mode, *, known=None, ifVersion=None, omitTurn=(), indexOnly=False, heldText=(), queue_revision=None, **options):
     if mode == 'range':
         options.setdefault('limit', 100)
     selected, before, has_more, complete = select_page(timeline, mode, **options)
@@ -216,8 +216,11 @@ def page(timeline, mode, *, known=None, ifVersion=None, omitTurn=(), indexOnly=F
     if mode == 'range' and not selected and timeline.meta.get('syncSourceComplete'):
         deleted = sorted(key for key in {*list(known or ()), options['start'], options['end']}
                          if key not in present)
-    version = digest([[{k: v for k, v in item.items() if k != 'order'} for item in index],
-                      list(turns), before, has_more, coverage])
+    version_input = [[{k: v for k, v in item.items() if k != 'order'} for item in index],
+                     list(turns), before, has_more, coverage]
+    if queue_revision is not None:
+        version_input.append(queue_revision)
+    version = digest(version_input)
     result = _conditional(index, [] if indexOnly else rows, version, known, ifVersion)
     if heldText:
         # The client can reuse a text body proved identical to this authorized
@@ -322,25 +325,35 @@ def wait_for_watch(read, wait_ms, source=None):
     return {**value, 'waitSupported': True}
 
 
-def watch(timeline, *, ifVersion=None):
+def watch(timeline, *, ifVersion=None, queue_revision=None):
     control = timeline.meta.get('syncControl', {key: timeline.meta.get(key) for key in
         ('status', 'connected', 'connecting', 'requests', 'goal', 'access', 'permissionMode', *CONTEXT_FIELDS)})
-    version = digest([timeline.meta.get('syncSourceRevision'), control,
-                      [(row['key'], row['version'], row.get('turnStatus'), row.get('status'), row.get('timestamp'), row.get('model'), row.get('effort'))
-                       for row in timeline.rows[-20:]]])
+    version_input = [timeline.meta.get('syncSourceRevision'), control,
+                     [(row['key'], row['version'], row.get('turnStatus'), row.get('status'), row.get('timestamp'), row.get('model'), row.get('effort'))
+                      for row in timeline.rows[-20:]]]
+    if queue_revision is not None:
+        version_input.append(queue_revision)
+    version = digest(version_input)
     return {'version': version, 'notModified': version == ifVersion}
 
 
-def read(timeline, mode, **options):
+def read(timeline, mode, *, queue_meta=None, **options):
     if mode == 'process':
         return process(timeline, **options)
     if mode == 'body':
         return body(timeline, **options)
+    # 대기열만 바뀌어도 최근 페이지를 갱신하되 기록 본문은 재사용한다.
+    queue_revision = None
+    if mode in ('recent', 'watch') and queue_meta and queue_meta.get('submissions'):
+        entries = [[row['id'], row['version']] for row in queue_meta['submissions']]
+        queue_revision = digest([queue_meta.get('draftAccountIdentity'), entries])
     if mode == 'watch':
-        return watch(timeline, **options)
-    result = page(timeline, mode, **options)
+        return watch(timeline, queue_revision=queue_revision, **options)
+    result = page(timeline, mode, queue_revision=queue_revision, **options)
     if mode == 'recent':
-        result['sourceVersion'] = watch(timeline)['version']
+        result['sourceVersion'] = watch(timeline, queue_revision=queue_revision)['version']
+        if queue_meta is not None:
+            result['meta'].update(queue_meta)
     return result
 
 

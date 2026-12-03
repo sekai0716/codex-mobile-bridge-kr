@@ -220,6 +220,21 @@ class TimelineTests(unittest.TestCase):
         change['added']=100001;source['sequence']=3;timeline.update(source)
         self.assertNotEqual(timeline.rows[-1]['version'],version)
 
+    def test_recent_file_diff_version_resolves_in_the_full_history_index(self):
+        def edited_turn(identifier, patch):
+            return {'id': identifier, 'status': 'completed', 'messages': [], 'fileChanges': [
+                {'path': 'a.py', 'added': 1, 'removed': 0, 'diff': patch}], 'fileChangesBasis': 'net'}
+
+        latest = edited_turn('latest', '+current change')
+        recent, history = Timeline(), Timeline()
+        recent.update({'sequence': 1, 'turns': [latest]}, conversation=True)
+        history.update({'sequence': 1, 'turns': [edited_turn('old', '+earlier change'), latest]}, conversation=True)
+
+        row = recent.rows[0]
+        detail = history.detail(history.cursor(row['key']), version=row['version'], file_index=0)
+        self.assertEqual(detail['text'], '+current change')
+        self.assertEqual(detail['version'], row['version'])
+
     def test_file_summary_preserves_all_paths_beyond_fifty_and_generic_detail(self):
         files=[{'path':'/repo/file-'+str(i)+'.py','added':i,'removed':1,'diff':'PRIVATE_PATCH'} for i in range(125)]
         source={'sequence':1,'turns':[{'id':'many','status':'completed','fileChanges':files,'messages':[

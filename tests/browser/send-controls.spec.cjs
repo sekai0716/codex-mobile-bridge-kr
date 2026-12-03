@@ -4,11 +4,11 @@ const {readFileSync}=require('node:fs');
 const path=require('node:path');
 
 // 실제 페이지와 전송 콜백을 사용하되 모든 채팅 읽기·쓰기는 메모리에서 끝낸다.
-async function prepare(page,initialRows=[]){
+async function prepare(page,initialRows=[],sync=false){
   await page.goto('/?case=session-menu');
   await expect(page.locator('#bootstrap-status')).toBeHidden();
   await page.waitForFunction(()=>typeof openChat==='function');
-  await page.evaluate(async initialRows=>{
+  await page.evaluate(async ({initialRows,sync})=>{
     await BridgeFeatures.load('chat');
     const id='11111111-1111-4111-8111-111111111111',original=window.fetch;
     const fixture=window.sendControlsFixture={writes:[],quotaReads:[],settingsWrites:[],queueWrites:[],uploadWrites:[],edits:[],managedQueue:[],details:[],reply:'accepted'};
@@ -19,6 +19,17 @@ async function prepare(page,initialRows=[]){
     const response=data=>new Response(JSON.stringify(data),{status:200,headers:{'Content-Type':'application/json'}});
     window.fetch=async(url,options={})=>{
       const path=new URL(url,location.origin);
+      if(sync&&path.pathname.endsWith('/sync')){
+        const mode=path.searchParams.get('mode');
+        if(mode==='watch')return new Promise((_,reject)=>{
+          fixture.watching=true;
+          options.signal.addEventListener('abort',()=>{fixture.watching=false;reject(new DOMException('aborted','AbortError'));},{once:true});
+        });
+        if(mode==='recent'){
+          const page=fixture.page();
+          return response({...page,index:page.rows,sourceVersion:'v'+(fixture.syncVersion||1)});
+        }
+      }
       if(path.pathname.endsWith('/timeline'))return response(fixture.page());
       if(path.pathname.endsWith('/changes'))return new Promise((resolve,reject)=>{
         const cancel=()=>reject(new DOMException('aborted','AbortError'));
@@ -27,7 +38,14 @@ async function prepare(page,initialRows=[]){
       });
       if(path.pathname.endsWith('/subagents'))return response({agents:[]});
       if(path.pathname.endsWith('/detail')){fixture.details.push(path.search);return response({version:Number(path.searchParams.get('version')),offset:0,text:'추론 요약 전체 내용',next:null,files:[]});}
-      if(path.pathname.endsWith('/send')){const body=JSON.parse(options.body);fixture.writes.push(body);return response({status:fixture.reply,queueOwner:fixture.queueOwner});}
+      if(path.pathname.endsWith('/send')){
+        const body=JSON.parse(options.body);fixture.writes.push(body);
+        if(sync&&fixture.reply==='queued'){
+          fixture.sentAt=performance.now();fixture.syncVersion=2;
+          fixture.meta={...fixture.meta,submissions:[{id:body.id,text:body.text,status:'queued',version:'queued-version',canSendNow:true}]};
+        }
+        return response({status:fixture.reply,queueOwner:fixture.queueOwner});
+      }
       if(path.pathname.endsWith('/uploads')){
         const file=options.body,row={id:path.searchParams.get('id'),name:path.searchParams.get('name'),size:file.size,image:null};
         fixture.uploadWrites.push(row);return response(row);
@@ -38,7 +56,15 @@ async function prepare(page,initialRows=[]){
       }
       if(path.pathname.endsWith('/queue-send')){
         const body=JSON.parse(options.body);fixture.queueWrites.push(body);
-        const finish=()=>response({status:'accepted',id:body.id});
+        const finish=()=>{
+          if(sync){
+            const row=fixture.meta.submissions.find(item=>item.id===body.id);
+            fixture.dispatchedAt=performance.now();fixture.syncVersion=3;
+            fixture.meta={...fixture.meta,submissions:[]};
+            fixture.extraRows=[...fixture.extraRows,{key:'native-input',text:row.text,role:'user',kind:'userMessage',order:3,version:'1'}];
+          }
+          return response({status:'accepted',id:body.id});
+        };
         return fixture.holdQueue?new Promise(resolve=>fixture.finishQueue=()=>resolve(finish())):finish();
       }
       if(path.pathname.endsWith('/catalog'))return response(path.searchParams.get('kind')==='models'?{models:[{id:'fixture',fastTier:'priority',efforts:['high']}],fastMode:{allowed:true,provider:'openai',defaultServiceTier:'default'}}:{skills:[],selectedSkills:[],total:0});
@@ -53,7 +79,13 @@ async function prepare(page,initialRows=[]){
     };
     fixture.update=(status,extra={})=>{fixture.meta={...fixture.meta,status,...extra};renderState(fixture.meta);};
     await openChat(id,'local');
-  },initialRows);
+    if(sync&&!chatTimeline.syncEnabled){
+      // The fixture can use the wire reader even without persistent cache support.
+      const host=chatTimeline,target={url:sessionUrl(id,'sync','local'),request:api};
+      host.syncTarget=target;host.sync=new ChatTimelineSync({target,host});
+      await host.sync.start();host.syncUpdates();
+    }
+  },{initialRows,sync});
 }
 
 test.beforeEach(async({context,request,baseURL})=>{
@@ -730,6 +762,38 @@ test('Codex composer sends idle, queues busy or steers with no repeat after an u
   await page.evaluate(()=>sendControlsFixture.update('idle'));await send.click();
   expect(await page.evaluate(()=>sendControlsFixture.writes.length)).toBe(4);
   await expect(input).toHaveValue('결과 미확인 전송');
+});
+
+test('queue receipts refresh the authoritative chat while its watch and draft settlement are pending',async({page},testInfo)=>{
+  await prepare(page,[],true);
+  await page.waitForFunction(()=>sendControlsFixture.watching&&chatTimeline.syncEnabled,undefined,{timeout:5000});
+  await page.evaluate(()=>{
+    const fixture=sendControlsFixture,settle=composerDrafts.settleSend.bind(composerDrafts);
+    fixture.reply='queued';fixture.update('active');
+    composerDrafts.settleSend=async(...args)=>{
+      await new Promise(resolve=>fixture.finishDraft=resolve);
+      composerDrafts.settleSend=settle;
+      return settle(...args);
+    };
+  });
+  const input=page.locator('#message'),text='Use the actual queued message';
+  await input.fill(text);await page.locator('#send').click();
+  const now=page.locator('#queued').getByRole('button',{name:'지금 보내기',exact:true});
+  await expect(now).toBeVisible();
+  await expect(input).toHaveValue(text);
+  const queuedMs=await page.evaluate(()=>performance.now()-sendControlsFixture.sentAt);
+  await page.evaluate(()=>sendControlsFixture.finishDraft());
+  await expect(input).toHaveValue('');
+  await input.fill('Another draft');
+  await now.click();
+  await expect(page.locator('#messages [data-key="native-input"]')).toContainText(text);
+  await expect(input).toHaveValue('Another draft');
+  await expect(now).toHaveCount(0);
+  const result=await page.evaluate(()=>({dispatchMs:performance.now()-sendControlsFixture.dispatchedAt,
+    writes:sendControlsFixture.writes.map(row=>row.id),queueWrites:sendControlsFixture.queueWrites.map(row=>row.id)}));
+  expect(result.writes).toHaveLength(1);
+  expect(result.queueWrites).toEqual(result.writes);
+  await testInfo.attach('verified-receipt-display', {body:JSON.stringify({queuedMs,dispatchMs:result.dispatchMs}),contentType:'application/json'});
 });
 
 test('queued message exposes Send now and repeated clicks keep its ID and the current draft',async({page},testInfo)=>{

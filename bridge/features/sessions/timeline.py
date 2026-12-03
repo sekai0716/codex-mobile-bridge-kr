@@ -85,7 +85,6 @@ class Timeline:
         self.details = {}
         self.detail_sources = {}
         self.file_patches = {}
-        self.file_revision = 0
         self.detail_image_evidence = {}
         self.source_attachments = {}
         self.initial_users = set()
@@ -190,8 +189,8 @@ class Timeline:
                     if previous and patches == previous[1]:
                         patch_revision = previous[0]
                     else:
-                        self.file_revision += 1
-                        patch_revision = self.file_revision
+                        # 최신 페이지와 전체 기록의 색인에서 같은 diff 버전을 사용한다.
+                        patch_revision = hashlib.sha256(encoded(_content_identity(patches))).hexdigest()
                     file_patches[key] = (patch_revision, patches)
                 fields = ('role', 'kind', 'status', 'title', 'phase', 'requestId', 'interaction', 'toolName',
                           'activityFiles', 'forkMessageId', 'editMessageId', 'exitCode', 'success', 'approvalReview',

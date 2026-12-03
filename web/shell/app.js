@@ -1766,11 +1766,13 @@ function renderQueue(rows){
         now.disabled=queuedSends.has(key)||!account||!currentAccess().canSend;
         now.onclick=async()=>{
           if(now.disabled||!account||!currentAccess().canSend||queuedSends.has(key)||currentId!==target||currentHost!==host||codexDraftScope?.account!==account)return;
+          const timeline=chatTimeline,gateway=draftGateway;
           queuedSends.add(key);now.disabled=true;
           try{
             const result=await api(sessionUrl(target,'queue-send',host),{id:row.id,version:row.version,expectedAccount:account});
-            if(currentId===target&&currentHost===host&&codexDraftScope?.account===account){
+            if(chatTimeline===timeline&&draftGateway===gateway&&currentId===target&&currentHost===host&&codexDraftScope?.account===account){
               if(result.status==='accepted'||result.status==='cancelled'){
+                timeline?.sync?.refreshLatest();
                 state={...state,submissions:(state?.submissions||[]).filter(item=>item.id!==row.id)};
                 renderQueue(state.submissions);
               }
@@ -1847,6 +1849,7 @@ $('composer').onsubmit=async event=>{
   const matchingLegacy=legacy?.id&&legacy.gateway===draftGateway&&legacy.target===submittedKey&&(!legacy.account||legacy.account===scope?.account);
   const sameLegacy=matchingLegacy&&['text','mode','workMode','skills','attachments','references','uiLocale'].every(field=>JSON.stringify(legacy[field])===JSON.stringify(body[field]));
   const attempt=uuid(),target=currentId,targetHost=currentHost;
+  const timeline=chatTimeline,gateway=draftGateway,draftAccount=state?.draftAccountIdentity;
   let pending,usedDurable=false;
   sending=true;
   try{
@@ -1859,6 +1862,10 @@ $('composer').onsubmit=async event=>{
     const result=await api(sessionUrl(target,'send',targetHost),{...body,id:pending.id});
     if(result.status==='ignored')throw Error(t('이 확인되지 않은 기록은 무시되었습니다. 다시 보내기 전에 메시지를 새로 고치고 편집하세요.'));
     if(result.status==='unknown')throw Error(t('메시지가 전달되었을 수 있습니다. 채팅 기록을 확인하세요. 다시 클릭하면 두 번 제출되지 않습니다.'));
+    if((result.status==='accepted'||result.status==='queued')&&chatTimeline===timeline&&draftGateway===gateway&&
+        currentId===target&&currentHost===targetHost&&state?.draftAccountIdentity===draftAccount&&scope?.account===codexDraftScope?.account){
+      timeline?.sync?.refreshLatest();
+    }
     if(result.queueOwner==='native'&&currentId===target&&currentHost===targetHost&&
         scope?.account===codexDraftScope?.account&&scope?.gateway===draftGateway)threadLookup?.refreshQueue();
     bumpRecency(target,targetHost);

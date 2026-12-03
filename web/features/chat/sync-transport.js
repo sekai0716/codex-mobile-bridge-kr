@@ -20,7 +20,8 @@ async function chatSyncSaved(cache,scope,mode,params,source,legacyScope){
   // Bound cache work for a manual read or a process not yet opened in this page.
   return chatSyncWithin(lookup);
 }
-async function readChatSync(target,mode,params={},source='manual',active=chatSyncForeground,signal){
+async function readChatSync(target,mode,params={},source='manual',isActive=chatSyncForeground,signal){
+  const active=()=>!signal?.aborted&&isActive();
   const reader=window.OfflineChatReader;
   if(reader?.enabled){
     if(source!=='manual'||mode==='watch'||signal?.aborted||!active()||target.authorized?.()===false)return null;
@@ -50,7 +51,8 @@ async function readChatSync(target,mode,params={},source='manual',active=chatSyn
       const query=new URLSearchParams({mode,...params});
       for(const [key,value] of known||[])query.append(key,value);
       if(scan)query.set('scan',scan);
-      const value=await target.request(target.url+(target.url.includes('?')?'&':'?')+query,undefined,undefined,target.authorized);
+      const value=await target.request(target.url+(target.url.includes('?')?'&':'?')+query,undefined,signal,target.authorized);
+      if(!active())return null;
       if(!value?.pending)return value;
       if(value.scanReset&&!restarted){scan='';restarted=true;continue;}
       if(!value.scan||value.scan===scan)throw Error(BridgeI18n.t('读取失败，点击重试'));
@@ -83,13 +85,14 @@ async function readChatSync(target,mode,params={},source='manual',active=chatSyn
     wire=await fetchPage(known);
     if(!wire)return null;
   }
-  if(target.authorized&&!target.authorized())return null;
+  if(!active()||target.authorized&&!target.authorized())return null;
   if(!target.scope||!cache)return wire;
   if(independent){
     let page=cache.onlinePage(target.scope,mode,params,wire,known);
     if(page?.discarded)return null;
     if(!page&&!window.CodexBridgeNativeOffline){
       const hydrated=await chatSyncWithin(cache.hydrateOnline(target.scope,wire,known));
+      if(!active())return null;
       if(hydrated){known=hydrated;page=cache.onlinePage(target.scope,mode,params,wire,known);}
       if(page?.discarded)return null;
     }

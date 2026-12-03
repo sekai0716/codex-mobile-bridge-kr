@@ -4,7 +4,9 @@ import copy
 import threading
 import time
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 import unittest
+import uuid
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -395,6 +397,98 @@ class WslProviderSyncTests(unittest.TestCase):
 class CodexProviderSyncTests(unittest.TestCase):
     setUp = test_bridge.IntegrationTests.setUp
     tearDown = test_bridge.IntegrationTests.tearDown
+
+    def test_live_snapshot_queue_latest_page_and_process_do_not_wait_for_old_projection(self):
+        thread = test_bridge.THREAD
+        self.fixture.state['turns'] = raw_example()
+        session = self.bridge.session(thread)
+        read = lambda mode, **options: self.bridge.timeline_read(thread, 'sync', sync_mode=mode, **options)
+        initial = read('recent')
+        entered, resume = threading.Event(), threading.Event()
+        project = type(session)._project_view
+
+        def delayed_projection(snapshot, **options):
+            if threading.current_thread().name.startswith('stored-history'):
+                entered.set()
+                if not resume.wait(8):
+                    raise TimeoutError('test did not release the old projection')
+            return project(snapshot, **options)
+
+        items = [{'id': 'now-user', 'type': 'userMessage', 'content': [{'type': 'text', 'text': 'new request'}]},
+                 {'id': 'now-tool', 'type': 'commandExecution', 'command': 'actual latest tool'}]
+        newer = {**self.fixture.state, 'threadRuntimeStatus': {'type': 'active'},
+                 'turns': [*self.fixture.state['turns'], {'turnId': 'now', 'status': 'inProgress', 'items': items}]}
+        event = {'method': 'thread-stream-state-changed', 'sourceClientId': session.owner, 'version': 11,
+                 'params': {'hostId': self.bridge.native_host, 'conversationId': thread,
+                            'change': {'type': 'snapshot', 'revision': session.revision + 1, 'conversationState': newer}}}
+        with (ThreadPoolExecutor(max_workers=1, thread_name_prefix='stored-history') as old,
+              ThreadPoolExecutor(max_workers=1) as live, patch.object(type(session), '_project_view', delayed_projection),
+              patch.object(self.bridge, '_draft_account_identity', return_value='account-a')):
+            historical = old.submit(read, 'range', start=initial['range']['start'], end=initial['range']['end'])
+            try:
+                self.assertTrue(entered.wait(3))
+                live.submit(self.bridge._event, event).result(2)
+                self.assertEqual(session.state['threadRuntimeStatus']['type'], 'active')
+                identifier = str(uuid.uuid4())
+                self.assertEqual(live.submit(self.bridge.send, thread, 'queued now', identifier, 'queue').result(2)['status'],
+                                 'queued')
+                watch = live.submit(read, 'watch', ifVersion=initial['sourceVersion']).result(2)
+                self.assertFalse(watch['notModified'])
+                recent = live.submit(read, 'recent').result(2)
+                self.assertEqual(watch['version'], recent['sourceVersion'])
+                self.assertEqual(recent['meta']['submissions'][0]['text'], 'queued now')
+                # Keep the first question of a turn whose answer lands at the
+                # start of the last 20 rows.
+                self.assertEqual(sum(sync.primary(row) for row in recent['rows']), 21)
+                turn = next(value for value in recent['turns'] if value['id'] == 'now')
+                group = turn['processes'][0]['key']
+                latest = live.submit(read, 'process', key=group, after='latest').result(2)
+                self.assertEqual([row['kind'] for row in latest['rows']], ['commandExecution'])
+                self.assertFalse(historical.done())
+            finally:
+                resume.set()
+            self.assertTrue(historical.result(5)['range']['complete'])
+
+    def test_recent_page_keeps_pending_questions_from_earlier_turns(self):
+        thread = test_bridge.THREAD
+        question = {'type': 'agentMessage', 'id': 'question', 'text': '', 'questions': [
+            {'title': 'Which option?', 'options': ['first', 'second']}]}
+        self.fixture.state['turns'] = [{'turnId': 'old-question', 'status': 'completed', 'items': [question]}, *raw_example(),
+                                       {'turnId': 'commentary-only', 'status': 'inProgress',
+                                        'items': [{'type': 'agentMessage', 'phase': 'commentary', 'id': f'note-{i}',
+                                                   'text': f'progress {i}'} for i in range(22)]}]
+        session = self.bridge.session(thread)
+        self.assertTrue(session.connected)
+        page = self.bridge.timeline_read(thread, 'sync', sync_mode='recent')
+        request, = page['meta']['requests']
+        self.assertEqual(request['id'], 'async:old-question:question')
+        self.assertEqual(sum(sync.primary(row) for row in page['rows']), 20)
+        self.assertNotIn('old-question', {row['turnId'] for row in page['rows']})
+        self.bridge._skip_question(thread, request['id'], {
+            'action': 'skip', 'questionId': request['params']['questions'][0]['id']})
+        self.assertFalse(self.bridge.timeline_read(thread, 'sync', sync_mode='watch',
+                                                  ifVersion=page['sourceVersion'])['notModified'])
+
+    def test_queue_only_watch_uses_visible_account_and_native_goal_file_changes(self):
+        thread = test_bridge.THREAD
+        self.fixture.state['threadRuntimeStatus'] = {'type': 'active'}
+        self.assertTrue(self.bridge.session(thread).connected)
+        read = lambda mode, **options: self.bridge.timeline_read(thread, 'sync', sync_mode=mode, **options)
+        with patch.object(self.bridge, '_draft_account_identity', return_value='account-a'):
+            before = read('recent')
+            other = str(uuid.uuid4())
+            with self.bridge.submit_lock:
+                self.bridge.submissions[thread + ':' + other] = {'text': 'private', 'status': 'queued',
+                                                                 'deliveryAccount': 'account-b'}
+            self.assertTrue(read('watch', ifVersion=before['sourceVersion'])['notModified'])
+            own = str(uuid.uuid4())
+            self.bridge.send(thread, 'own message', own, 'queue')
+            after = read('recent')
+            self.assertFalse(read('watch', ifVersion=before['sourceVersion'])['notModified'])
+            self.assertEqual([(row['id'], row['text']) for row in after['meta']['submissions']], [(own, 'own message')])
+            self.assertTrue(read('watch', ifVersion=after['sourceVersion'])['notModified'])
+            (self.root / 'goals_1.sqlite-wal').write_bytes(b'new goal revision')
+            self.assertFalse(read('watch', ifVersion=after['sourceVersion'])['notModified'])
 
     def test_connected_recent_reads_latest_recorded_usage_without_loading_history(self):
         from bridge.app.service import LiveSession
