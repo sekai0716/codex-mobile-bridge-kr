@@ -9,7 +9,7 @@ for(const status of ['accepted','unknown'])test(`Codex fallback ${status} preser
  const scope={gateway:'gateway',provider:'codex',account:'account',host:'local',session:'chat'};
  const drafts=new ComposerDrafts(failedStorage),quotes={quotes:[{text:'first',source:'reply',provider:'codex'}],serialize(text){return ComposerQuotes.serialize(text,this.quotes);},reset(){this.quotes=[];}};
  const temporary=new Map(),provisionals=new Map();let resolve,submitted,entered;const requestStarted=new Promise(done=>entered=done);
- const context={composerToolbar:{actionMode:()=>'send'},
+ const context={performance,composerToolbar:{actionMode:()=>'send'},
   $:id=>nodes.get(id),t:text=>text,sending:false,currentId:'chat',currentHost:'local',state:{},chatTimeline:null,currentAccess:()=>({canSend:true}),
   codexQuotes:quotes,codexDraftScope:scope,composerDrafts:drafts,draftGateway:'gateway',codexProvisionalDrafts:provisionals,messageManagement:null,
   attachments:{ready:()=>true,ids:()=>[],references:()=>[],rows:[],setLocked(){},clear(){}},renderCodexWorkModes(){},workModes:{value:()=> 'default',render(){},submitted(){}},
@@ -22,7 +22,8 @@ for(const status of ['accepted','unknown'])test(`Codex fallback ${status} preser
  const source=fs.readFileSync(require.resolve('../web/shell/app.js'),'utf8'),start=source.indexOf("$('composer').onsubmit="),end=source.indexOf("$('message').onkeydown=",start);
  const controlStart=source.indexOf('function composerCanSend(');
  const controls=source.slice(controlStart,source.indexOf('function uuid(',controlStart));
- vm.runInNewContext(controls+source.slice(start,end),context);
+ const receiptHelpers=source.slice(source.indexOf('function refreshCodexSubmissionState('),source.indexOf('function renderQueue('));
+ vm.runInNewContext(receiptHelpers+controls+source.slice(start,end),context);
  const sending=nodes.get('composer').onsubmit({preventDefault(){}});await requestStarted;assert.equal(submitted.text,'> first');assert.equal(drafts.pending(scope),null);
  quotes.quotes.push({text:'later',source:'reply-2',provider:'codex'});context.saveDraft();assert.equal(nodes.get('message').value,'');resolve({status});await sending;
  assert.deepEqual(quotes.quotes.map(row=>row.text),['first','later']);assert.deepEqual(provisionals.get('local|chat').quotes.map(row=>row.text),['first','later']);assert.equal(nodes.get('message').value,'');

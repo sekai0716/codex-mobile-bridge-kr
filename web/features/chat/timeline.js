@@ -56,6 +56,145 @@ function timelineFilePath(path,cwd){
   return parts.join('/');
 }
 
+// A verified native row can arrive before or after the write response. Observe
+// its local frame independently and report only the elapsed time and outcome.
+class ChatSendRender {
+  constructor(timeline){
+    this.timeline=timeline;
+    this.attempts=new Map();
+    this.visibility=()=>{if(!this.foreground())this.clear();};
+    this.pagehide=()=>this.clear();
+    document.addEventListener('visibilitychange',this.visibility);
+    for(const event of ['bridge-chat-foreground','offline'])window.addEventListener(event,this.visibility);
+    window.addEventListener('pagehide',this.pagehide);
+  }
+  foreground(){
+    return !document.hidden&&window.BridgeChatForeground!==false&&navigator.onLine!==false&&!window.OfflineChatReader?.enabled;
+  }
+  current(entry){
+    return this.attempts.get(entry.attempt)===entry&&this.foreground()&&!this.timeline.abort.signal.aborted&&
+      this.timeline.active()&&this.timeline.syncTarget?.authorized?.()!==false&&entry.current();
+  }
+  begin({attempt,action,requestId,startedAt,current,report}){
+    if(!requestId||!Number.isFinite(startedAt)||!this.foreground()||!current()||!this.timeline.active()||
+        this.timeline.abort.signal.aborted||this.attempts.has(attempt))return null;
+    // Bound retained callbacks even when a user queues many messages at once.
+    if(this.attempts.size>=32)this.finish(this.attempts.values().next().value);
+    const existing=new Set();
+    for(const {row} of this.timeline.rows.values())if(row.role==='user'&&(row.requestId===requestId||row.originalQuestion))existing.add(row.key);
+    const entry={attempt,action,requestId,startedAt,current,report,existing,frames:new Map(),observed:new Set()};
+    this.attempts.set(attempt,entry);
+    entry.expiration=setTimeout(()=>{
+      if(this.current(entry))this.emit(entry,'timeout');
+      this.finish(entry);
+    },Math.max(0,120000-(performance.now()-startedAt)));
+    return {response:(result,turnId)=>this.response(entry,result,turnId),cancel:()=>this.finish(entry)};
+  }
+  emit(entry,event,result){
+    if(!this.current(entry)||entry.observed.has(event))return;
+    entry.observed.add(event);
+    entry.frames.delete(event);
+    const elapsedMs=Math.max(0,Math.min(300000,Math.round(performance.now()-entry.startedAt)));
+    // Diagnostic transport cannot delay or affect a write, a draft, or rendering.
+    try{Promise.resolve(entry.report({attempt:entry.attempt,action:entry.action,event,elapsedMs,...(result?{result}:{})})).catch(()=>{});}catch{}
+  }
+  response(entry,result,turnId){
+    if(!this.current(entry)){this.finish(entry);return;}
+    if(!['accepted','queued','rejected','unknown'].includes(result)||entry.observed.has('response'))return;
+    if(entry.action==='send'&&result==='accepted'&&typeof turnId==='string'&&turnId)entry.turnId=turnId;
+    this.emit(entry,'response',result);
+    if(result==='rejected'||result==='queued'&&entry.observed.has('queued')||this.rendered(entry))this.finish(entry);
+    else{entry.result=result;this.schedule();}
+  }
+  queueRow(requestId,node){
+    for(const entry of this.attempts.values()){
+      if(entry.action==='queue'&&entry.requestId===requestId&&!entry.observed.has('queued'))entry.queueNode=node;
+    }
+    this.schedule();
+  }
+  rendered(entry){return entry.observed.has('message')&&entry.observed.has('activity');}
+  visible(node,viewport){
+    if(!node?.isConnected||viewport&&!viewport.contains(node)||node.hidden)return false;
+    // Some WebViews still return nonempty rectangles inside closed details.
+    for(let child=node,parent=child.parentElement;parent;child=parent,parent=parent.parentElement){
+      if(parent.tagName==='DETAILS'&&!parent.open&&child!==parent.firstElementChild)return false;
+    }
+    if(node.checkVisibility){
+      if(!node.checkVisibility({checkOpacity:true,checkVisibilityCSS:true}))return false;
+    }else if(window.getComputedStyle){
+      if(window.getComputedStyle(node).visibility!=='visible')return false;
+      for(let parent=node;parent;parent=parent.parentElement)if(window.getComputedStyle(parent).opacity==='0')return false;
+    }
+    const rect=node.getBoundingClientRect(),screen=window.visualViewport;
+    if(!(rect.width>0&&rect.height>0))return false;
+    const x=screen?.offsetLeft??0,y=screen?.offsetTop??0;
+    const pane=viewport?.getBoundingClientRect();
+    const right=Math.min(x+(screen?.width??window.innerWidth),pane?.right??Infinity);
+    const bottom=Math.min(y+(screen?.height??window.innerHeight),pane?.bottom??Infinity);
+    return rect.left<right&&rect.right>Math.max(x,pane?.left??x)&&rect.top<bottom&&rect.bottom>Math.max(y,pane?.top??y);
+  }
+  visibleWork(row,messageNode){
+    const {nodes,viewport,sync}=this.timeline;
+    if(row.kind==='processPage'||row.kind==='reasoning'||!['activity','fileChanges','assistant','error'].includes(row.role))return false;
+    const pager=row.kind==='syncProcessPage';
+    if(pager){
+      // The paging button itself only loads data. A native process descriptor
+      // can instead prove the visible summary represents real work.
+      if(this.timeline.showProcess===false||!sync?.processes.get(row.processKey)?.cursor)return false;
+    }else{
+      if(!this.timeline.rowVisible(row)||row.role==='assistant'&&!row.text?.trim()&&!row.attachments?.length)return false;
+      const node=nodes.get(row.key)?.node;
+      const group=node?.closest('details[data-activity-group]');
+      if(this.visible(node,viewport)||this.visible(group?.firstElementChild,viewport))return true;
+    }
+    const summary=this.timeline.findNode?.('turn-completion:'+row.turnId);
+    if(!summary?.__chatTurn?.rows.some(item=>item.key===row.key)||!pager&&summary.getAttribute('aria-expanded')!=='false'||
+        !(messageNode?.compareDocumentPosition(summary)&Node.DOCUMENT_POSITION_FOLLOWING))return false;
+    return this.visible(summary,viewport);
+  }
+  observe(){
+    this.frame=null;
+    const {viewport,nodes,cached}=this.timeline;
+    const rows=cached?[]:[...this.timeline.rows.values()].map(item=>item.row).sort((a,b)=>a.order-b.order);
+    const native=rows.filter(row=>row.role==='user'&&['userMessage','steeringUserMessage'].includes(row.kind));
+    let again=false;
+    for(const entry of this.attempts.values()){
+      if(!this.current(entry)){this.finish(entry);continue;}
+      const message=native.find(row=>row.requestId===entry.requestId&&!entry.existing.has(row.key))||
+        (entry.turnId&&native.find(row=>row.turnId===entry.turnId&&row.originalQuestion===true&&!row.requestId&&!entry.existing.has(row.key)));
+      const messageNode=message&&nodes.get(message.key)?.node;
+      const activity=message?.turnId&&!entry.observed.has('activity')&&rows.find(row=>
+        row.turnId===message.turnId&&row.order>message.order&&this.visibleWork(row,messageNode));
+      const candidates={queued:this.visible(entry.queueNode)?entry.requestId:null,
+        message:this.visible(messageNode,viewport)?message.key:null,activity:activity?.key};
+      for(const [event,key] of Object.entries(candidates)){
+        if(entry.observed.has(event))continue;
+        if(!key){entry.frames.delete(event);continue;}
+        if(entry.frames.get(event)===key)this.emit(entry,event);
+        else{entry.frames.set(event,key);again=true;}
+      }
+      if(entry.observed.has('response')&&(this.rendered(entry)||entry.result==='queued'&&entry.observed.has('queued')))this.finish(entry);
+    }
+    if(again)this.schedule();
+  }
+  schedule(){
+    if(this.attempts.size&&this.frame==null)this.frame=requestAnimationFrame(()=>this.observe());
+  }
+  finish(entry){
+    if(this.attempts.get(entry.attempt)!==entry)return;
+    clearTimeout(entry.expiration);
+    this.attempts.delete(entry.attempt);
+    if(!this.attempts.size&&this.frame!=null){cancelAnimationFrame(this.frame);this.frame=null;}
+  }
+  clear(){for(const entry of this.attempts.values())this.finish(entry);}
+  dispose(){
+    this.clear();
+    document.removeEventListener('visibilitychange',this.visibility);
+    for(const event of ['bridge-chat-foreground','offline'])window.removeEventListener(event,this.visibility);
+    window.removeEventListener('pagehide',this.pagehide);
+  }
+}
+
 // History and live changes share stable keys, but never share a request queue.
 class ChatTimeline {
   static clearCache(key){if(key)recentTimelinePages.delete(key);else recentTimelinePages.clear();window.BridgeChatHistoryCache?.forget(key);}
@@ -78,6 +217,7 @@ class ChatTimeline {
     this.showToolImages=document.documentElement.dataset.showToolImages!=='false';
     this.lastViewportHeight=this.viewport.clientHeight;
     this.onScroll=()=>{
+      this.sendRender?.schedule();
       if(this.suppress||!this.viewport.clientHeight)return;
       const upward=this.viewport.scrollTop<this.lastTop;
       // A viewport resize can clamp scrollTop upward while it remains at bottom.
@@ -120,7 +260,9 @@ class ChatTimeline {
     // The keyboard and composer can resize the viewport without changing message content.
     this.resize.observe(this.viewport);
   }
-  dispose(){this.abort.abort();this.sync?.dispose();window.BridgeMermaidCards?.clearScope(this.mermaidScope);clearTimeout(this.startRetry);clearTimeout(this.agentTimer);this.strictReviewNotice?.remove();this.resize.disconnect();this.viewport.removeEventListener('scroll',this.onScroll);this.viewport.removeEventListener('click',this.onActivityClick,true);this.viewport.removeEventListener('wheel',this.onWheel);this.viewport.removeEventListener('touchstart',this.onTouchStart);this.viewport.removeEventListener('touchmove',this.onTouchMove);this.newer.hidden=true;}
+  dispose(){this.abort.abort();this.sync?.dispose();this.sendRender?.dispose();window.BridgeMermaidCards?.clearScope(this.mermaidScope);clearTimeout(this.startRetry);clearTimeout(this.agentTimer);this.strictReviewNotice?.remove();this.resize.disconnect();this.viewport.removeEventListener('scroll',this.onScroll);this.viewport.removeEventListener('click',this.onActivityClick,true);this.viewport.removeEventListener('wheel',this.onWheel);this.viewport.removeEventListener('touchstart',this.onTouchStart);this.viewport.removeEventListener('touchmove',this.onTouchMove);this.newer.hidden=true;}
+  beginSendRender(options){this.sendRender??=new ChatSendRender(this);return this.sendRender.begin(options);}
+  confirmQueueRow(requestId,node){this.sendRender?.queueRow(requestId,node);}
   atBottom(){return chatFollowsLatest(this.viewport);}
   nearTop(){return this.viewport.scrollTop<=160;}
   capture(accept){return this.viewport.clientHeight?captureChatScrollAnchor(this.viewport,this.container,accept):this.anchor;}
@@ -201,6 +343,7 @@ class ChatTimeline {
     else restoreChatScrollAnchor(this.viewport,node,anchor);
     this.lastTop=this.viewport.scrollTop;this.lastViewportHeight=this.viewport.clientHeight;
     this.anchor=this.capture();
+    this.sendRender?.schedule();
     requestAnimationFrame(()=>this.suppress=false);
   }
   read(action,params={}){return this.request(this.url(action)+'&'+new URLSearchParams(params),undefined,this.abort.signal);}
@@ -362,6 +505,7 @@ class ChatTimeline {
         return nodes;
       },
     });
+    this.sendRender?.schedule();
   }
   agentName(agent){return agent.nickname||this.agentNames.get(agent.id)||agent.taskName||'';}
   agentLabel(agent){

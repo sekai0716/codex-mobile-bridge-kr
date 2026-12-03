@@ -1748,6 +1748,24 @@ async function ignoreSubmission(value){
   return result;
 }
 const queuedSends=new Set();
+function refreshCodexSubmissionState(timeline,current){
+  if(!timeline||!current())return;
+  if(timeline.sync){timeline.sync.refreshLatest();return;}
+  // Older clients can refresh the composer without resetting their transcript window.
+  const {sequence,epoch}=timeline;
+  void timeline.read('timeline',{limit:1}).then(page=>{
+    if(current()&&timeline.sequence===sequence&&timeline.epoch===epoch&&page.sequence>=sequence){
+      renderState({...page.meta,files:[...timeline.files.values()]});
+    }
+  }).catch(()=>{});
+}
+function startCodexSendRender(timeline,current,attempt,action,requestId,startedAt){
+  return timeline?.beginSendRender?.({attempt,action,requestId,startedAt,current,report:sample=>{
+    if(current()&&!window.OfflineChatReader?.enabled){
+      void api('/api/diagnostics/chat-render',sample,undefined,current,true).catch(()=>{});
+    }
+  }});
+}
 function renderQueue(rows){
   $('queued').replaceChildren();
   threadLookup?.watch(state, $('queued'));
@@ -1767,18 +1785,24 @@ function renderQueue(rows){
         now.onclick=async()=>{
           if(now.disabled||!account||!currentAccess().canSend||queuedSends.has(key)||currentId!==target||currentHost!==host||codexDraftScope?.account!==account)return;
           const timeline=chatTimeline,gateway=draftGateway;
+          const current=()=>chatTimeline===timeline&&!timeline?.abort?.signal.aborted&&draftGateway===gateway&&
+            currentId===target&&currentHost===host&&codexDraftScope?.account===account;
+          const attempt=uuid();
+          const trace=startCodexSendRender(timeline,current,attempt,'queue-send',row.id,performance.now());
           queuedSends.add(key);now.disabled=true;
           try{
-            const result=await api(sessionUrl(target,'queue-send',host),{id:row.id,version:row.version,expectedAccount:account});
-            if(chatTimeline===timeline&&draftGateway===gateway&&currentId===target&&currentHost===host&&codexDraftScope?.account===account){
+            const result=await api(sessionUrl(target,'queue-send',host),{id:row.id,version:row.version,expectedAccount:account,
+              ...(trace?{diagnosticAttempt:attempt}:{})});
+            trace?.response(result.status==='accepted'?'accepted':result.status==='cancelled'?'rejected':'unknown');
+            if(current()){
               if(result.status==='accepted'||result.status==='cancelled'){
-                timeline?.sync?.refreshLatest();
+                refreshCodexSubmissionState(timeline,current);
                 state={...state,submissions:(state?.submissions||[]).filter(item=>item.id!==row.id)};
                 renderQueue(state.submissions);
               }
               toast(result.status==='accepted'?'대기 메시지를 보냈습니다.':result.status==='cancelled'?'대기 중인 메시지가 철회됨':'전송 결과가 확인되지 않았습니다. 대화 기록을 확인하세요.');
             }
-          }catch(error){if(currentId===target&&currentHost===host)toast(error.message);}
+          }catch(error){trace?.response('unknown');if(current())toast(error.message);}
           finally{queuedSends.delete(key);if(now.isConnected)now.disabled=!currentAccess().canSend;}
         };
         card.append(now);
@@ -1798,6 +1822,7 @@ function renderQueue(rows){
       };if(!window.BridgeSharedRelay)card.append(ignore);
     }
     $('queued').append(card);
+    if(row.status==='queued')chatTimeline?.confirmQueueRow?.(row.id,card);
   }
 }
 function composerCanSend(){
@@ -1806,6 +1831,7 @@ function composerCanSend(){
 function uuid(){const bytes=crypto.getRandomValues(new Uint8Array(16));bytes[6]=(bytes[6]&15)|64;bytes[8]=(bytes[8]&63)|128;const h=[...bytes].map(x=>x.toString(16).padStart(2,'0')).join('');return h.slice(0,8)+'-'+h.slice(8,12)+'-'+h.slice(12,16)+'-'+h.slice(16,20)+'-'+h.slice(20);}
 $('composer').onsubmit=async event=>{
   event.preventDefault();
+  const startedAt=performance.now();
   if(composerToolbar.localCompose){
     const key='pending:'+chatKey();
     let provisional=composerDrafts?.temporaryPending.get(key);
@@ -1850,7 +1876,9 @@ $('composer').onsubmit=async event=>{
   const sameLegacy=matchingLegacy&&['text','mode','workMode','skills','attachments','references','uiLocale'].every(field=>JSON.stringify(legacy[field])===JSON.stringify(body[field]));
   const attempt=uuid(),target=currentId,targetHost=currentHost;
   const timeline=chatTimeline,gateway=draftGateway,draftAccount=state?.draftAccountIdentity;
-  let pending,usedDurable=false;
+  const current=()=>chatTimeline===timeline&&!timeline?.abort?.signal.aborted&&draftGateway===gateway&&currentId===target&&currentHost===targetHost&&
+    state?.draftAccountIdentity===draftAccount&&scope?.account===codexDraftScope?.account;
+  let pending,trace,usedDurable=false;
   sending=true;
   try{
     if(matchingLegacy&&legacy.text===body.text&&!sameLegacy){$('send-error').textContent=t('이전 전송이 아직 확인되지 않았습니다. 채팅 기록을 확인하거나 확인되지 않은 기록을 먼저 해결하세요.');renderQueue(state?.submissions||[]);messageManagement?.reconcile();return;}
@@ -1859,13 +1887,14 @@ $('composer').onsubmit=async event=>{
     if(!pending){pending=sameLegacy?legacy:{id:uuid(),gateway:draftGateway,target:submittedKey,account:scope?.account||'',...body};
       pending={...pending,attempts:[...(sameLegacy&&Array.isArray(legacy.attempts)?legacy.attempts:[]),attempt],untracked:!!(sameLegacy&&(legacy.untracked||!Array.isArray(legacy.attempts)))};composerDrafts.temporaryPending.set(legacyKey,pending);try{sessionStorage.setItem(legacyKey,JSON.stringify(pending));}catch{} }
     attachments.setLocked(true);renderCodexWorkModes(state,mode);$('send').disabled=true;$('send-error').textContent='';
-    const result=await api(sessionUrl(target,'send',targetHost),{...body,id:pending.id});
+    if(workMode!=='goal')trace=startCodexSendRender(timeline,current,attempt,mode,pending.id,startedAt);
+    const result=await api(sessionUrl(target,'send',targetHost),{...body,id:pending.id,...(trace?{diagnosticAttempt:attempt}:{})});
+    const outcome=['accepted','queued'].includes(result.status)?result.status:result.status==='ignored'?'rejected':'unknown';
+    const nativeTurn=mode==='send'&&outcome==='accepted'?(result.result?.turn?.id||result.result?.turnId):undefined;
+    trace?.response(outcome,nativeTurn);trace=null;
     if(result.status==='ignored')throw Error(t('이 확인되지 않은 기록은 무시되었습니다. 다시 보내기 전에 메시지를 새로 고치고 편집하세요.'));
     if(result.status==='unknown')throw Error(t('메시지가 전달되었을 수 있습니다. 채팅 기록을 확인하세요. 다시 클릭하면 두 번 제출되지 않습니다.'));
-    if((result.status==='accepted'||result.status==='queued')&&chatTimeline===timeline&&draftGateway===gateway&&
-        currentId===target&&currentHost===targetHost&&state?.draftAccountIdentity===draftAccount&&scope?.account===codexDraftScope?.account){
-      timeline?.sync?.refreshLatest();
-    }
+    if(result.status==='accepted'||result.status==='queued')refreshCodexSubmissionState(timeline,current);
     if(result.queueOwner==='native'&&currentId===target&&currentHost===targetHost&&
         scope?.account===codexDraftScope?.account&&scope?.gateway===draftGateway)threadLookup?.refreshQueue();
     bumpRecency(target,targetHost);
@@ -1887,12 +1916,15 @@ $('composer').onsubmit=async event=>{
   }catch(error){
     // Only an explicit pre-submission rejection permits changing this request.
     // Unknown delivery and network failures retain their original pending ID.
-    if(error.status===400&&error.code==='send_not_submitted'){
+    const rejected=error.status===400&&error.code==='send_not_submitted';
+    trace?.response(rejected?'rejected':'unknown');
+    if(rejected){
+      refreshCodexSubmissionState(timeline,current);
       if(usedDurable)await composerDrafts.settleSend(scope,pending.id,attempt,'reject');
       else {let saved=composerDrafts.temporaryPending.get(legacyKey);try{saved=JSON.parse(sessionStorage.getItem(legacyKey))||saved;}catch{}if(saved?.id===pending.id&&saved.attempts?.includes(attempt)){saved.attempts=saved.attempts.filter(value=>value!==attempt);if(!saved.untracked&&!saved.attempts.length){composerDrafts.temporaryPending.delete(legacyKey);try{sessionStorage.removeItem(legacyKey);}catch{}}else{composerDrafts.temporaryPending.set(legacyKey,saved);try{sessionStorage.setItem(legacyKey,JSON.stringify(saved));}catch{}}}}
     }
-    if(currentId===target&&currentHost===targetHost){$('send-error').textContent=t(error.message);window.BridgePresentation?.showError();}
-    if(error.code!=='send_not_submitted'&&currentId===target&&currentHost===targetHost)await messageManagement?.reconcile();
+    if(current()){$('send-error').textContent=t(error.message);window.BridgePresentation?.showError();}
+    if(error.code!=='send_not_submitted'&&current())await messageManagement?.reconcile();
   }
   finally{sending=false;attachments.setLocked(!!window.OfflineChatReader?.enabled);renderCodexWorkModes();$('send').disabled=!state||state.loadingHistory||state.activating||!attachments.ready()||!currentAccess().canSend;composerToolbar.requestSync?.();}
 };

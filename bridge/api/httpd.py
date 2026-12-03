@@ -77,6 +77,27 @@ DESKTOP_IMAGE_ROUTE = re.compile(r"^/api/sessions/([0-9a-f-]{36})/desktop-images
 GOAL_CANCEL_ROUTE = re.compile(r"^/api/sessions/([0-9a-f-]{36})/goal/cancel$")
 GOAL_EDIT_ROUTE = re.compile(r"^/api/sessions/([0-9a-f-]{36})/goal/edit$")
 GOAL_STATUS_ROUTE = re.compile(r"^/api/sessions/([0-9a-f-]{36})/goal/status$")
+CHAT_RENDER_FIELDS = frozenset(('attempt', 'action', 'event', 'elapsedMs'))
+CHAT_RENDER_ATTEMPT = re.compile(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}')
+CHAT_RENDER_LIMIT = 300
+
+
+class ChatRenderBudget:
+    """Bound diagnostic log volume across all listeners of one gateway."""
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.minute = None
+        self.count = 0
+
+    def claim(self):
+        with self.lock:
+            minute = int(time.monotonic() // 60)
+            if minute != self.minute:
+                self.minute, self.count = minute, 0
+            if self.count >= CHAT_RENDER_LIMIT:
+                return False
+            self.count += 1
+            return True
 
 
 class UploadBody:
@@ -114,6 +135,7 @@ class GatewayServer(ThreadingHTTPServer):
         self.local_access = config.get('localAccess', True)
         self.browser_share = shared.browser_share if shared else BrowserShare()
         self.browser_share_owner = shared is None
+        self.chat_render_budget = shared.chat_render_budget if shared is not None else ChatRenderBudget()
         if shared is None:
             self.bridge = bridge
             self.notifications = None
@@ -468,7 +490,7 @@ class Handler(BaseHTTPRequestHandler):
         if files:
             body['resolvedFiles'] = files
 
-    def read_json(self):
+    def read_json(self, *, maximum=512000):
         if self.headers.get("Transfer-Encoding"):
             raise ValueError("청크 요청 본문은 지원되지 않습니다.")
         if self.headers.get_content_type() != "application/json":
@@ -477,12 +499,35 @@ class Handler(BaseHTTPRequestHandler):
         if len(sizes) != 1 or not sizes[0].isdigit():
             raise ValueError("잘못된 요청 길이")
         size = int(sizes[0])
-        if not 0 < size <= 512000:
+        if not 0 < size <= maximum:
             raise ValueError("요청이 너무 크거나 비어 있습니다.")
         value = json.loads(self.rfile.read(size))
         if not isinstance(value, dict):
             raise ValueError("요청 콘텐츠는 객체여야 합니다.")
         return value
+
+    def chat_render_diagnostic(self, query):
+        if self.command != 'POST':
+            self.close_connection = True
+            return self.output(405, {'error': 'POST requests only.'})
+        if query:
+            raise ValueError('Invalid chat render diagnostic.')
+        body = self.read_json(maximum=384)
+        if not CHAT_RENDER_FIELDS.issubset(body) or set(body) - CHAT_RENDER_FIELDS - {'result'}:
+            raise ValueError('Invalid chat render diagnostic.')
+        attempt, action, event, elapsed = (body[field] for field in ('attempt', 'action', 'event', 'elapsedMs'))
+        result = body.get('result')
+        if (not isinstance(attempt, str) or not CHAT_RENDER_ATTEMPT.fullmatch(attempt)
+                or action not in ('send', 'queue', 'steer', 'queue-send')
+                or event not in ('response', 'queued', 'message', 'activity', 'timeout')
+                or type(elapsed) is not int or not 0 <= elapsed <= 300000
+                or ((event == 'response' or 'result' in body) and result not in ('accepted', 'queued', 'rejected', 'unknown'))):
+            raise ValueError('Invalid chat render diagnostic.')
+        if not self.server.chat_render_budget.claim():
+            return self.output(429, {'error': 'Chat render diagnostic limit reached.'})
+        LOG.info('Chat render attempt=%s action=%s event=%s elapsed_ms=%d result=%s',
+                 attempt, action, event, elapsed, result or '-')
+        return self.output(202, {'accepted': True})
 
     def do_GET(self):
         # cloudflared may forward empty chunked GETs. Unread framing must not be
@@ -518,7 +563,7 @@ class Handler(BaseHTTPRequestHandler):
         operation = route[2] if route else None
         ray = self.headers.get('CF-Ray', '')
         ray = ray if re.fullmatch(r'[a-fA-F0-9]{16,32}(?:-[A-Z]{3})?', ray) else '-'
-        traced = operation in ('send', 'reconnect', 'message-management') or ray != '-' and path in STATIC
+        traced = operation in ('send', 'queue-send', 'reconnect', 'message-management') or ray != '-' and path in STATIC
         self._transport_trace = {'id': secrets.token_hex(8), 'ray': ray} if traced else None
         self._session_meter = None
         self._transport_status, self._transport_written = 0, False
@@ -620,6 +665,8 @@ class Handler(BaseHTTPRequestHandler):
             auth = self.authorized(write)
             if not auth:
                 return
+            if path == '/api/diagnostics/chat-render':
+                return self.chat_render_diagnostic(urlsplit(self.path).query)
             if path.startswith('/api/history-transfer/'):
                 return self.history_transfer(path, write, auth)
             if not write and path == '/api/session-transfers':
@@ -1670,6 +1717,11 @@ class Handler(BaseHTTPRequestHandler):
                     return self.stream(bridge, thread_id)
                 return self.output(404, {"error": "인터페이스가 존재하지 않습니다"})
             body = self.read_json()
+            if action in ('send', 'queue-send'):
+                attempt = body.pop('diagnosticAttempt', None)
+                if isinstance(attempt, str) and CHAT_RENDER_ATTEMPT.fullmatch(attempt):
+                    LOG.info('Chat render transport id=%s attempt=%s route=%s',
+                             self._transport_trace['id'], attempt, action)
             if action == "message-action":
                 result = bridge.message_action(thread_id, body)
             elif action == "send":

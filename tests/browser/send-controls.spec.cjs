@@ -11,7 +11,7 @@ async function prepare(page,initialRows=[],sync=false){
   await page.evaluate(async ({initialRows,sync})=>{
     await BridgeFeatures.load('chat');
     const id='11111111-1111-4111-8111-111111111111',original=window.fetch;
-    const fixture=window.sendControlsFixture={writes:[],quotaReads:[],settingsWrites:[],queueWrites:[],uploadWrites:[],edits:[],managedQueue:[],details:[],reply:'accepted'};
+    const fixture=window.sendControlsFixture={writes:[],quotaReads:[],settingsWrites:[],queueWrites:[],uploadWrites:[],edits:[],managedQueue:[],details:[],renderTimings:[],reply:'accepted'};
     fixture.extraRows=initialRows;
     fixture.meta={id,title:'전송·추론 표시 검증',host:'local',provider:'openai',draftAccountIdentity:'c'.repeat(64),permissionMode:'auto-review',connected:true,loadingHistory:false,historyComplete:true,status:'idle',model:'fixture',effort:'high',serviceTier:'default',requests:[],submissions:[],collaborationMode:'default'};
     fixture.reason={key:'reason',order:1,role:'activity',kind:'reasoning',title:'추론 요약',text:'추론 요약의 앞부분',truncated:true,version:1};
@@ -19,6 +19,10 @@ async function prepare(page,initialRows=[],sync=false){
     const response=data=>new Response(JSON.stringify(data),{status:200,headers:{'Content-Type':'application/json'}});
     window.fetch=async(url,options={})=>{
       const path=new URL(url,location.origin);
+      if(path.pathname==='/api/diagnostics/chat-render'){
+        fixture.renderTimings.push(JSON.parse(options.body));
+        return response({accepted:true});
+      }
       if(sync&&path.pathname.endsWith('/sync')){
         const mode=path.searchParams.get('mode');
         if(mode==='watch')return new Promise((_,reject)=>{
@@ -40,6 +44,12 @@ async function prepare(page,initialRows=[],sync=false){
       if(path.pathname.endsWith('/detail')){fixture.details.push(path.search);return response({version:Number(path.searchParams.get('version')),offset:0,text:'추론 요약 전체 내용',next:null,files:[]});}
       if(path.pathname.endsWith('/send')){
         const body=JSON.parse(options.body);fixture.writes.push(body);
+        if(fixture.finishBeforeSend&&body.mode==='steer'){
+          fixture.meta={...fixture.meta,status:'idle'};
+          fixture.syncVersion=2;
+          return new Response(JSON.stringify({code:'send_not_submitted',error:'현재 작업이 종료되었습니다. 일반 전송을 이용해주세요'}),
+            {status:400,headers:{'Content-Type':'application/json'}});
+        }
         if(sync&&fixture.reply==='queued'){
           fixture.sentAt=performance.now();fixture.syncVersion=2;
           fixture.meta={...fixture.meta,submissions:[{id:body.id,text:body.text,status:'queued',version:'queued-version',canSendNow:true}]};
@@ -762,6 +772,57 @@ test('Codex composer sends idle, queues busy or steers with no repeat after an u
   await page.evaluate(()=>sendControlsFixture.update('idle'));await send.click();
   expect(await page.evaluate(()=>sendControlsFixture.writes.length)).toBe(4);
   await expect(input).toHaveValue('결과 미확인 전송');
+});
+
+for(const sync of [true,false])test(`finished steer refreshes composer and keeps the draft (${sync?'sync':'legacy'})`,async({page})=>{
+  await prepare(page,[],sync);
+  await page.evaluate(()=>{
+    sendControlsFixture.finishBeforeSend=true;
+    sendControlsFixture.update('active');
+  });
+  const input=page.locator('#message'),send=page.locator('#send');
+  await input.fill('가이드 초안 유지');
+  await page.locator('#composer .composer-submit-caret').click();
+  await page.locator('.composer-submit-menu[open]').getByRole('menuitemradio',{name:/현재 작업에 바로 보내기/}).click();
+  await send.click();
+  await expect(page.locator('#send-error')).toContainText('현재 작업이 종료');
+  await expect(send).toHaveAttribute('aria-label','메시지 보내기');
+  await expect(input).toHaveValue('가이드 초안 유지');
+  expect(await page.evaluate(()=>sendControlsFixture.writes.map(body=>body.mode))).toEqual(['steer']);
+  await send.click();
+  await expect.poll(()=>page.evaluate(()=>sendControlsFixture.writes.map(body=>body.mode))).toEqual(['steer','send']);
+  await expect(input).toHaveValue('');
+});
+
+test('chat render diagnostic records only a displayed native message and its first activity',async({page},testInfo)=>{
+  await prepare(page,[],true);
+  const input=page.locator('#message');
+  await input.fill('표시 시각 검증용 전송');
+  await page.locator('#send').click();
+  await expect.poll(()=>page.evaluate(()=>sendControlsFixture.renderTimings.map(row=>row.event))).toEqual(['response']);
+  await expect(page.locator('#messages').getByText('표시 시각 검증용 전송',{exact:true})).toHaveCount(0);
+  await page.evaluate(()=>{
+    const f=sendControlsFixture,requestId=f.writes[0].id;
+    f.syncVersion=2;
+    f.meta={...f.meta,status:'active'};
+    f.extraRows=[{key:'verified-user',order:3,role:'user',kind:'userMessage',turnId:'verified-turn',turnStatus:'inProgress',
+      text:'표시 시각 검증용 전송',requestId,version:1},
+    {key:'verified-update',order:4,role:'assistant',kind:'agentMessage',turnId:'verified-turn',turnStatus:'inProgress',
+      text:'실제 진행 메시지',phase:'commentary',version:1}];
+    chatTimeline.sync.refreshLatest();
+  });
+  await expect(page.locator('#messages').getByText('표시 시각 검증용 전송',{exact:true})).toBeInViewport();
+  await expect(page.locator('#messages').getByText('실제 진행 메시지',{exact:true})).toBeInViewport();
+  await expect.poll(()=>page.evaluate(()=>sendControlsFixture.renderTimings.map(row=>row.event))).toEqual(['response','message','activity']);
+  const timings=await page.evaluate(()=>sendControlsFixture.renderTimings);
+  const attempt=await page.evaluate(()=>sendControlsFixture.writes[0].diagnosticAttempt);
+  for(const timing of timings){
+    expect(timing.attempt).toBe(attempt);
+    expect(timing.action).toBe('send');
+    expect(Object.keys(timing).sort()).toEqual(['action','attempt','elapsedMs','event',...(timing.event==='response'?['result']:[])].sort());
+  }
+  expect(timings[1].elapsedMs).toBeGreaterThanOrEqual(timings[0].elapsedMs);
+  await testInfo.attach('chat-render-timings',{body:JSON.stringify(timings),contentType:'application/json'});
 });
 
 test('queue receipts refresh the authoritative chat while its watch and draft settlement are pending',async({page},testInfo)=>{

@@ -15,7 +15,7 @@ function fixture({durable=true,request,local=storage(),temporary=storage(),coord
   const calls=[];let sequence=0;const tab=++tabSequence;
   const context={composerToolbar:{actionMode:()=>nodes['send-mode'].value==='auto'
       ?deriveComposerAction({running:context.state.status==='active'}).mode:nodes['send-mode'].value},
-    $:id=>nodes[id],t:value=>value,BridgeI18n:{locale:()=> 'ko-KR'},
+    $:id=>nodes[id],t:value=>value,BridgeI18n:{locale:()=> 'ko-KR'},performance,
     codexQuotes:null,sending:false,currentId:'fixture',currentHost:'local',state:{},chatTimeline:null,currentAccess:()=>({canSend:true}),
     attachments:{ready:()=>true,ids:()=>['attachment'],references:()=>[],rows:[{id:'attachment'}],setLocked(){},clear(){}},
     renderCodexWorkModes(){},workModes:{value:()=> 'default',render(){},submitted(){}},invalidSkills:new Set(),selectedSkills:new Set(['skill']),
@@ -29,7 +29,8 @@ function fixture({durable=true,request,local=storage(),temporary=storage(),coord
   assert.ok(start>=0&&end>start,'Exercise the real composer submit handler');
   const controlStart=source.indexOf('function composerCanSend(');
   const controls=source.slice(controlStart,source.indexOf('function uuid(',controlStart));
-  vm.runInNewContext(controls+source.slice(start,end),context);
+  const receiptHelpers=source.slice(source.indexOf('function refreshCodexSubmissionState('),source.indexOf('function renderQueue('));
+  vm.runInNewContext(receiptHelpers+controls+source.slice(start,end),context);
   return {nodes,calls,drafts,scope,context,temporary,
     submit:()=>nodes.composer.onsubmit({preventDefault(){}}),
     pending:()=>durable?drafts.pendingSend(scope):JSON.parse(temporary.getItem('pending:local|fixture'))};
@@ -49,6 +50,24 @@ test('late acknowledgement refreshes the matching chat and account only',async()
     assert.equal(ui.calls.length,1);
     assert.equal(refreshes,change==='none'?1:0);
   }
+});
+
+test('rejected steer refreshes the active state before draft rejection finishes without sending again',async()=>{
+  const error=Object.assign(Error('turn ended'),{status:400,code:'send_not_submitted'});
+  const ui=fixture({request:()=>{throw error;}});
+  ui.nodes['send-mode'].value='steer';
+  let finish,refreshes=0;
+  const settle=ui.drafts.settleSend.bind(ui.drafts);
+  ui.drafts.settleSend=(...args)=>new Promise(resolve=>{finish=()=>resolve(settle(...args));});
+  ui.context.chatTimeline={sync:{refreshLatest(){refreshes++;}}};
+  const task=ui.submit();
+  while(!finish)await new Promise(setImmediate);
+  assert.equal(refreshes,1);
+  assert.equal(ui.calls.length,1);
+  assert.equal(ui.nodes.message.value,'same text');
+  finish();await task;
+  assert.equal(ui.pending(),null);
+  assert.equal(ui.calls.length,1);
 });
 
 for(const durable of [true,false]){
