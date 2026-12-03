@@ -5,11 +5,6 @@ import json
 import uuid
 
 
-def belongs_to_account(entry, account):
-    """대기열 또는 오프라인 전달 소유자가 기록된 항목만 해당 계정으로 제한한다."""
-    return entry.get('queueAccount', entry.get('deliveryAccount', account)) == account
-
-
 def queue_version(identifier, entry):
     """표시 후 수정된 대기 메시지를 이전 버튼으로 전송하지 않도록 내용을 묶는다."""
     return hashlib.sha256(json.dumps([identifier, entry], ensure_ascii=False, sort_keys=True).encode()).hexdigest()

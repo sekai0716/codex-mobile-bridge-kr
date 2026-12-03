@@ -734,13 +734,6 @@ def normalize_state(state, connected=True, *, image_cache=None, item_limit=None,
                 continue
             first_user = (item.get('id') == turn['_firstUserItemId']
                           if '_firstUserItemId' in turn else id(item) == first_user_id)
-            # 턴 시작 요청의 ID는 원본 첫 사용자 항목에만 속한다. 잘린 기록의
-            # 첫 보충 입력이나 본문이 같은 다른 메시지를 이 요청으로 간주하지 않는다.
-            if (kind == 'userMessage' and first_user and not message.get('requestId')
-                    and (items_complete or bool(turn.get('_firstUserItemId')))):
-                opening_request = (turn.get('params') or {}).get('clientUserMessageId')
-                if isinstance(opening_request, str) and opening_request:
-                    message['requestId'] = opening_request
             if message['role'] == 'user' and message.get('timestamp') is None and first_user and started_at is not None:
                 message['timestamp'] = started_at
                 message['_timestampSource'] = 'native-turn-start'

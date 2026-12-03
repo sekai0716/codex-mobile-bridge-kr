@@ -56,50 +56,6 @@ class MessageManagementTests(unittest.TestCase):
         return b.manage_messages(self.thread, {'action':action,'version':b.message_management(self.thread)['version'],
                                               'expectedAccount':'account-a',**fields})
 
-    def test_wsl_queue_edit_wakes_other_reader_without_native_history_change(self):
-        endpoint = self.wsl()
-        session = endpoint.live[self.thread]
-        session.connected, session.loading = True, False
-        endpoint.store = Mock()
-        endpoint.store.history_revision.return_value = (1, 2)
-        endpoint.row = {'label': 'Fixture WSL'}
-        endpoint._account_draft_continuation = Mock(return_value=None)
-        endpoint._access = Mock(return_value={})
-        endpoint._view_features = lambda session, view: {**view, 'historyComplete': True}
-        probe, _, _ = endpoint.sync_watch_source(self.thread)
-        previous = probe()
-        read = lambda mode, **options: endpoint.timeline_read(self.thread, 'sync', sync_mode=mode, **options)
-        original = read('recent')
-        self.assertTrue(read('watch', ifVersion=original['sourceVersion'])['notModified'])
-        self.action(endpoint, 'edit', id=self.ids[1], text='edited', editId=str(uuid.uuid4()))
-        self.assertNotEqual(probe(), previous)
-        changed = read('watch', ifVersion=original['sourceVersion'])
-        recent = read('recent', ifVersion=original['version'])
-        self.assertFalse(changed['notModified'])
-        self.assertFalse(recent['notModified'])
-        self.assertEqual(changed['version'], recent['sourceVersion'])
-        self.assertEqual(recent['meta']['submissions'][1]['text'], 'edited')
-        prefix = self.thread + ':send:'
-        later, unknown = self.ids[1], self.ids[2]
-        endpoint.receipts[prefix + later]['entry']['queueAccount'] = 'account-a'
-        endpoint.receipts[prefix + unknown]['entry']['deliveryAccount'] = 'account-a'
-        endpoint.receipts[prefix + unknown]['result']['status'] = 'unknown'
-        own = read('recent')
-        self.assertEqual([row['id'] for row in own['meta']['submissions']], self.ids[:3])
-        endpoint._management_identity.return_value = 'account-b'
-        other = read('recent', ifVersion=own['version'])
-        self.assertFalse(other['notModified'])
-        self.assertFalse(read('watch', ifVersion=own['sourceVersion'])['notModified'])
-        for field in ('submissions', 'queue'):
-            self.assertEqual([row['id'] for row in other['meta'][field]], self.ids[:1])
-        unknown_entry = copy.deepcopy(endpoint.receipts[prefix + unknown])
-        account_view = endpoint.message_management(self.thread, [unknown])
-        self.assertEqual(account_view['receipts'], [{'id': unknown, 'status': 'notFound'}])
-        self.assertEqual(account_view['unknown'], [])
-        endpoint.manage_messages(self.thread, {'expectedAccount': 'account-b', 'action': 'edit', 'id': self.ids[0],
-            'text': 'visible legacy row', 'editId': str(uuid.uuid4()), 'version': account_view['version']})
-        self.assertEqual(endpoint.receipts[prefix + unknown], unknown_entry)
-
     def test_native_codex_queue_is_visible_without_becoming_a_gateway_submission(self):
         import sqlite3
         b = self.native()

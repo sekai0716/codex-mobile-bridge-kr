@@ -613,10 +613,10 @@ class WslSessionTests(unittest.TestCase):
         # read must not hold that state lock while waiting for the same gate.
         writer_ready, queue_entered = threading.Event(), threading.Event()
         acquired, failures = [], []
-        original_queue = self.entry._queue_view
-        def queue(identifier, account):
+        original_queue = self.entry._queue
+        def queue(identifier):
             queue_entered.set()
-            return original_queue(identifier, account)
+            return original_queue(identifier)
         def writer():
             with self.entry.write_lock:
                 writer_ready.set()
@@ -629,7 +629,7 @@ class WslSessionTests(unittest.TestCase):
                     session.condition.release()
         thread = threading.Thread(target=writer, daemon=True)
         session.refreshing = True  # Exclude unrelated network/history refresh.
-        with patch.object(self.entry, '_queue_view', side_effect=queue):
+        with patch.object(self.entry, '_queue', side_effect=queue):
             thread.start()
             self.assertTrue(writer_ready.wait(2))
             try:

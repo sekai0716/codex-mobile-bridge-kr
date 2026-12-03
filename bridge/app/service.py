@@ -23,7 +23,7 @@ from bridge.features.sessions.offline_delivery import (
     DeliveryBlocked, admit as admit_delivery, fingerprint as delivery_fingerprint, proof as delivery_proof,
     require_intent, waiting_for_turn,
 )
-from bridge.features.sessions.message_management import belongs_to_account, snapshot as management_snapshot, mutate as management_mutate, queue_version
+from bridge.features.sessions.message_management import snapshot as management_snapshot, mutate as management_mutate, queue_version
 from bridge.features.sessions import history_search
 
 from bridge.features.terminals.manager import TerminalManager
@@ -4150,10 +4150,7 @@ class Bridge:
             if (plan and plan['before']['id'] == thread_id and record.get('phase') == 'complete'
                     and record.get('providerPhase') == 'authorized'):
                 return self._activate_cli_recovery(thread_id, plan)
-        # 전송·재연결에는 현재 소유자를 확인한다. 표시용 시각과 모델 보강은 채팅 조회에서 수행한다.
-        session = self.session(thread_id, attach=False, background=True)
-        if not _shared_only:
-            self._refresh_async(session)
+        session = self.session(thread_id, attach=not _shared_only, background=True)
         attach_options = {'shared_only': True} if _shared_only else {}
         with session.condition:
             if session.desktop_stream_error and not session.connected:
@@ -4764,39 +4761,12 @@ class Bridge:
         with session.condition:
             session.changed()
 
-    def _visible_submissions(self, thread_id, entries):
-        """대기열 버튼과 버전은 동일한 계정의 표시 가능한 원장 항목에서 만든다."""
-        hidden = self._goal_activation_ids(thread_id)
-        return [{"id": k, "text": v["text"], "status": v["status"], 'version': queue_version(k, v),
-                 'canSendNow': v['status'] == 'queued' and not v.get('goalActivation') and not v.get('cliRelease'),
-                 **({'attachments': list(v['attachmentNames'])} if v.get('attachmentNames') else {})}
-                for k, v in entries if v["status"] in ("queued", "unknown") and k not in hidden]
-
-    def _sync_queue_meta(self, session, mode):
-        if mode == 'watch':
-            # 빈 대기열을 지켜보는 탭은 계정 파일을 매번 읽을 필요가 없다.
-            with self.submit_lock:
-                if not any(k.startswith(session.id + ':') and v.get('status') in ('queued', 'unknown')
-                           for k, v in self.submissions.items()):
-                    return None, {'submissions': []}
-        else:
-            self._reconcile_submissions(session)
-        view = session.timeline_view(True, sync_history=True)
-        account = self._draft_account_identity(view)
-        with self.submit_lock:
-            entries = ((key.split(':', 1)[1], row) for key, row in self._account_submissions(session.id, account))
-            return view.get('provider'), {'draftAccountIdentity': account,
-                                          'submissions': self._visible_submissions(session.id, entries)}
-
-    def _submission_meta(self, session, view, *, queue_loaded=False):
-        if not queue_loaded:
-            self._reconcile_submissions(session)
+    def _submission_meta(self, session, view):
+        self._reconcile_submissions(session)
         self._refresh_saved_async(session, receipts=True)
         with self.submit_lock:
             entries = [(k.split(":")[1], copy.deepcopy(v))
                        for k, v in self._account_submissions(session.id, view.get('draftAccountIdentity', ''))]
-            if not queue_loaded:
-                view['submissions'] = self._visible_submissions(session.id, entries)
             # Native goal creates live in the goal-command ledger, while older
             # prompt-based goals remain in submissions. Merge both by request id
             # so a newly created native goal cannot be shadowed by a stale entry.
@@ -4814,6 +4784,12 @@ class Bridge:
                 old = merged.get(command_id)
                 if not old or command_entry['at'] >= old.get('at', 0):
                     merged[command_id] = command_entry
+        activation_ids = self._goal_activation_ids(session.id)
+        view["submissions"] = [{"id": k, "text": v["text"], "status": v["status"], 'version': queue_version(k, v),
+                                'canSendNow': v['status'] == 'queued' and not v.get('goalActivation') and not v.get('cliRelease'),
+                                **({'attachments': v['attachmentNames']} if v.get('attachmentNames') else {})}
+                               for k, v in entries if v["status"] in ("queued", "unknown")
+                               and k not in activation_ids]
         view["goalSubmission"] = None
         goal = view.get('goal')
         goal_commands = [(k.split(':',2)[-1], copy.deepcopy(v)) for k, v in self.goal_commands.items()
@@ -5228,10 +5204,6 @@ class Bridge:
         if mode == 'detail':
             options.pop('projection', None)
         goal_available = self._refresh_session_goal(session)
-        queue_meta = None
-        if sync_mode in ('watch', 'recent'):
-            # 계정 확인과 원장 조회를 세션 조건 잠금 밖에서 끝낸다.
-            queue_provider, queue_meta = self._sync_queue_meta(session, sync_mode)
         # Expand saved history only when the reader reaches its loaded edge.
         if mode == 'page' and options.get('before'):
             with session.condition:
@@ -5270,9 +5242,7 @@ class Bridge:
             if mode == 'process':
                 return {**projection.process(**options), 'files': []}
             if sync_mode:
-                if queue_meta and queue_provider != authoritative_view.get('provider'):
-                    queue_meta = {'draftAccountIdentity': '', 'submissions': []}
-                result = history_sync.read(projection, sync_mode, queue_meta=queue_meta, **options)
+                result = history_sync.read(projection, sync_mode, **options)
                 if sync_mode == 'watch' or sync_mode == 'body' and result.get('notModified'):
                     return result
             detail = mode == 'detail' or sync_mode == 'body'
@@ -5308,7 +5278,7 @@ class Bridge:
                            for path in projection.image_views.get(row['key'], [])]
         # Resolve links in the delivered page, plus runtime ImageView evidence
         # retained separately from the paged message text.
-        if not detail and sync_mode not in ('process', 'recent'):
+        if not detail and sync_mode != 'process':
             result['meta']['draftAccountIdentity'] = self._draft_account_identity(authoritative_view)
         file_state = {'cwd': cwd, 'turns': [
             {'items': file_items},
@@ -5318,7 +5288,7 @@ class Bridge:
         result['files'] = [{'id': k, 'name': v['name'], 'reference': v['reference'], 'references': v['references'], 'image': v['image']} for k, v in artifacts.items()]
         result['files'] = visualization_files(file_state, host_file_links(file_state, result['files']))
         if not detail and sync_mode != 'process':
-            self._submission_meta(session, result['meta'], queue_loaded=sync_mode == 'recent')
+            self._submission_meta(session, result['meta'])
             result['meta']['forkedFrom'] = self._fork_origin(thread_id)
         return result
 
@@ -5918,7 +5888,7 @@ class Bridge:
     def _account_submissions(self, thread_id, account):
         prefix = thread_id + ':'
         return [(key, entry) for key, entry in self.submissions.items()
-                if key.startswith(prefix) and belongs_to_account(entry, account)]
+                if key.startswith(prefix) and entry.get('queueAccount', account) == account]
 
     @contextmanager
     def _thread_source(self, session, *, write=False):
@@ -6120,7 +6090,7 @@ class Bridge:
                 raise ValueError('계정 연결이 변경되었습니다. 채팅을 새로 고치고 다시 시도하세요.')
             with self.goal_lock, self.submit_lock:
                 prior = self.submissions.get(key)
-                if prior is None or not belongs_to_account(prior, expected_account):
+                if prior is None or prior.get('queueAccount', expected_account) != expected_account:
                     raise ValueError('이 메시지는 더 이상 대기열에 없습니다.')
                 if prior['status'] != 'queued':
                     return {'id': submission_id, 'status': prior['status'], 'duplicate': True}
@@ -6174,11 +6144,10 @@ class Bridge:
         else:
             session = self.session(thread_id, attach=False)
         with session.action_lock:
-            account = self._management_identity(thread_id)
             with self.submit_lock:
                 key = thread_id + ":" + submission_id
                 prior = self.submissions.get(key)
-                if not prior or prior["status"] != "queued" or not belongs_to_account(prior, account):
+                if not prior or prior["status"] != "queued":
                     raise ValueError("이 메시지는 대기열에서 나갔습니다. 대화를 확인하세요.")
                 prior["status"] = "cancelled"
                 self._save_ledger()
@@ -6193,10 +6162,9 @@ class Bridge:
         with self.lock:
             session = self.live.get(thread_id)
         with session.action_lock if session else nullcontext():
-            account = self._management_identity(thread_id)
             with self.submit_lock:
                 entry = self.submissions.get(thread_id + ':' + submission_id)
-                if not entry or entry['status'] not in ('unknown', 'ignored') or not belongs_to_account(entry, account):
+                if not entry or entry['status'] not in ('unknown', 'ignored'):
                     raise ValueError("확인되지 않은 전송 기록만 무시할 수 있습니다.")
                 entry['status'] = 'ignored'
                 self._save_ledger()

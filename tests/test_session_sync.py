@@ -5,7 +5,6 @@ import threading
 import time
 from collections import OrderedDict
 import unittest
-import uuid
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -396,94 +395,6 @@ class WslProviderSyncTests(unittest.TestCase):
 class CodexProviderSyncTests(unittest.TestCase):
     setUp = test_bridge.IntegrationTests.setUp
     tearDown = test_bridge.IntegrationTests.tearDown
-
-    def test_second_reader_follows_only_visible_queue_mutations(self):
-        thread = test_bridge.THREAD
-        first, second = str(uuid.uuid4()), str(uuid.uuid4())
-        self.fixture.state['threadRuntimeStatus'] = {'type': 'active'}
-        session = self.bridge.session(thread)
-        self.assertTrue(session.connected)
-
-        def read(mode, **options):
-            return self.bridge.timeline_read(thread, 'sync', sync_mode=mode, **options)
-
-        def after(previous, expected):
-            changed = read('watch', ifVersion=previous['sourceVersion'])
-            self.assertFalse(changed['notModified'])
-            known = {row['key']: row['version'] for row in previous['index']}
-            current = read('recent', ifVersion=previous['version'], known=known)
-            self.assertFalse(current['notModified'])
-            self.assertEqual(current['sourceVersion'], changed['version'])
-            self.assertEqual(current['rows'], [])
-            self.assertEqual([(row['id'], row['text']) for row in current['meta']['submissions']], expected)
-            return current
-
-        def manage(action, **fields):
-            self.bridge.manage_messages(thread, {'expectedAccount': 'a', 'action': action,
-                'version': self.bridge.message_management(thread)['version'], **fields})
-
-        with patch.object(self.bridge, '_draft_account_identity', return_value='a') as account, \
-                patch.object(self.bridge, '_refresh_async'):
-            recent = read('recent')
-            account.reset_mock()
-            self.assertTrue(read('watch', ifVersion=recent['sourceVersion'])['notModified'])
-            account.assert_not_called()
-            with self.bridge.submit_lock:
-                self.bridge.submissions[str(uuid.uuid4()) + ':' + first] = {'status': 'queued', 'text': 'other chat'}
-                self.bridge.submissions[thread + ':' + str(uuid.uuid4())] = {'queueAccount': 'b',
-                                                                           'status': 'queued', 'text': 'other account'}
-                delivery = str(uuid.uuid4())
-                self.bridge.submissions[thread + ':' + delivery] = {'deliveryAccount': 'b',
-                                                                     'status': 'unknown', 'text': 'offline'}
-            with session.condition:
-                session.changed()
-            self.assertTrue(read('watch', ifVersion=recent['sourceVersion'])['notModified'])
-            unchanged = read('recent', ifVersion=recent['version'])
-            self.assertTrue(unchanged['notModified'])
-            self.assertEqual(unchanged['meta']['submissions'], [])
-            other_receipt = self.bridge.message_management(thread, [delivery])
-            self.assertEqual(other_receipt['receipts'], [{'id': delivery, 'status': 'notFound'}])
-            self.assertEqual(other_receipt['unknown'], [])
-            account.return_value = 'b'
-            own = read('recent')
-            self.assertEqual(own['meta']['submissions'][-1]['id'], delivery)
-            self.assertFalse(read('watch', ifVersion=recent['sourceVersion'])['notModified'])
-            account.return_value = 'a'
-            self.bridge.send(thread, 'first', first, 'queue')
-            recent = after(recent, [(first, 'first')])
-            account.return_value = 'c'
-            hidden = after(recent, [])
-            account.return_value = 'a'
-            recent = after(hidden, [(first, 'first')])
-            self.bridge.send(thread, 'second', second, 'queue')
-            recent = after(recent, [(first, 'first'), (second, 'second')])
-            manage('reorder', ids=[second, first])
-            recent = after(recent, [(second, 'second'), (first, 'first')])
-            manage('edit', id=first, text='edited', editId=str(uuid.uuid4()))
-            recent = after(recent, [(second, 'second'), (first, 'edited')])
-            manage('withdraw', id=second)
-            recent = after(recent, [(first, 'edited')])
-            self.bridge.send_queued_now(thread, first, recent['meta']['submissions'][0]['version'], 'a')
-            final = after(recent, [])
-            self.assertTrue(read('watch', ifVersion=final['sourceVersion'])['notModified'])
-
-    def test_recent_index_preserves_authoritative_user_request_when_bodies_are_held(self):
-        thread = test_bridge.THREAD
-        first, next_input = str(uuid.uuid4()), str(uuid.uuid4())
-        def turn(identifier, items, **fields):
-            return {'turnId': identifier, 'status': 'completed', 'items': items,
-                    'params': {'clientUserMessageId': first}, **fields}
-        def user(identifier, **fields):
-            return {'id': identifier, 'type': 'userMessage', 'content': [{'type': 'text', 'text': 'same'}], **fields}
-        self.fixture.state['turns'] = [
-            turn('full', [user('opening'), user('steered', clientId=next_input), user('unrelated')]),
-            turn('partial', [user('supplement')], itemsPagination={'hasLoadedOldest': False})]
-        self.assertTrue(self.bridge.session(thread).connected)
-        recent = self.bridge.timeline_read(thread, 'sync', sync_mode='recent')
-        warm = self.bridge.timeline_read(thread, 'sync', sync_mode='recent', ifVersion=recent['version'])
-        self.assertEqual(warm['rows'], [])
-        users = [row.get('requestId') for row in warm['index'] if row['role'] == 'user']
-        self.assertEqual(users, [first, next_input, None, None])
 
     def test_connected_recent_reads_latest_recorded_usage_without_loading_history(self):
         from bridge.app.service import LiveSession

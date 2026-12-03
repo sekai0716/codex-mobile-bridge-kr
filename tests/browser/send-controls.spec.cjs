@@ -4,11 +4,11 @@ const {readFileSync}=require('node:fs');
 const path=require('node:path');
 
 // 실제 페이지와 전송 콜백을 사용하되 모든 채팅 읽기·쓰기는 메모리에서 끝낸다.
-async function prepare(page,initialRows=[],sync=false){
+async function prepare(page,initialRows=[]){
   await page.goto('/?case=session-menu');
   await expect(page.locator('#bootstrap-status')).toBeHidden();
   await page.waitForFunction(()=>typeof openChat==='function');
-  await page.evaluate(async ({initialRows,sync})=>{
+  await page.evaluate(async initialRows=>{
     await BridgeFeatures.load('chat');
     const id='11111111-1111-4111-8111-111111111111',original=window.fetch;
     const fixture=window.sendControlsFixture={writes:[],quotaReads:[],settingsWrites:[],queueWrites:[],uploadWrites:[],edits:[],managedQueue:[],details:[],reply:'accepted'};
@@ -17,17 +17,8 @@ async function prepare(page,initialRows=[],sync=false){
     fixture.reason={key:'reason',order:1,role:'activity',kind:'reasoning',title:'추론 요약',text:'추론 요약의 앞부분',truncated:true,version:1};
     fixture.page=()=>({sequence:1,epoch:'fixture',hasMore:false,before:null,files:[],meta:fixture.meta,rows:[fixture.reason,{key:'tool',order:2,role:'activity',kind:'commandExecution',title:'명령을 실행하다',text:'명령 출력',truncated:false,version:1},...(fixture.extraRows||[])]});
     const response=data=>new Response(JSON.stringify(data),{status:200,headers:{'Content-Type':'application/json'}});
-    if(sync)await BridgeChatSyncCache.bind({sessionSync:{version:1,gatewayId:'a'.repeat(32),identity:'b'.repeat(64)},listCacheIdentity:listIdentity});
     window.fetch=async(url,options={})=>{
       const path=new URL(url,location.origin);
-      if(sync&&path.pathname.endsWith('/sync')){
-        if(path.searchParams.get('mode')==='watch')return new Promise((resolve,reject)=>{
-          options.signal.addEventListener('abort',()=>reject(new DOMException('aborted','AbortError')),{once:true});
-        });
-        fixture.recentReads=(fixture.recentReads||0)+1;
-        const rows=fixture.extraRows;
-        return response({index:rows.map(({text,...item})=>item),rows,turns:[],files:[],meta:fixture.meta,version:'fixture',sourceVersion:'fixture'});
-      }
       if(path.pathname.endsWith('/timeline'))return response(fixture.page());
       if(path.pathname.endsWith('/changes'))return new Promise((resolve,reject)=>{
         const cancel=()=>reject(new DOMException('aborted','AbortError'));
@@ -36,13 +27,7 @@ async function prepare(page,initialRows=[],sync=false){
       });
       if(path.pathname.endsWith('/subagents'))return response({agents:[]});
       if(path.pathname.endsWith('/detail')){fixture.details.push(path.search);return response({version:Number(path.searchParams.get('version')),offset:0,text:'추론 요약 전체 내용',next:null,files:[]});}
-      if(path.pathname.endsWith('/send')){
-        const body=JSON.parse(options.body);fixture.writes.push(body);
-        const finish=()=>fixture.rejected?new Response(JSON.stringify({code:'send_not_submitted',error:'Rejected by fixture'}),{status:400}):
-          response({id:body.id,status:fixture.reply,queueOwner:fixture.queueOwner,result:fixture.ownerReceipt});
-        if(fixture.holdSend)return new Promise(resolve=>fixture.finishSend=()=>resolve(finish()));
-        return finish();
-      }
+      if(path.pathname.endsWith('/send')){const body=JSON.parse(options.body);fixture.writes.push(body);return response({status:fixture.reply,queueOwner:fixture.queueOwner});}
       if(path.pathname.endsWith('/uploads')){
         const file=options.body,row={id:path.searchParams.get('id'),name:path.searchParams.get('name'),size:file.size,image:null};
         fixture.uploadWrites.push(row);return response(row);
@@ -68,7 +53,7 @@ async function prepare(page,initialRows=[],sync=false){
     };
     fixture.update=(status,extra={})=>{fixture.meta={...fixture.meta,status,...extra};renderState(fixture.meta);};
     await openChat(id,'local');
-  },{initialRows,sync});
+  },initialRows);
 }
 
 test.beforeEach(async({context,request,baseURL})=>{
@@ -702,165 +687,6 @@ test('uncategorized labels follow the UI language and project names stay literal
     korean: ['未归类', '분류되지 않음'],
     chinese: ['未归类', '未归类'],
   });
-});
-
-test('Codex shows a local send before storage and hands it to the original user row',async({page})=>{
-  await prepare(page);
-  const input=page.locator('#message'),send=page.locator('#send'),preview=page.locator('.outgoing-message');
-  await page.evaluate(()=>{
-    const f=sendControlsFixture,begin=composerDrafts.beginSend.bind(composerDrafts);
-    f.holdSend=true;
-    composerDrafts.beginSend=async(...args)=>{
-      await new Promise(resolve=>f.releaseStorage=resolve);
-      composerDrafts.beginSend=begin;
-      return begin(...args);
-    };
-    f.user=(key,text,extra={})=>{
-      const row={key,text,role:'user',kind:'userMessage',order:chatTimeline.rows.size+1,version:'1',...extra};
-      chatTimeline.apply({...f.page(),sequence:chatTimeline.sequence+1,rows:[row]});
-    };
-  });
-  await input.fill('Keep each identical input');await send.click();
-  await expect(preview).toContainText('Keep each identical input');
-  await expect(preview).toHaveAttribute('data-status','sending');
-  expect(await page.evaluate(()=>sendControlsFixture.writes.length)).toBe(0);
-  await page.evaluate(()=>sendControlsFixture.releaseStorage());
-  await expect.poll(()=>page.evaluate(()=>sendControlsFixture.writes.length)).toBe(1);
-  await page.evaluate(()=>{
-    const f=sendControlsFixture;
-    f.user('other-tab','Keep each identical input',{requestId:'another-submission'});
-    f.user('unidentified','Unrelated input without an ID');
-  });
-  await expect(preview.locator('.message-body')).toBeVisible();
-  await page.evaluate(()=>{
-    const f=sendControlsFixture;
-    f.user('first','Keep each identical input',{requestId:f.writes[0].id});
-  });
-  await expect(preview).toHaveCount(0);
-  await page.evaluate(()=>sendControlsFixture.finishSend());
-  await expect(input).toHaveValue('');
-  await input.fill('Native owner omits the item ID');await send.click();
-  await expect.poll(()=>page.evaluate(()=>sendControlsFixture.writes.length)).toBe(2);
-  await page.evaluate(()=>{
-    const f=sendControlsFixture;f.ownerReceipt={turn:{id:'target-turn'}};f.finishSend();
-  });
-  await expect(preview).toHaveAttribute('data-status','accepted');
-  await page.evaluate(()=>sendControlsFixture.user('wrong-turn','Native owner omits the item ID',{turnId:'other-turn',originalQuestion:true}));
-  await expect(preview.locator('.message-body')).toBeVisible();
-  await page.evaluate(()=>sendControlsFixture.user('original','Native owner omits the item ID',{turnId:'target-turn',originalQuestion:true}));
-  await expect(preview).toHaveCount(0);
-  await expect(page.locator('#messages [data-key="original"]')).toContainText('Native owner omits the item ID');
-  await input.fill('A delayed anonymous echo');await send.click();
-  await expect.poll(()=>page.evaluate(()=>sendControlsFixture.writes.length)).toBe(3);
-  await page.evaluate(()=>{const f=sendControlsFixture;f.ownerReceipt={};f.finishSend();});
-  await expect(preview).toHaveAttribute('data-status','accepted');
-  await expect(preview.locator('.message-body')).toHaveText('A delayed anonymous echo');
-  await page.evaluate(()=>sendControlsFixture.user('anonymous-other','Other native input'));
-  await expect(preview.locator('.message-body')).toBeVisible();
-  await page.evaluate(()=>sendControlsFixture.user('anonymous-original','A delayed anonymous echo'));
-  await expect(preview).toHaveCount(0);
-  await expect(page.locator('#messages [data-key="anonymous-original"]')).toBeVisible();
-});
-
-test('Codex queue receipts hand off to the queue or a fast native delivery without an ID',async({page})=>{
-  await prepare(page);
-  const input=page.locator('#message'),send=page.locator('#send'),preview=page.locator('.outgoing-message');
-  await page.evaluate(()=>{const f=sendControlsFixture;f.holdSend=true;f.reply='queued';f.update('active');});
-  await input.fill('Queue me');await send.click();
-  await expect(preview).toHaveAttribute('data-status','sending');
-  await page.waitForFunction(()=>!!sendControlsFixture.finishSend);
-  await page.evaluate(()=>{
-    const f=sendControlsFixture,id=f.writes[0].id;
-    f.update('active',{submissions:[{id,text:'Queue me',status:'unknown'}]});
-    f.meta={...f.meta,submissions:[{id,text:'Queue me',status:'queued',version:'queued-version'}]};
-    f.finishSend();
-  });
-  await expect(preview).toHaveAttribute('data-status','queued');
-  await expect(page.locator('#queued .queue-card')).toHaveCount(0);
-  await page.evaluate(()=>sendControlsFixture.update('active'));
-  await expect(page.locator('#queued .queue-card')).toContainText('Queue me');
-  await expect(preview).toHaveCount(0);
-  await input.fill('Dispatch before the queue read');await send.click();
-  await expect.poll(()=>page.evaluate(()=>sendControlsFixture.writes.length)).toBe(2);
-  await page.evaluate(()=>{
-    const f=sendControlsFixture;
-    f.meta={...f.meta,submissions:[]};
-    f.extraRows=[{key:'already-native',text:'Dispatch before the queue read',role:'user',kind:'userMessage',order:3,version:'1'}];
-    f.finishSend();
-  });
-  await expect(preview).toHaveCount(0);
-  await page.evaluate(()=>{
-    const f=sendControlsFixture;chatTimeline.apply({...f.page(),sequence:chatTimeline.sequence+1});
-  });
-  await expect(page.locator('#messages [data-key="already-native"]')).toBeVisible();
-  await expect(page.locator('#queued .queue-card')).toHaveCount(0);
-});
-
-test('Codex drops provisional feedback on rejection, unknown outcome or account switch',async({page})=>{
-  await prepare(page);
-  const input=page.locator('#message'),send=page.locator('#send'),preview=page.locator('.outgoing-message');
-  await page.evaluate(()=>{sendControlsFixture.holdSend=true;sendControlsFixture.rejected=true;});
-  await input.fill('Retain my draft');await send.click();
-  await expect(preview).toHaveAttribute('data-status','sending');
-  await page.waitForFunction(()=>!!sendControlsFixture.finishSend);
-  await page.evaluate(()=>sendControlsFixture.finishSend());
-  await expect(page.locator('#send-error')).toContainText('Rejected by fixture');
-  await expect(preview).toHaveCount(0);await expect(input).toHaveValue('Retain my draft');
-  await page.evaluate(()=>{sendControlsFixture.rejected=false;sendControlsFixture.reply='unknown';});
-  await send.click();
-  await expect.poll(()=>page.evaluate(()=>sendControlsFixture.writes.length)).toBe(2);
-  await page.evaluate(()=>sendControlsFixture.finishSend());
-  await expect(preview).toHaveCount(0);await expect(input).toHaveValue('Retain my draft');
-  await page.evaluate(()=>{sendControlsFixture.update('idle',{draftAccountIdentity:'b'.repeat(64)});sendControlsFixture.reply='accepted';});
-  await input.fill('Only this account may see it');await send.click();
-  await expect.poll(()=>page.evaluate(()=>sendControlsFixture.writes.length)).toBe(3);
-  await expect(preview).toBeVisible();
-  await page.evaluate(()=>sendControlsFixture.update('idle',{draftAccountIdentity:'a'.repeat(64)}));
-  await expect(preview).toHaveCount(0);
-  await page.evaluate(()=>sendControlsFixture.finishSend());
-  await expect(input).toHaveValue('');await expect(preview).toHaveCount(0);
-  await expect(page.locator('#toast')).toBeHidden();
-});
-
-test('Codex checks a fresh sync after the queue receipt and a reopened chat keeps its new draft',async({page},info)=>{
-  await prepare(page,[],true);
-  const input=page.locator('#message'),send=page.locator('#send'),preview=page.locator('.outgoing-message');
-  await page.evaluate(()=>{
-    const f=sendControlsFixture;f.holdSend=true;f.reply='queued';f.update('active');
-    $('composer').addEventListener('submit',()=>{f.clicked=performance.now();},{capture:true,once:true});
-    const observer=new MutationObserver(()=>{
-      if(!document.querySelector('.outgoing-message'))return;
-      f.localDOM=performance.now();requestAnimationFrame(()=>requestAnimationFrame(()=>{f.nextFrame=performance.now();}));
-      observer.disconnect();
-    });
-    observer.observe(chatTimeline.outgoing.root,{childList:true});
-  });
-  await input.fill('Already dispatched');await send.click();
-  await expect(preview).toBeInViewport();
-  await page.waitForFunction(()=>Number.isFinite(sendControlsFixture.nextFrame)&&!!sendControlsFixture.finishSend);
-  const timing=await page.evaluate(()=>{
-    const f=sendControlsFixture;
-    f.beforeReceipt=f.recentReads;f.extraRows=[{key:'real',text:'Already dispatched',role:'user',kind:'userMessage',order:0,version:'v1',turnId:'native',originalQuestion:true}];
-    f.finishSend();return {domMs:f.localDOM-f.clicked,twoFramesMs:f.nextFrame-f.clicked};
-  });
-  await info.attach('synthetic-send-feedback-time',{body:JSON.stringify(timing),contentType:'application/json'});
-  await expect(page.locator('#messages [data-key="real"]')).toBeVisible();
-  await expect(preview).toHaveCount(0);
-  expect(await page.evaluate(()=>sendControlsFixture.recentReads>sendControlsFixture.beforeReceipt)).toBe(true);
-  await page.evaluate(()=>{const f=sendControlsFixture;f.update('idle');f.reply='accepted';});
-  await input.fill('Old view request');await send.click();
-  await expect.poll(()=>page.evaluate(()=>sendControlsFixture.writes.length)).toBe(2);
-  await page.evaluate(async()=>{
-    const f=sendControlsFixture,first=currentId,second='77777777-1111-4111-8111-111111111111';
-    const original=chatTimeline;f.meta={...f.meta,id:second};
-    await openChat(second,'local');f.meta={...f.meta,id:first};await openChat(first,'local');
-    if(!original.abort.signal.aborted)throw Error('The original timeline is still mounted');
-  });
-  await expect(preview).toHaveCount(0);
-  await input.fill('New draft in the reopened chat');
-  await page.evaluate(()=>sendControlsFixture.finishSend());
-  await expect(input).toHaveValue('New draft in the reopened chat');await expect(preview).toHaveCount(0);
-  expect(await page.evaluate(()=>sendControlsFixture.writes.length)).toBe(2);
 });
 
 test('Codex composer sends idle, queues busy or steers with no repeat after an unknown write',async({page},testInfo)=>{

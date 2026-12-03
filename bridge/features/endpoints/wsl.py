@@ -12,7 +12,7 @@ from bridge.features.sessions.offline_delivery import (
     DeliveryBlocked, admit as admit_delivery, fingerprint as delivery_fingerprint, proof as delivery_proof,
     require_intent, waiting_for_turn,
 )
-from bridge.features.sessions.message_management import belongs_to_account, snapshot as management_snapshot, mutate as management_mutate, queue_version
+from bridge.features.sessions.message_management import snapshot as management_snapshot, mutate as management_mutate, queue_version
 from bridge.features.sessions import history_search
 from pathlib import Path
 from types import SimpleNamespace
@@ -570,7 +570,7 @@ class WslEntry(WslFeatures):
             result['draftAccountIdentity'] = continuation['accountIdentity']
             result['draftContinuation'] = continuation
         result.update(host=self.host, endpointId=self.host, hostLabel=self.row['label'],
-                      files=[], **self._queue_view(identifier, result['draftAccountIdentity']), goalRuntimeAvailable=False,
+                      files=[], queue=self._queue(identifier), submissions=self._submissions(identifier), goalRuntimeAvailable=False,
                       capabilities=CAPABILITIES, access=self._access(session),
                       accessManagement='external', forkedFrom=None)
         result['files'] = workspace_references([message for turn in result['turns'] for message in turn['messages']], result.get('cwd'), host_files=True)
@@ -657,10 +657,6 @@ class WslEntry(WslFeatures):
         with session.condition:
             if snapshot['sequence'] >= timeline.sequence:
                 timeline.update(snapshot, conversation=conversation)
-                # 계정 확인 상태만 바뀌면 원본 대화 시퀀스가 같을 수 있다.
-                # 이전 계정에서 캐시한 대기열을 조건부 응답에 다시 싣지 않는다.
-                timeline.meta.update({key: snapshot[key] for key in ('draftAccountIdentity', 'submissions', 'queue')
-                                      if key in snapshot})
             if sync_mode:
                 timeline.meta['syncSourceComplete'] = bool(snapshot.get('historyComplete') and not snapshot.get('loadingHistory'))
                 timeline.meta['syncSourceRevision'] = history_sync.digest(session.sync_source_revision)
@@ -1119,8 +1115,6 @@ class WslEntry(WslFeatures):
                 self.receipts[key]['entry'] = {**copy.deepcopy((old or {}).get('entry') or {}), **copy.deepcopy(value)}
                 self.receipts[key]['entry'].setdefault('at', time.time())
             private_json(self.receipts_path, self.receipts)
-            if ':send:' in key:
-                self._queue_changed(identifier)
             try:
                 result = call()
             except Exception:
@@ -1129,8 +1123,6 @@ class WslEntry(WslFeatures):
                 raise IPCError(unknown['message']) from None
             self.receipts[key]['result'] = result
             private_json(self.receipts_path, self.receipts)
-            if ':send:' in key:
-                self._queue_changed(identifier)
             return result
 
     def _previous_send(self, identifier, key, value):
@@ -1142,14 +1134,6 @@ class WslEntry(WslFeatures):
             if old['fingerprint'] != fingerprint:
                 raise ValueError('동일한 요청 ID를 다른 작업에 사용할 수 없습니다.')
             return dict(old['result'])
-
-    def _queue_changed(self, identifier):
-        # 원장만 바뀌고 WSL 원본 기록은 그대로인 경우에도 이 탭들의 watch를 깨운다.
-        with self.lock:
-            session = self.live.get(identifier)
-        if session is not None:
-            with session.condition:
-                session.changed()
 
     def _delivery_status(self, identifier, submission_id, account, intent=None):
         old = self.receipts.get(identifier + ':send:' + submission_id)
@@ -1271,7 +1255,6 @@ class WslEntry(WslFeatures):
                 self.receipts[key] = {'fingerprint': hashlib.sha256(json.dumps([identifier, value], sort_keys=True).encode()).hexdigest(), 'result': result, 'entry': {**value, 'at': time.time(), 'attachmentNames': [f['name'] for f in files], 'target': {k: thread.get(k) for k in ('cwd', 'modelProvider')}}}
                 self.data_dir.mkdir(parents=True, exist_ok=True)
                 private_json(self.receipts_path, self.receipts)
-                self._queue_changed(identifier)
                 return result
             self._subscribe(identifier, runtime, thread)
             from bridge.features.sessions.model import attachment_prompt
@@ -1337,33 +1320,18 @@ class WslEntry(WslFeatures):
             raise ValueError('Skill 사용할 수 없습니다. 목록을 새로고침하세요.')
         return [indexed[key] for key in sorted(set(identifiers))]
 
-    def _account_receipts(self, identifier, account):
-        """호출자가 원장 잠금을 잡은 동안 이 세션·계정의 원래 순서를 유지한다."""
-        prefix = identifier + ':send:'
-        return [(key[len(prefix):], row) for key, row in self.receipts.items()
-                if key.startswith(prefix) and belongs_to_account(row.get('entry') or {}, account)]
-
-    def _submissions(self, identifier, account=None):
-        if account is None:
-            account = self._management_identity(identifier)
+    def _submissions(self, identifier):
         with self.write_lock:
-            return [{**row['result'], 'id': submission_id, 'text': (row.get('entry') or {}).get('text', ''),
-                     'version': queue_version(submission_id, {**(row.get('entry') or {}), **row['result']}),
+            return [{**row['result'], 'text': (row.get('entry') or {}).get('text', ''),
+                     'version': queue_version(key.split(':send:', 1)[1], {**(row.get('entry') or {}), **row['result']}),
                      'canSendNow': row['result'].get('status') == 'queued' and not (row.get('entry') or {}).get('goalActivation')}
-                    for submission_id, row in self._account_receipts(identifier, account)
-                    if row['result'].get('status') in ('queued', 'unknown')]
+                    for key, row in self.receipts.items()
+                    if key.startswith(identifier + ':send:') and row['result'].get('status') in ('queued', 'unknown')]
 
-    def _queue_view(self, identifier, account):
-        # 두 공개 표현을 같은 원장 시점에서 읽어 watch 버전과 표시 순서를 맞춘다.
+    def _queue(self, identifier):
         with self.write_lock:
-            return {'queue': self._queue(identifier, account), 'submissions': self._submissions(identifier, account)}
-
-    def _queue(self, identifier, account=None):
-        if account is None:
-            account = self._management_identity(identifier)
-        with self.write_lock:
-            return [{**copy.deepcopy(row['entry']), **row['result']}
-                    for _, row in self._account_receipts(identifier, account) if row['result'].get('status') == 'queued']
+            return [{**copy.deepcopy(row['entry']), **row['result']} for key, row in self.receipts.items()
+                    if key.startswith(identifier + ':send:') and row['result'].get('status') == 'queued']
 
     def _management_identity(self, identifier, refresh=False):
         with self.lock:
@@ -1436,9 +1404,9 @@ class WslEntry(WslFeatures):
         uuid.UUID(identifier)
         with self.write_lock:
             self._require_open()
+            rows = [(k.split(':send:', 1)[1], {**copy.deepcopy(v.get('entry') or {}), **v['result']})
+                    for k, v in self.receipts.items() if k.startswith(identifier + ':send:')]
             identity = self._management_identity(identifier, refresh=True)
-            rows = [(k, {**copy.deepcopy(v.get('entry') or {}), **v['result']})
-                    for k, v in self._account_receipts(identifier, identity)]
             result = management_snapshot(rows, receipt_ids, scope=[self.host, identifier, identity])
             result['draftAccountIdentity'] = identity
             result['identityPending'] = not identity and (bool(self._draft_identity_pending) or
@@ -1458,8 +1426,8 @@ class WslEntry(WslFeatures):
                 raise ValueError("계정 연결이 변경되었습니다. 채팅을 새로 고치고 다시 시도하세요.")
             body = {k: v for k, v in body.items() if k != 'expectedAccount'}
             prefix = identifier + ':send:'
-            rows = [(k, {**copy.deepcopy(v.get('entry') or {}), **v['result']})
-                    for k, v in self._account_receipts(identifier, identity)]
+            rows = [(k[len(prefix):], {**copy.deepcopy(v.get('entry') or {}), **v['result']})
+                    for k, v in self.receipts.items() if k.startswith(prefix)]
             updated, result = management_mutate(rows, body, scope=[self.host, identifier, identity])
             old = dict(self.receipts); ordered = []
             for key, value in updated:
@@ -1478,14 +1446,12 @@ class WslEntry(WslFeatures):
                     item['fingerprint'] = hashlib.sha256(json.dumps([identifier, send_value], sort_keys=True).encode()).hexdigest()
                 ordered.append((prefix + key, item))
             values = iter(ordered)
-            matching = {key for key, _ in ordered}
-            self.receipts = dict(next(values) if k in matching else (k, v) for k, v in old.items())
+            self.receipts = dict(next(values) if k.startswith(prefix) else (k, v) for k, v in old.items())
             try:
                 private_json(self.receipts_path, self.receipts)
             except Exception:
                 self.receipts = old
                 raise
-            self._queue_changed(identifier)
             result.update(self.message_management(identifier))
             return result
 
@@ -1497,7 +1463,7 @@ class WslEntry(WslFeatures):
             if not expected_account or self._management_identity(identifier, refresh=True) != expected_account:
                 raise ValueError('계정 연결이 변경되었습니다. 채팅을 새로 고치고 다시 시도하세요.')
             row = self.receipts.get(identifier + ':send:' + submission_id)
-            if row is None or not belongs_to_account(row.get('entry') or {}, expected_account):
+            if row is None:
                 raise ValueError('이 메시지는 더 이상 대기열에 없습니다.')
             if row['result'].get('status') != 'queued':
                 return {**row['result'], 'duplicate': True}
@@ -1516,12 +1482,10 @@ class WslEntry(WslFeatures):
         uuid.UUID(identifier); uuid.UUID(submission_id)
         with self.session(identifier, attach=False).action_lock:
             row = self.receipts.get(identifier + ':send:' + submission_id)
-            if (row is None or row['result'].get('status') != 'queued'
-                    or not belongs_to_account(row.get('entry') or {}, self._management_identity(identifier))):
+            if row is None or row['result'].get('status') != 'queued':
                 raise ValueError('대기 중인 메시지가 전송되었거나 존재하지 않습니다.')
             row['result'] = {'status': 'cancelled', 'id': submission_id}
             private_json(self.receipts_path, self.receipts)
-            self._queue_changed(identifier)
             return dict(row['result'])
 
     @_entry_write

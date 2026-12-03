@@ -68,16 +68,12 @@ class ChatTimelineSync {
   }
   async read(mode,params={},source='manual',signal){
     const revision=this.clearRevision;
-    const outgoing=this.host.outgoing;
-    const pending=mode==='recent'&&outgoing?.entries.size?outgoing.awaitingSnapshot():[];
     let page;
     try{page=await window.BridgeChatSync.read(this.target,mode,params,source,()=>this.active()&&revision===this.clearRevision,signal);}
     catch(error){if(mode==='body'&&error.code==='sync_cursor_changed'&&this.active())this.resume();throw error;}
     if(mode==='body'&&page&&page.version!==params.version&&revision===this.clearRevision&&this.active()){
       this.resume();throw Error(timelineText('消息内容已变化，请重试'));
     }
-    if(pending.length&&this.active()&&revision===this.clearRevision&&!this.target.offline&&!window.OfflineChatReader?.enabled)
-      outgoing.checkedSnapshot(pending,page?.meta);
     return revision===this.clearRevision?page:null;
   }
   async start(source='manual'){
