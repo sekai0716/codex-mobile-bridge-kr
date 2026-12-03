@@ -598,6 +598,91 @@ class CodexProviderSyncTests(unittest.TestCase):
         self.assertEqual([r['id'] for r in native['items']], ['tool', 'live'])
         self.assertEqual(data['turns'][0]['status'], 'inProgress')
 
+    def test_recent_rollout_fallback_does_not_expand_the_explicit_history_window(self):
+        from bridge.app.service import LiveSession
+
+        thread = test_bridge.THREAD
+        turns = raw_example()
+        session = LiveSession(thread)
+        session.sync_history_turn_limit = 176
+        session.sync_history_item_limit = 6400
+        session.history_limit = 88
+        session.timeline_limit = 3200
+        native = {**turns[-1], 'status': 'inProgress', 'itemsPagination': {'hasLoadedOldest': False},
+                  'items': [turns[-1]['items'][1], {'id': 'live', 'type': 'agentMessage', 'text': 'current'}]}
+        with session.condition:
+            session.state = {'id': thread, 'turns': [native], 'turnsPagination': {'hasLoadedOldest': False},
+                             'threadRuntimeStatus': {'type': 'active'}}
+            session.connected = True
+            session.changed()
+
+        def saved_history(sid, *, turn_limit, item_limit):
+            # An index lag ignores the item limit and falls back to whole turns.
+            return {'id': sid, 'turns': turns[-turn_limit:], 'historyReadSource': 'rollout',
+                    'turnsPagination': {'hasLoadedOldest': turn_limit >= len(turns)}}
+
+        with patch.object(self.bridge, 'session', return_value=session), \
+                patch.object(self.bridge.store, 'history', side_effect=saved_history) as history:
+            recent = self.bridge.timeline_read(thread, 'sync', sync_mode='recent')
+            history.assert_called_once_with(thread, turn_limit=2, item_limit=40)
+            self.assertEqual(recent['meta']['status'], 'active')
+            self.assertEqual([row['text'] for row in recent['rows'] if sync.primary(row)],
+                             ['question-63', 'answer-63', 'question-64', 'current'])
+            self.assertTrue(recent['hasMore'])
+            self.assertIsNotNone(recent['before'])
+            self.assertEqual((session.sync_history_turn_limit, session.sync_history_item_limit), (176, 6400))
+
+            history.reset_mock()
+            older = self.bridge.timeline_read(thread, 'sync', sync_mode='older', before=recent['before'], limit=100)
+            self.assertGreaterEqual(history.call_args_list[0].kwargs['turn_limit'], 176)
+            self.assertGreaterEqual(history.call_args_list[0].kwargs['item_limit'], 6400)
+            messages = [row['text'] for row in older['rows'] if sync.primary(row)]
+            self.assertEqual(len(messages), 100)
+            self.assertEqual(messages[-1], 'answer-62')
+
+    def test_concurrent_local_recent_requests_share_a_saved_read_without_blocking_watch(self):
+        from bridge.app.service import LiveSession
+
+        thread = test_bridge.THREAD
+        session = LiveSession(thread)
+        saved = {'id': thread, 'turns': raw_example()[-2:], 'historyReadSource': 'rollout',
+                 'turnsPagination': {'hasLoadedOldest': False}}
+        entered, second_started, release = threading.Event(), threading.Event(), threading.Event()
+
+        def saved_history(sid, *, turn_limit, item_limit):
+            if not entered.is_set():
+                entered.set()
+                if not release.wait(5):
+                    raise TimeoutError('test did not release the saved read')
+            return saved
+
+        def recent():
+            return self.bridge.timeline_read(thread, 'sync', sync_mode='recent')
+
+        def second_recent():
+            second_started.set()
+            return recent()
+
+        with (ThreadPoolExecutor(max_workers=3) as pool,
+              patch.object(self.bridge, 'session', return_value=session),
+              patch.object(self.bridge, '_refresh_async'),
+              patch.object(self.bridge.store, 'history', side_effect=saved_history) as history):
+            first = pool.submit(recent)
+            try:
+                self.assertTrue(entered.wait(2))
+                second = pool.submit(second_recent)
+                self.assertTrue(second_started.wait(2))
+                watch = pool.submit(self.bridge.timeline_read, thread, 'sync', sync_mode='watch').result(2)
+                self.assertFalse(watch['notModified'])
+                with self.assertRaises(TimeoutError):
+                    second.result(.2)
+            finally:
+                release.set()
+            page = first.result(2)
+            self.assertEqual(page, second.result(2))
+            self.assertEqual(page['rows'][-1]['text'], 'answer-64')
+            history.assert_called_once_with(thread, turn_limit=2, item_limit=40)
+
     def test_watch_updates_from_saved_revision_without_resending_upstream_bodies(self):
         read = lambda mode, **options: self.bridge.timeline_read(test_bridge.THREAD, 'sync', sync_mode=mode, **options)
         saved = {'id': test_bridge.THREAD, 'turns': raw_example()}

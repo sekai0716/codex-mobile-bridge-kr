@@ -126,10 +126,12 @@ class LiveSession:
         self.saved_image_calls = {}
         self.history_limit = 2
         self.sync_history_lock = threading.Lock()
+        self.sync_recent_history_lock = threading.Lock()
         self.timeline_lock = threading.Lock()
         self.recent_lock = threading.RLock()
         self.sync_history_revision = None
         self.sync_history_item_limit, self.sync_history_turn_limit = 40, 2
+        self.sync_recent_item_limit = 40
         self.timeline_limit = 40
         self.timeline_source = None
         self.timeline_source_limit = None
@@ -374,6 +376,7 @@ class LiveSession:
             if (time.monotonic() - self.touched <= 300 or self.viewers or self.watched
                     or self.runtime != 'desktop' or self.origin != 'desktop'
                     or self.history_refreshing or self.sync_history_lock.locked()
+                    or self.sync_recent_history_lock.locked()
                     or self.connecting or self.activating or self.discovering or self.native_attaching
                     or self.notification_connecting or self.owner_probe_inflight or self.approval_claims):
                 return
@@ -5264,10 +5267,16 @@ class Bridge:
     def _sync_history_source(self, session, mode, options):
         # History synchronization is passive. Use the already established owner
         # or bounded persistent history; explicit control reconnect is separate.
+        local_recent = self.local and mode == 'recent'
         with session.condition:
             refresh = not session.connected and (not session.history_state or mode in ('watch', 'recent'))
-            saved_limit = max(session.history_limit, session.sync_history_turn_limit)
-            item_limit = max(session.timeline_limit, session.sync_history_item_limit)
+            if local_recent:
+                # The native index pages by item. If it falls behind, the raw
+                # rollout reader pages by turn and ignores the item limit.
+                saved_limit, item_limit = 2, session.sync_recent_item_limit
+            else:
+                saved_limit = max(session.history_limit, session.sync_history_turn_limit)
+                item_limit = max(session.timeline_limit, session.sync_history_item_limit)
             revision = session.sync_history_revision
         if mode in ('watch', 'recent') or refresh:
             try:
@@ -5318,8 +5327,12 @@ class Bridge:
                 def adopt_limits(_):
                     if session.history_state is not previous:
                         return False
-                    session.sync_history_turn_limit = max(session.sync_history_turn_limit, saved_limit)
-                    session.sync_history_item_limit = max(session.sync_history_item_limit, item_limit)
+                    if local_recent:
+                        if saved.get('historyReadSource') in ('native-index', 'native-index-retained'):
+                            session.sync_recent_item_limit = item_limit
+                    else:
+                        session.sync_history_turn_limit = max(session.sync_history_turn_limit, saved_limit)
+                        session.sync_history_item_limit = max(session.sync_history_item_limit, item_limit)
                     session.sync_history_revision = revision
                     return True
                 if unchanged:
@@ -5345,9 +5358,14 @@ class Bridge:
                 if refresh and not partial_head and session.saved_view and session.saved_view['historyComplete']:
                     break
                 # A single turn can contain tens of thousands of process rows
-                # between its input and answer. Grow until the requested interval
-                # is covered, keeping the resulting projection for later pages.
-                saved_limit += max(20, saved_limit)
+                # between its input and answer. Grow the indexed window without
+                # increasing how many raw turns a fallback must read.
+                if local_recent:
+                    saved_source = (session.history_state or {}).get('historyReadSource')
+                    if session.history_state is not None and saved_source not in ('native-index', 'native-index-retained'):
+                        break
+                else:
+                    saved_limit += max(20, saved_limit)
                 item_limit += max(100, item_limit)
                 expanding = refresh = True
         return revision
@@ -5379,6 +5397,7 @@ class Bridge:
 
     def timeline_read(self, thread_id, mode='page', **options):
         sync_mode = options.pop('sync_mode', None)
+        recent_started = time.monotonic() if sync_mode == 'recent' and self.local else None
         session = (self.session(thread_id, background=True, attach=False) if sync_mode
                    else self.session(thread_id, background=True))
         if sync_mode == 'process' and options.get('after') == 'latest':
@@ -5398,7 +5417,12 @@ class Bridge:
         if sync_mode:
             # Watch never constructs a projection; recent needs no lock held
             # during a different reader's older-range disk or SSH request.
-            with session.sync_history_lock if sync_mode not in ('watch', 'recent') else nullcontext():
+            source_lock = nullcontext()
+            if sync_mode == 'recent' and self.local:
+                source_lock = session.sync_recent_history_lock
+            elif sync_mode not in ('watch', 'recent'):
+                source_lock = session.sync_history_lock
+            with source_lock:
                 sync_revision = self._sync_history_source(session, sync_mode, options)
             if sync_mode == 'watch':
                 self._refresh_async(session)
@@ -5409,8 +5433,16 @@ class Bridge:
                 return {'version': version, 'notModified': version == options.get('ifVersion')}
         else:
             sync_revision = None
+        source_ready = time.monotonic() if recent_started is not None else None
         goal_available = self._refresh_session_goal(session)
-        return self._timeline_projection(session, thread_id, mode, sync_mode, sync_revision, goal_available, options)
+        result = self._timeline_projection(session, thread_id, mode, sync_mode, sync_revision, goal_available, options)
+        if recent_started is not None:
+            finished = time.monotonic()
+            if finished - recent_started >= 1:
+                logging.getLogger(__name__).warning(
+                    'Chat recent sync slow source_ms=%.1f projection_ms=%.1f',
+                    (source_ready - recent_started) * 1000, (finished - source_ready) * 1000)
+        return result
 
     def _timeline_projection(self, session, thread_id, mode, sync_mode, sync_revision, goal_available, options,
                              *, recent_process=False):
