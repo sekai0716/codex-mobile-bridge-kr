@@ -277,13 +277,18 @@ class ChatTimelineSync {
   }
   async readProcess(key,direction,source='manual'){
     const group=this.processes.get(key);
-    if(!group?.cursor||group.loading||group.recovering&&group.error||this.host.cached&&!this.target.offline||!this.active())return;
-    const loading=group.loading={},version=group.version;
+    if(!group?.cursor||group.recovering&&group.error||this.host.cached&&!this.target.offline||!this.active())return;
+    const previous=group.loading,version=group.version;
+    // 오래된 페이지가 늦어져도 최신 활동 조회는 진행한다. 이미 진행 중인 최신 조회는 마친다.
+    if(previous&&(source!=='live'||direction!=='recent'||previous.direction==='recent'||previous.version===version))return;
+    const controller=new AbortController();
+    const loading=group.loading={direction,version,controller};
+    previous?.controller.abort();
     const status=this.turns.get(group.turnId)?.status;
     const query={key:group.cursor,...(direction==='earlier'?{before:group.previous}:direction==='later'?{after:group.next}:
       status==='inProgress'||chatTurnStopped(status)&&group.runningWindow?{after:'latest'}:{})};
     try{
-      const page=await this.read('process',query,source);
+      const page=await this.read('process',query,source,controller.signal);
       if(!page||!this.active()||group.loading!==loading||group.version!==version||this.processes.get(key)!==group)return;
       const deleted=new Set(page.deleted||[]);
       let incoming=page.rows||[];
@@ -312,8 +317,10 @@ class ChatTimelineSync {
         this.paint({process:true});
       }
     }finally{
-      if(group.loading===loading)group.loading=null;
-      if(group.open&&!group.filling&&!group.error)void this.fillProcess(key);
+      if(group.loading===loading){
+        group.loading=null;
+        if(group.open&&!group.filling&&!group.error)void this.fillProcess(key);
+      }
     }
   }
   async fillProcess(key){

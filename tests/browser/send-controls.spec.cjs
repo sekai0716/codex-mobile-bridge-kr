@@ -875,6 +875,44 @@ test('queued message exposes Send now and repeated clicks keep its ID and the cu
   expect(await page.evaluate(()=>sendControlsFixture.writes.length)).toBe(0);
 });
 
+test('new Codex work appears while the browser still waits for an older process page',async({page})=>{
+  await prepare(page,[],true);
+  await page.evaluate(()=>{
+    const fixture=sendControlsFixture,fetchBefore=window.fetch;
+    const input={key:'active-input',turnId:'active-turn',role:'user',kind:'userMessage',order:0,version:'input',
+      originalQuestion:true,text:'Current Codex turn'};
+    const progress=(key,order,text)=>({key,turnId:input.turnId,role:'assistant',kind:'agentMessage',phase:'commentary',
+      order,version:key,text});
+    const response=value=>new Response(JSON.stringify(value),{headers:{'Content-Type':'application/json'}});
+    fixture.olderReads=0;
+    window.fetch=async(url,options={})=>{
+      const query=new URL(url,location.href).searchParams;
+      if(query.get('mode')!=='process'||query.get('key')!=='active-cursor')return fetchBefore(url,options);
+      if(query.get('before')&&++fixture.olderReads===1){
+        return new Promise(resolve=>{fixture.releaseOlder=()=>resolve(response({rows:[progress('stale',1,'Superseded history')]}));});
+      }
+      if(query.get('before'))return response({rows:[progress('older-work',1,'Previous work is still available')]});
+      return response({rows:[progress('work-one',2,'Original progress'),
+        ...(fixture.progressVersion===2?[progress('work-two',3,'Latest work from Codex')]:[])],previous:'earlier-cursor'});
+    };
+    fixture.publishProgress=version=>{
+      fixture.progressVersion=version;
+      const descriptor={key:'active-process',turnId:input.turnId,kind:'processPage',role:'activity',order:1,
+        processCursor:'active-cursor',version:'process-'+version};
+      const rows=[input,descriptor];
+      chatTimeline.sync.mergeRecent({...fixture.page(),meta:{...fixture.meta,status:'active'},rows,index:rows,
+        turns:[{id:input.turnId,status:'inProgress',processes:[descriptor]}],sourceVersion:'progress-'+version});
+    };
+    fixture.publishProgress(1);
+  });
+  await page.waitForFunction(()=>typeof sendControlsFixture.releaseOlder==='function');
+  await page.evaluate(()=>sendControlsFixture.publishProgress(2));
+  await expect(page.getByText('Latest work from Codex',{exact:true})).toBeVisible();
+  await page.evaluate(()=>sendControlsFixture.releaseOlder());
+  await expect(page.getByText('Previous work is still available',{exact:true})).toBeVisible();
+  await expect(page.getByText('Superseded history',{exact:true})).toHaveCount(0);
+});
+
 test('a real file over 20 MiB reaches upload and the original attachment ID reaches send',async({page})=>{
   await prepare(page);
   const size=21*1024*1024+3;

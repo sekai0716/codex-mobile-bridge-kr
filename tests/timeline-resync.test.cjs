@@ -116,6 +116,31 @@ test('a visible running process drains its older pages without waiting for a dis
  assert.equal(group.open,true);assert.equal(calls.length,2);assert.deepEqual(Array.from(group.rows,row=>row.key),['earlier','recent']);assert.equal(group.previous,null);
 });
 
+test('the newest running process paints before an obsolete older page finishes',async()=>{
+ const {ChatTimelineSync}=syncProjection(),calls=[];
+ const group={cursor:'process',version:'v1',rows:[],turnId:'turn'};
+ let earlierSignal,finishEarlier;
+ const earlier=new Promise(resolve=>finishEarlier=resolve);
+ const sync=Object.assign(Object.create(ChatTimelineSync.prototype),{target:{},host:{},files:new Map(),
+  turns:new Map([['turn',{status:'inProgress'}]]),processes:new Map([['process',group]]),active:()=>true,paint(){},
+  read:async(_mode,query,_source,signal)=>{
+   calls.push(query);
+   if(query.before==='older-v1'){earlierSignal=signal;return earlier;}
+   if(query.before==='older-v2')return {rows:[{key:'earlier',order:0}],previous:null,next:'first'};
+   if(group.version==='v1')return {rows:[{key:'first',order:1}],previous:'older-v1',next:null};
+   return {rows:[{key:'first',order:1},{key:'latest',order:2}],previous:'older-v2',next:null};
+  }});
+ sync.refreshRunning();await new Promise(setImmediate);
+ assert.equal(calls[1].before,'older-v1');
+ group.version='v2';sync.refreshRunning();await new Promise(setImmediate);
+ assert.deepEqual(Array.from(group.rows,row=>row.key),['first','latest']);
+ assert.equal(earlierSignal.aborted,true);
+ finishEarlier({rows:[{key:'obsolete',order:0}],previous:null,next:'first'});
+ await new Promise(setImmediate);
+ assert.equal(calls[3].before,'older-v2');
+ assert.deepEqual(Array.from(group.rows,row=>row.key),['earlier','first','latest']);
+});
+
 test('native range order updates older rows without crossing the current turn',()=>{
  const {mergeChatSyncRows:merge}=syncProjection();
  const row=(key,order)=>({key,order,role:'user'});
