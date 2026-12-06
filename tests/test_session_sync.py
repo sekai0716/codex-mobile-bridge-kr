@@ -858,6 +858,11 @@ class CodexProviderSyncTests(unittest.TestCase):
             detail = read('body', key=screenshot['key'], version=screenshot['version'])
             image, = detail['attachments']
             self.assertNotIn(PNG, json.dumps(detail))
+            sequence = session.sequence
+            # A separate state read only sees the recent saved source while
+            # the browser is loading an image from the published older page.
+            session.view()
+            self.assertEqual(session.sequence, sequence)
             preview, source = self.bridge.desktop_image_preview(thread, image['desktopId'])
             self.assertEqual((source, preview['previewMime']), ('tool', 'image/png'))
 
@@ -875,6 +880,88 @@ class CodexProviderSyncTests(unittest.TestCase):
                 with self.subTest(mode=mode):
                     with self.assertRaises(sync.SyncCursorChanged):
                         read(mode, **options)
+
+    def test_generated_preview_checks_saved_prefix_and_rollout_revision(self):
+        import base64
+        import hashlib
+        from bridge.app.service import LiveSession
+        from test_tool_images import PNG
+
+        thread = test_bridge.THREAD
+        session, other = LiveSession(thread), LiveSession(str(uuid.uuid4()))
+        raw = base64.b64decode(PNG)
+        image = self.root / 'generated.png'
+        markdown = self.root / 'markdown-only.png'
+        overlap = self.root / 'old-tail.png'
+        for path in (image, markdown, overlap):
+            path.write_bytes(raw)
+
+        def generated(path, identifier):
+            return {'id': identifier, 'type': 'imageGeneration', 'status': 'completed', 'savedPath': str(path)}
+
+        older, tail = raw_example()[-2:]
+        older['items'][1:1] = [generated(image, 'generated'), {
+            'id': 'old-markdown', 'type': 'agentMessage', 'text': f'![example]({markdown})'}]
+        initial = [1, 2, 100, 100, 100]
+        grown = [1, 2, 120, 120, 120]
+        replacement = [1, 3, 120, 120, 120]
+        revision = initial
+        saved_tail = {**tail, 'items': [*tail['items'], generated(overlap, 'old-tail-image')]}
+        saved = {'id': thread, 'turns': [older, saved_tail], '_historyRevision': initial,
+                 'turnsPagination': {'hasLoadedOldest': True}}
+        session.set_history(saved)
+        with session.condition:
+            session.connected = True
+            session.owner = 'fixture-owner'
+            session.state = {'id': thread, 'turns': [tail], 'turnsPagination': {'hasLoadedOldest': False}}
+            session.changed()
+
+        def read(mode, **options):
+            return self.bridge.timeline_read(thread, 'sync', sync_mode=mode, **options)
+
+        with (patch.object(self.bridge, 'session', side_effect=lambda sid, **kw: session if sid == thread else other),
+              patch.object(self.bridge.store, 'history_status', side_effect=lambda *a, **kw: {'revision': revision}),
+              patch.object(self.bridge.store, 'history_revision', side_effect=lambda sid: revision)):
+            recent = read('recent')
+            group = next(item['processCursor'] for item in recent['index'] if item.get('processCursor'))
+            activity = read('process', key=group)
+            row = next(item for item in activity['rows'] if item['kind'] == 'imageGeneration')
+            detail = read('body', key=row['key'], version=row['version'])
+            image_id = detail['attachments'][0]['desktopId']
+            self.assertEqual(self.bridge.desktop_image_preview(thread, image_id)[0]['previewBytes'], raw)
+            with self.assertRaises(KeyError):
+                self.bridge.desktop_image_preview(other.id, image_id)
+            for path in (markdown, overlap):
+                with self.assertRaises(KeyError):
+                    self.bridge.desktop_image_preview(thread, hashlib.sha256(str(path.resolve()).encode()).hexdigest())
+            with patch.object(self.bridge.store, 'history_revision', side_effect=[initial, replacement]):
+                with self.assertRaises(KeyError):
+                    self.bridge.desktop_image_preview(thread, image_id)
+            checks = 0
+
+            def disconnect_after_read(_):
+                nonlocal checks
+                checks += 1
+                if checks == 2:
+                    with session.condition:
+                        session.connected = False
+                        session.owner = None
+                        session.changed()
+                return initial
+
+            with patch.object(self.bridge.store, 'history_revision', side_effect=disconnect_after_read):
+                with self.assertRaises(KeyError):
+                    self.bridge.desktop_image_preview(thread, image_id)
+            with session.condition:
+                session.connected = True
+                session.owner = 'fixture-owner'
+                session.changed()
+            revision = grown
+            with self.assertRaises(KeyError):
+                self.bridge.desktop_image_preview(thread, image_id)
+            revision = replacement
+            with self.assertRaises(KeyError):
+                self.bridge.desktop_image_preview(thread, image_id)
 
     def test_narrow_rollout_recovers_only_images_matching_the_visible_tool_call(self):
         import base64

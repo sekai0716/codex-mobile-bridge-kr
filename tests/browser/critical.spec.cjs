@@ -50,6 +50,24 @@ async function ready(page, scenario = 'success') {
   });
 }
 
+test('expanded Codex image details render their previews without replacing newer images',async({page})=>{
+  await ready(page,'session-menu');
+  const png=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a8XcAAAAASUVORK5CYII=','base64');
+  const imageIds={view:'a'.repeat(64),generated:'b'.repeat(64),tool:'c'.repeat(64),revised:'d'.repeat(64),old:'e'.repeat(64)};
+  const requested=new Set();
+  await page.route('**/api/sessions/*/desktop-images/*',route=>{
+    requested.add(new URL(route.request().url()).pathname.split('/').pop());
+    return route.fulfill({status:200,contentType:'image/png',body:png});
+  });
+  await page.route('**/__deferred-tool-image-fixture.js',route=>route.fulfill({
+    contentType:'text/javascript',body:readFileSync(path.join(__dirname,'tool-images.browser.js')),
+  }));
+  await page.addScriptTag({url:'/__deferred-tool-image-fixture.js'});
+  const checks=await page.evaluate(ids=>runDeferredToolImageTests(ids),imageIds);
+  expect(checks).toHaveLength(15);
+  expect([...requested].sort()).toEqual([imageIds.view,imageIds.generated,imageIds.tool,imageIds.revised]);
+});
+
 test('Git diff reading controls change rendered text and persist in historical diffs',async({page})=>{
   await ready(page);await page.evaluate(async()=>{BridgeI18n.setLanguage('zh');await BridgeFeatures.load('chat');});
   await page.evaluate(()=>{

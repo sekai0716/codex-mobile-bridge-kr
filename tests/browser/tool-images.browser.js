@@ -130,3 +130,75 @@ async function runToolImageTests(imageId){
     return checks;
   }finally{timeline.dispose();root.remove();BridgeI18n.setLanguage(originalLanguage);}
 }
+
+async function runDeferredToolImageTests(imageIds){
+  await BridgeFeatures.load('chat');
+  const panel=document.createElement('section'),container=document.createElement('div');
+  panel.style.cssText='position:fixed;inset:0;overflow:auto;z-index:20;background:var(--bg)';
+  panel.append(container);document.body.append(panel);
+  const elements={viewport:panel,container,older:document.createElement('button'),newer:document.createElement('button')};
+  const session='/api/sessions/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee/';
+  const url=action=>session+action+'?host=local';
+  const details=[],checks=[];
+  let sequence=0,releaseOld;
+  const frame=()=>new Promise(requestAnimationFrame);
+  const check=(ok,label)=>{if(!ok)throw Error(label);checks.push(label);};
+  const until=async(fn,label)=>{const end=performance.now()+4000;while(!fn()){if(performance.now()>end)throw Error(label);await frame();}};
+  const body=(key,version,desktopId,type='localImage')=>({
+    key,version,offset:0,text:key==='view'||key==='revised'?'':'Detailed output for '+key,next:null,files:[],
+    attachments:[{type,desktopId,name:key+'.png'}],
+  });
+  const request=async target=>{
+    const query=new URL(target,location.href).searchParams,key=query.get('key'),version=query.get('version');
+    if(query.get('mode')!=='body'||query.get('host')!=='local')throw Error('Unexpected image fixture request');
+    details.push([key,version]);
+    if(key==='revised'&&version==='1')return new Promise(resolve=>{releaseOld=()=>resolve(body(key,version,imageIds.old));});
+    return body(key,version,imageIds[key],key==='tool'?'toolImage':'localImage');
+  };
+  const timeline=new ChatTimeline({elements,url,request,syncTarget:{url:url('sync'),request},
+    renderMeta(){},renderText:(node,text)=>node.textContent=text,status(){}});
+  const row=(key,kind,title,version='1')=>({key,kind,title,version,order:1,turnId:key,role:'activity',
+    status:'completed',text:'',truncated:true});
+  const apply=(item,reset=true)=>timeline.apply({epoch:'detail-images',sequence:++sequence,rows:[item],
+    files:[],hasMore:false,meta:{requests:[]}},reset);
+  const node=key=>timeline.nodes.get(key).node;
+  const image=key=>node(key).querySelector('.attachment-image');
+  try{
+    for(const [key,kind,title] of [['view','imageView','图片预览'],['generated','imageGeneration','Generated image'],['tool','mcpToolCall','Tool result']]){
+      apply(row(key,kind,title));
+      await frame();
+      check(!node(key).open&&!image(key)&&!details.some(([requestKey])=>requestKey===key),key+' does not read its detail while collapsed');
+      node(key).firstElementChild.click();
+      await until(()=>image(key)?.naturalWidth,key+' preview from the body response did not load');
+      const source=new URL(image(key).src),notice=node(key).querySelector('[data-i18n="Image preview unavailable"]');
+      check(source.pathname===session+'desktop-images/'+imageIds[key]&&source.searchParams.get('host')==='local',
+        key+' keeps the host-scoped preview URL');
+      check(!notice||notice.hidden,key+' does not report an unavailable image after the detail loads');
+      node(key).firstElementChild.click();
+      node(key).firstElementChild.click();
+      await frame();
+      check(node(key).querySelectorAll('img').length===1&&details.filter(([requestKey])=>requestKey===key).length===1,
+        key+' restores one preview from the same detail after reopening');
+      if(key==='tool'){
+        timeline.setVisibility({showToolImages:false});
+        check(node(key).open&&!image(key),'disabling tool images hides a detail-only preview without closing the row');
+        timeline.setVisibility({showToolImages:true});
+        await until(()=>image(key)?.naturalWidth,'enabling tool images did not restore the detail-only preview');
+        check(node(key).querySelectorAll('img').length===1&&details.filter(([requestKey])=>requestKey===key).length===1,
+          'enabling tool images restores one detail-only preview without another detail request');
+      }
+    }
+    apply(row('revised','imageView','图片预览'));
+    node('revised').firstElementChild.click();
+    await until(()=>releaseOld,'the first version of the image detail was not requested');
+    apply(row('revised','imageView','图片预览','2'),false);
+    if(!node('revised').open)node('revised').firstElementChild.click();
+    await until(()=>image('revised')?.naturalWidth,'the current image detail did not load');
+    releaseOld();
+    await frame();await frame();
+    check(image('revised').src.includes(imageIds.revised)&&node('revised').querySelectorAll('img').length===1&&
+      details.filter(([key])=>key==='revised').map(([,version])=>version).join(',')==='1,2',
+      'a late body from the previous version does not replace the current image');
+    return checks;
+  }finally{timeline.dispose();panel.remove();}
+}

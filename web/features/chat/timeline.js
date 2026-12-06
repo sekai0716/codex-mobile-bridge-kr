@@ -14,8 +14,8 @@ const computerTextActionLabels={
   get_tree_page:'Inspect accessibility tree',perform_action:'Perform action',doctor:'Check computer access',
   setup_accessibility:'Set up accessibility',setup_window_targeting:'Set up window targeting',multiple:'Computer actions'
 };
-function hasToolImageContent(row){
-  return row.computerUse?.imageUnavailable||row.attachments?.some(item=>item.type==='toolImage');
+function hasToolImageContent(row,attachments=row.attachments){
+  return row.computerUse?.imageUnavailable||attachments?.some(item=>item.type==='toolImage');
 }
 function timelineActivity(row){
   return row.kind==='reasoning'||row.role==='activity'||row.role==='fileChanges';
@@ -288,7 +288,7 @@ class ChatTimeline {
     }),bottom=this.following;
     for(const [key,entry] of this.nodes){
       const row=this.rows.get(key).row;
-      if(imagesChanged&&hasToolImageContent(row)){
+      if(imagesChanged&&hasToolImageContent(row,this.details.get(key)?.attachments)){
         const reading=captureChatActivityState(entry.node);
         const node=this.renderRow(row,reading?.open);node.dataset.key=key;
         entry.node.replaceWith(node);entry.node=node;restoreChatActivityState(node,reading);
@@ -630,15 +630,23 @@ class ChatTimeline {
     const more=document.createElement('button');more.className='plain detail-more';more.type='button';
     const cached=this.details.get(row.key);
     if(cached&&cached.version!==row.version)this.details.delete(row.key);
+    const previewNote=!row.appView&&row.kind==='imageGeneration'&&row.status==='completed'?document.createElement('p'):null;
+    if(previewNote){
+      previewNote.dataset.i18n='Image preview unavailable';
+      previewNote.textContent=timelineText(previewNote.dataset.i18n);
+    }
     const paintAttachments=()=>{
       if(computerUse&&!node.open)return;
+      // 펼친 도구 기록에서는 상세 응답에 처음 나타나는 첨부도 표시한다.
+      const items=this.details.get(row.key)?.attachments??row.attachments;
+      if(previewNote)previewNote.hidden=!!items?.length;
       node.querySelector('.timeline-attachments')?.remove();
-      if(computerUse&&this.showToolImages&&row.computerUse.imageUnavailable&&!row.attachments?.length){
+      if(computerUse&&this.showToolImages&&row.computerUse.imageUnavailable&&!items?.length){
         const note=document.createElement('small');note.className='timeline-attachments muted';
         note.dataset.i18n='Image preview unavailable';note.textContent=timelineText(note.dataset.i18n);node.append(note);
         return;
       }
-      renderChatAttachments(node,row.attachments,{offlineTurnId:row.turnId,showToolImages:this.showToolImages,loading:computerUse?'eager':'lazy',deferOriginals:!!this.cached&&!!this.syncTarget&&!this.syncTarget.offline,fileUrl:item=>{
+      renderChatAttachments(node,items,{offlineTurnId:row.turnId,showToolImages:this.showToolImages,loading:computerUse?'eager':'lazy',deferOriginals:!!this.cached&&!!this.syncTarget&&!this.syncTarget.offline,fileUrl:item=>{
         const file=[...this.files.values()].find(file=>file.reference===item.path||file.references?.includes(item.path));
         return file?this.fileUrl(file):null;
       },url:item=>{
@@ -679,14 +687,16 @@ class ChatTimeline {
       more.disabled=true;more.textContent=timelineText('로드 중…');
       try{
         const detail=await this.readDetails(row,prior?.next||0);
-        if(!detail||this.abort.signal.aborted||!node.isConnected||this.rows.get(row.key)?.row.version!==detail.version)return;
+        if(!detail||this.abort.signal.aborted||!node.isConnected||detail.key!==row.key||this.rows.get(row.key)?.row.version!==detail.version)return;
         for(const file of detail.files||[])this.files.set(file.id,file);
-        this.details.set(row.key,{version:detail.version,text:(detail.offset?prior?.text||'':'')+detail.text,next:detail.next});paint();
+        this.details.set(row.key,{version:detail.version,text:(detail.offset?prior?.text||'':'')+detail.text,
+          next:detail.next,attachments:detail.attachments??prior?.attachments});paint();
       }catch(e){if(!this.abort.signal.aborted){more.hidden=false;more.textContent=timelineText('로드할 수 없습니다. 다시 시도하려면 클릭하세요.');}}
       finally{more.disabled=false;}
     };
     if(row.commandLabelLines)body.relabelCommand=paint;
     more.onclick=load;content.append(body,more);paint();
+    if(previewNote)content.append(previewNote);
     if(row.offlinePartial)content.append(renderChatPartialOfflineNote());
     if(!activity&&(row.role==='user'||row.role==='assistant')){
       const actions=document.createElement('div');actions.className='message-actions';
@@ -694,9 +704,9 @@ class ChatTimeline {
       const quote=document.createElement('button');quote.type='button';quote.className='plain message-quote';quote.textContent=timelineText('인용');quote.onclick=()=>node.dispatchEvent(new CustomEvent('bridge-compose-quote',{bubbles:true,detail:{getText:()=>this.fullText(row),source:row.key}}));actions.append(quote);
       renderChatMessageTime(actions,row.timestamp);
     }
-    if(row.appView||row.kind==='imageGeneration'&&row.status==='completed'&&!row.attachments?.length){
+    if(row.appView){
       const note=document.createElement('p');
-      note.dataset.i18n=row.appView?'Open this chat in the desktop app to use the app view.':'Image preview unavailable';
+      note.dataset.i18n='Open this chat in the desktop app to use the app view.';
       note.textContent=timelineText(note.dataset.i18n);content.append(note);
     }
     if(computerUse){

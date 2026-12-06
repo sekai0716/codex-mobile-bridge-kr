@@ -322,14 +322,9 @@ class LiveSession:
         elif live_cut or saved_cut:
             result['historyWindowMore'] = True
         with self.condition:
-            # A short recent view must not discard evidence discovered by an
-            # already published history projection of this same revision.
             if self.sequence == snapshot.sequence:
                 self.recent_source = result
-                if self.tool_images_sequence == snapshot.sequence:
-                    self.tool_images.update(snapshot.tool_images)
-                else:
-                    self._remember_view_images(snapshot)
+                self._remember_view_images(snapshot)
         return result
 
     def set_history(self, state, *, accept=None, revision=None):
@@ -462,8 +457,12 @@ class LiveSession:
 
     def _remember_view_images(self, snapshot):
         if self.sequence == snapshot.sequence:
-            self.tool_images = snapshot.tool_images
-            self.tool_images_sequence = snapshot.sequence
+            # 같은 상태에서 완료된 좁은 조회는 이미 반환한 과거 이미지의 근거를 지우지 않는다.
+            if self.tool_images_sequence == snapshot.sequence:
+                self.tool_images.update(snapshot.tool_images)
+            else:
+                self.tool_images = snapshot.tool_images
+                self.tool_images_sequence = snapshot.sequence
 
     def _project_view(self, *, item_limit, process_bodies, include_file_diffs, sync_history, request_source=None):
         source = (self.state if self.connected else self.history_state or self.state) or {"id": self.id}
@@ -5234,7 +5233,57 @@ class Bridge:
             return {'previewPath': str(resolved), 'previewMime': mime,
                     'previewSha256': hashlib.sha256(data).hexdigest(),
                     'name': resolved.name}, 'desktop'
+        if self.local:
+            preview = self._saved_desktop_image_preview(session, image_id)
+            if preview is not None:
+                return preview, 'desktop'
         raise KeyError('데스크톱 이미지가 존재하지 않거나 더 이상 사용할 수 없습니다.')
+
+    def _saved_desktop_image_preview(self, session, image_id):
+        """현재 화면에 합쳐진 저장 접두 구간의 런타임 이미지 참조를 다시 확인한다."""
+        with session.condition:
+            if not session.connected:
+                return None
+            native, saved = session.state, session.history_state
+            revision, sequence, owner = session.sync_history_revision, session.sequence, session.owner
+            desktop_history = session.origin in ('cli', 'ide') and session.runtime == 'desktop'
+        source = native or {}
+        if (not saved or revision is None or saved.get('id', saved.get('sessionId')) != session.id
+                or source.get('id', source.get('sessionId', session.id)) != session.id):
+            return None
+        history = source.get('turnHistory', {}).get('history', {})
+        complete = history.get('isComplete', source.get('turnsPagination', {}).get('hasLoadedOldest', True))
+        if complete and not desktop_history:
+            return None
+        native_turns, saved_turns = ordered_turns(source), ordered_turns(saved)
+        first = native_turns[0].get('turnId') if native_turns else None
+        end = (next((i for i, turn in enumerate(saved_turns) if first and turn.get('turnId') == first), 0)
+               if native_turns else len(saved_turns))
+        # 활성 턴과 겹치지 않는 접두 구간의 런타임 참조만 신뢰한다.
+        paths = referenced_model_images({'turns': saved_turns[:end]}, image_views_only=True)
+
+        for path in paths:
+            try:
+                resolved = path.resolve()
+                if hashlib.sha256(str(resolved).encode('utf-8')).hexdigest() != image_id or not resolved.is_file():
+                    continue
+                # 파일 경로 접근에는 기존 기록이 그대로인지 확인해야 한다.
+                if self.store.history_revision(session.id) != revision:
+                    return None
+                # 이후 원본을 다시 열지 않도록 검증한 바이트만 응답한다.
+                data = resolved.read_bytes()
+                if path.resolve() != resolved or self.store.history_revision(session.id) != revision:
+                    return None
+            except (KeyError, ValueError, OSError, StoreUnavailable):
+                return None
+            mime = image_type(data)
+            with session.condition:
+                if (mime and session.connected and session.sequence == sequence and session.owner == owner
+                        and session.state is native and session.history_state is saved
+                        and session.sync_history_revision == revision):
+                    return {'previewBytes': data, 'previewMime': mime,
+                            'previewSha256': hashlib.sha256(data).hexdigest(), 'name': resolved.name}
+        return None
 
     def _merge_submission_attachments(self, session, rows):
         """Show every submitted attachment, including files passed only as context."""
