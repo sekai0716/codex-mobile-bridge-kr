@@ -147,12 +147,16 @@ test('a late native binding cannot persist a response after the account generati
  assert.equal((await writing).discarded,true);
 });
 
-for(const blocked of ['known','write'])test('browser foreground displays a fresh page while cache '+blocked+' is stalled',async()=>{
+for(const blocked of ['known','write'])test('browser foreground displays a fresh page while cache '+blocked+' is stalled',async t=>{
+ t.mock.timers.enable({apis:['setTimeout']});
  const f=await fixture();
  f.cache[blocked]=()=>new Promise(()=>{});
  let requests=0;
  const target={scope:f.scope,url:'/fixture/sync',authorized:()=>true,request:async()=>{requests++;return f.page;}};
- const page=await Promise.race([f.read(target,'recent',{},'manual',()=>true),new Promise(resolve=>setTimeout(()=>resolve(null),80))]);
+ const pending=f.read(target,'recent',{},'manual',()=>true);
+ // 조회가 멈춘 경우에만 대기 예산을 소진해, 저장이 멈춘 경우의 정상 조회 경로도 확인한다.
+ if(blocked==='known')t.mock.timers.tick(50);
+ const page=await Promise.race([pending,new Promise(resolve=>setImmediate(()=>resolve(null)))]);
  assert.equal(page?.rows?.[0]?.text,f.row.text);
  assert.equal(requests,1);
 });
