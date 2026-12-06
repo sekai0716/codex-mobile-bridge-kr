@@ -913,6 +913,87 @@ test('new Codex work appears while the browser still waits for an older process 
   await expect(page.getByText('Superseded history',{exact:true})).toHaveCount(0);
 });
 
+test('a late history range preserves a revised message after it leaves the recent window',async({page})=>{
+  await prepare(page,[],true);
+  await page.evaluate(()=>{
+    const fixture=sendControlsFixture,fetchBefore=window.fetch,sync=chatTimeline.sync;
+    const message=(key,order,text,version=key)=>({key,order,text,version,turnId:key,turnStatus:'completed',
+      role:'assistant',kind:'agentMessage',phase:'final_answer'});
+    const first=message('history-anchor',1,'Earlier anchor');
+    const discovered=message('new-history-row',2,'Additional earlier content');
+    const old=message('revised-message',3,'Earlier answer text','before-edit');
+    const revised=message(old.key,3,'Revised answer text','after-edit');
+    const next=message('next-message',4,'Next answer');
+    const latest=message('latest-message',5,'Latest answer');
+    const frame=(sourceVersion,rows)=>({...fixture.page(),rows,index:rows,sourceVersion,
+      before:rows[0].key,hasMore:true,range:{start:rows[0].key,end:rows.at(-1).key,complete:false}});
+    window.fetch=(url,options)=>{
+      const query=new URL(url,location.href).searchParams;
+      if(query.get('mode')!=='range'||query.get('start')!==first.key||query.get('end')!==old.key)
+        return fetchBefore(url,options);
+      return new Promise(resolve=>{fixture.releaseHistoryRange=()=>{
+        const held=frame('held-history',[first,discovered,old]);
+        resolve(new Response(JSON.stringify({...held,range:{...held.range,complete:true}}),
+          {headers:{'Content-Type':'application/json'}}));
+      };});
+    };
+    sync.clearWindow();
+    sync.mergeRecent(frame('initial-message',[first,old]));
+    sync.mergeRecent(frame('new-message',[old,next]));
+    sync.refreshHistory();
+    fixture.moveRevisionIntoHistory=()=>{
+      sync.mergeRecent(frame('revised-message',[revised,next]));
+      sync.mergeRecent(frame('newer-message',[next,latest]));
+    };
+  });
+  await page.waitForFunction(()=>typeof sendControlsFixture.releaseHistoryRange==='function');
+  await page.evaluate(()=>sendControlsFixture.moveRevisionIntoHistory());
+  await expect(page.getByText('Revised answer text',{exact:true})).toHaveCount(1);
+  await page.evaluate(()=>sendControlsFixture.releaseHistoryRange());
+  await expect(page.getByText('Additional earlier content',{exact:true})).toHaveCount(1);
+  await expect(page.getByText('Revised answer text',{exact:true})).toHaveCount(1);
+  await expect(page.getByText('Earlier answer text',{exact:true})).toHaveCount(0);
+});
+
+test('received Codex activity is shown while a newer process version is still loading',async({page})=>{
+  await prepare(page,[],true);
+  await page.evaluate(()=>{
+    const fixture=sendControlsFixture,fetchBefore=window.fetch,sync=chatTimeline.sync;
+    const question={key:'process-question',turnId:'process-turn',role:'user',kind:'userMessage',order:0,
+      version:'question',originalQuestion:true,text:'Current Codex work'};
+    const activity=(key,order,text)=>({key,turnId:question.turnId,role:'assistant',kind:'agentMessage',
+      phase:'commentary',order,text,version:key});
+    const first=activity('process-first',2,'First progress has arrived');
+    const second=activity('process-second',3,'Latest progress has arrived');
+    fixture.pendingProcessPages=[];
+    window.fetch=(url,options)=>{
+      const query=new URL(url,location.href).searchParams;
+      if(query.get('mode')!=='process'||query.get('key')!=='progress-cursor')return fetchBefore(url,options);
+      const rows=fixture.pendingProcessPages.length?[first,second]:[first];
+      return new Promise(resolve=>fixture.pendingProcessPages.push(()=>resolve(new Response(
+        JSON.stringify({rows,index:rows}),{headers:{'Content-Type':'application/json'}}))));
+    };
+    fixture.publishProcess=version=>{
+      const process={key:'process-progress',turnId:question.turnId,kind:'processPage',role:'activity',
+        order:1,processCursor:'progress-cursor',version};
+      const rows=[question,process];
+      sync.mergeRecent({...fixture.page(),meta:{...fixture.meta,status:'active'},rows,index:rows,
+        turns:[{id:question.turnId,status:'inProgress',processes:[process]}],sourceVersion:version});
+    };
+    fixture.publishProcess('progress-one');
+  });
+  await page.waitForFunction(()=>sendControlsFixture.pendingProcessPages.length===1);
+  await page.evaluate(()=>{
+    sendControlsFixture.publishProcess('progress-two');
+    sendControlsFixture.pendingProcessPages[0]();
+  });
+  await expect(page.getByText('First progress has arrived',{exact:true})).toBeVisible();
+  await page.evaluate(()=>chatTimeline.sync.refreshRunning());
+  await page.waitForFunction(()=>sendControlsFixture.pendingProcessPages.length===2);
+  await page.evaluate(()=>sendControlsFixture.pendingProcessPages[1]());
+  await expect(page.getByText('Latest progress has arrived',{exact:true})).toBeVisible();
+});
+
 test('a real file over 20 MiB reaches upload and the original attachment ID reaches send',async({page})=>{
   await prepare(page);
   const size=21*1024*1024+3;

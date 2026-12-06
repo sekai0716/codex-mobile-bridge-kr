@@ -20,7 +20,14 @@ async function chatSyncSaved(cache,scope,mode,params,source,legacyScope){
   // Bound cache work for a manual read or a process not yet opened in this page.
   return chatSyncWithin(lookup);
 }
-async function readChatSync(target,mode,params={},source='manual',isActive=chatSyncForeground,signal){
+async function readChatSync(target,mode,params={},source='manual',isActive=chatSyncForeground,signal,canStore){
+  const cache=window.BridgeChatSyncCache;
+  const history=source!=='prefetch'&&!window.OfflineChatReader?.enabled&&cache?.beginHistoryRead?.(target.scope,mode);
+  if(history)signal?.addEventListener('abort',history.close,{once:true});
+  try{return await readChatSyncPage(target,mode,params,source,isActive,signal,cache,{history,canStore});}
+  finally{if(history){signal?.removeEventListener('abort',history.close);history.close();}}
+}
+async function readChatSyncPage(target,mode,params,source,isActive,signal,cache,storage){
   const active=()=>!signal?.aborted&&isActive();
   const reader=window.OfflineChatReader;
   if(reader?.enabled){
@@ -33,7 +40,6 @@ async function readChatSync(target,mode,params={},source='manual',isActive=chatS
     const query=new URLSearchParams({mode,...params});
     return target.request(target.url+(target.url.includes('?')?'&':'?')+query,undefined,signal,target.authorized);
   }
-  const cache=window.BridgeChatSyncCache;
   const independent=source!=='prefetch'&&cache?.onlineKnown;
   let known=independent&&target.scope?cache.onlineKnown(target.scope,mode,params,source):undefined;
   const saved=independent&&target.scope&&!window.CodexBridgeNativeOffline&&(source==='manual'||mode==='process'&&known.cold)
@@ -88,22 +94,25 @@ async function readChatSync(target,mode,params={},source='manual',isActive=chatS
   if(!active()||target.authorized&&!target.authorized())return null;
   if(!target.scope||!cache)return wire;
   if(independent){
-    let page=cache.onlinePage(target.scope,mode,params,wire,known);
+    let page=cache.onlinePage(target.scope,mode,params,wire,known,storage);
     if(page?.discarded)return null;
     if(!page&&!window.CodexBridgeNativeOffline){
       const hydrated=await chatSyncWithin(cache.hydrateOnline(target.scope,wire,known));
       if(!active())return null;
-      if(hydrated){known=hydrated;page=cache.onlinePage(target.scope,mode,params,wire,known);}
+      if(hydrated){known=hydrated;page=cache.onlinePage(target.scope,mode,params,wire,known,storage);}
       if(page?.discarded)return null;
     }
     if(!page){
       wire=await fetchPage();
       if(!wire||!active()||target.authorized?.()===false)return null;
-      page=cache.onlinePage(target.scope,mode,params,wire,known);
+      page=cache.onlinePage(target.scope,mode,params,wire,known,storage);
       if(page?.discarded)return null;
     }
     // Persistence is a separate lane. It cannot delay an authenticated response.
-    void cache.write(target.scope,mode,params,wire,{source,title:target.title,validation:known}).catch(()=>{});
+    if(storage.canStore?.()!==false){
+      const stored=storage.history?cache.historyCachePage(wire,storage.history):wire;
+      if(stored)void cache.write(target.scope,mode,params,stored,{source,title:target.title,validation:known}).catch(()=>{});
+    }
     return page||wire;
   }
   const page=await cache.write(target.scope,mode,params,wire,{
@@ -122,7 +131,8 @@ async function readChatSync(target,mode,params={},source='manual',isActive=chatS
 }
 function beginSelectedChatSync(target,active){
   const token=target.focusToken=Symbol();
-  let removedTurns,cancelled=false;
+  let removedTurns;
+  const controller=new AbortController();
   const cleared=event=>{
     const affected=event.detail?.turnsByScope?.[target.scope];
     if(affected?.length)removedTurns=affected;
@@ -130,8 +140,8 @@ function beginSelectedChatSync(target,active){
   if(target.scope)window.addEventListener('bridge-cache-cleared',cleared);
   const close=()=>{if(target.scope)window.removeEventListener('bridge-cache-cleared',cleared);};
   window.BridgeSyncPrefetch?.focus(target.scope,token);
-  const valid=()=>!cancelled&&!removedTurns&&(!target.authorized||target.authorized());
-  const promise=readChatSync(target,'recent',{},'manual',()=>valid()&&active()&&chatSyncForeground())
+  const valid=()=>!controller.signal.aborted&&!removedTurns&&(!target.authorized||target.authorized());
+  const promise=readChatSync(target,'recent',{},'manual',()=>valid()&&active()&&chatSyncForeground(),controller.signal)
     .then(page=>({page}),error=>({error}));
   const cache=window.BridgeChatSyncCache,epoch=cache?.epoch,generation=cache?.generation;
   // An already authorized tab can read its local preview while loading the renderer.
@@ -142,7 +152,7 @@ function beginSelectedChatSync(target,active){
   return {
     promise,preview,mayPreview,close,get removedTurns(){return removedTurns;},
     valid,
-    cancel(){cancelled=true;close();window.BridgeSyncPrefetch?.settled(target.scope,token);}
+    cancel(){controller.abort();close();window.BridgeSyncPrefetch?.settled(target.scope,token);}
   };
 }
 window.BridgeChatSync={foreground:chatSyncForeground,scope:chatSyncScope,read:readChatSync,begin:beginSelectedChatSync,

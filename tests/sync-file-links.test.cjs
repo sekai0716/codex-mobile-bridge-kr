@@ -2,9 +2,9 @@ const test=require('node:test'),assert=require('node:assert/strict');
 const fs=require('node:fs'),vm=require('node:vm');
 
 async function fixture(){
- const stored=new Map(),context=vm.createContext({window:{addEventListener(){},dispatchEvent(){}},
+ const stored=new Map(),context=vm.createContext({window:{addEventListener(){},removeEventListener(){},dispatchEvent(){}},
    sessionStorage:{getItem:key=>stored.get(key)||null,setItem:(key,value)=>stored.set(key,value),removeItem:key=>stored.delete(key)},
-   setTimeout,clearTimeout,CustomEvent:class{constructor(type,options){this.type=type;this.detail=options?.detail;}},URLSearchParams,TextEncoder,crypto:require('node:crypto').webcrypto,BridgeI18n:{t:value=>value}});
+   setTimeout,clearTimeout,AbortController,CustomEvent:class{constructor(type,options){this.type=type;this.detail=options?.detail;}},URLSearchParams,TextEncoder,crypto:require('node:crypto').webcrypto,BridgeI18n:{t:value=>value}});
  for(const file of ['sync-cache.js','sync-transport.js'])vm.runInContext(fs.readFileSync('web/features/chat/'+file,'utf8'),context);
  const cache=context.window.BridgeChatSyncCache;
  await cache.bind({sessionSync:{version:1,gatewayId:'a'.repeat(32),identity:'b'.repeat(64)},listCacheIdentity:'fixture'});
@@ -243,4 +243,97 @@ test('process lookup includes page manifests whose persistence is still pending'
  f.cache.onlinePage(f.scope,'process',params,{version:'fresh',rows:fresh,index:fresh},f.cache.onlineKnown(f.scope,'process',params));
  const known=await f.cache.known(f.scope,'process',{key:'group',before:'new-0'},'manual');
  assert.equal(known.probe,true);assert.equal(known.get('indexOnly'),'1');
+});
+
+for(const native of [false,true])test('a late range preserves the rows and deletions of recent pages in '+(native?'the native archive':'browser storage'),async()=>{
+ const f=await fixture(),rows=key=>({...f.row,key,version:key,text:key});
+ const merges=[];
+ if(native){
+  f.cache.nativeState={clearRevision:0};
+  f.window.CodexBridgeNativeOffline={request:async command=>{
+   if(command.type==='merge')merges.push(command);
+   return {clearRevision:0};
+  }};
+ }
+ const base=[rows('edited'),rows('kept'),rows('removed')],current={...base[0],version:'current',text:'current'};
+ const frame=(index,deleted=[])=>({rows:index,index,deleted,version:'payload',turns:[]});
+ const readRecent=(index,deleted=[])=>f.read({scope:f.scope,url:'/sync',request:async()=>frame(index,deleted)},'recent',{},'live');
+ await readRecent(base);
+ let release,markStarted;
+ const started=new Promise(resolve=>{markStarted=resolve;});
+ const target={scope:f.scope,url:'/sync',request:async()=>new Promise(resolve=>{release=resolve;markStarted();})};
+ const params={start:'edited',end:'removed'};
+ const range=f.read(target,'range',params,'live');
+ await started;
+ await readRecent([current,base[1]],['removed']);
+ await readRecent([rows('later')]);
+ release(frame([base[0],base[2],rows('older-details')],['kept']));
+ assert.deepEqual(Array.from((await range).index,row=>row.key),['edited','removed','older-details']);
+ await f.cache.pending.get(f.scope);
+ const memory=f.cache.memory(f.scope).rows;
+ assert.equal(memory.get('edited').version,'current');
+ assert.ok(memory.has('kept'));assert.ok(!memory.has('removed'));
+ const saved=await f.cache.disk.get(f.scope,'row',['edited','kept','removed','older-details']);
+ assert.deepEqual(Array.from(saved,row=>row?.version),['current','kept',undefined,'older-details']);
+ const stored=await f.cache.read(f.scope,'range',params);
+ assert.equal(stored.version,null);
+ assert.deepEqual(Array.from(stored.index,row=>row.key),['older-details']);
+ if(native){
+  assert.deepEqual(Array.from(merges.at(-1).turns[0].messages,row=>row.key),['older-details']);
+  assert.equal(merges.at(-1).deletedKeys.length,0);
+ }
+ assert.equal(f.cache.historyReads.size,0);
+ await f.read({scope:f.scope,url:'/sync',request:async()=>frame([{...current,version:'confirmed'}],['kept'])},'range',params,'live');
+ await f.cache.pending.get(f.scope);
+ const refreshed=await f.cache.disk.get(f.scope,'row',['edited','kept']);
+ assert.deepEqual(Array.from(refreshed,row=>row?.version),['confirmed',undefined]);
+});
+
+test('a detached history request cannot retain or store observations past the resident bound',async()=>{
+ const f=await fixture(),target={scope:f.scope,url:'/sync'};
+ const frame=rows=>({rows,index:rows,version:'payload'});
+ let release,markStarted;
+ const started=new Promise(resolve=>{markStarted=resolve;});
+ const params={start:'older',end:'newer'};
+ const range=f.read({...target,request:async()=>new Promise(resolve=>{release=resolve;markStarted();})},'range',params,'live');
+ await started;
+ const rows=Array.from({length:401},(_,index)=>({...f.row,key:'row-'+index}));
+ await f.read({...target,request:async()=>frame(rows)},'recent',{},'live');
+ const [history]=f.cache.historyReads.get(f.scope);
+ assert.equal(history.overflow,true);assert.equal(history.keys.size,0);
+ release(frame([{...f.row,key:'late'}]));
+ await range;await f.cache.pending.get(f.scope);
+ assert.equal(f.cache.historyReads.size,0);
+ assert.equal(f.cache.memory(f.scope).rows.has('late'),false);
+ assert.equal(await f.cache.read(f.scope,'range',params),null);
+});
+
+test('obsolete process data can paint without reverting the resident or saved process',async()=>{
+ const f=await fixture(),params={key:'process',after:'latest'};
+ const command={...f.row,key:'command',kind:'commandExecution',role:'activity',version:'latest'};
+ const page=row=>({rows:[row],index:[row],version:row.version,previous:null,next:null});
+ const target={scope:f.scope,url:'/sync',request:async()=>page(command)};
+ await f.read(target,'process',params,'live');
+ target.request=async()=>page({...command,version:'obsolete'});
+ const preview=await f.read(target,'process',params,'live',()=>true,undefined,()=>false);
+ assert.equal(preview.rows[0].version,'obsolete');
+ assert.equal(f.cache.memory(f.scope).rows.get(command.key).version,'latest');
+ await f.cache.pending.get(f.scope);
+ assert.equal((await f.cache.read(f.scope,'process',params)).rows[0].version,'latest');
+});
+
+test('initial selected-chat cancellation aborts the actual request signal',async()=>{
+ const f=await fixture();
+ let signal,finish,markStarted;
+ const started=new Promise(resolve=>{markStarted=resolve;});
+ const target={scope:f.scope,url:'/sync',request:async(_url,_body,current)=>new Promise(resolve=>{
+  signal=current;finish=resolve;markStarted();
+ })};
+ const initial=f.window.BridgeChatSync.begin(target,()=>true);
+ await started;
+ initial.cancel();
+ assert.equal(signal.aborted,true);
+ finish(f.page);
+ assert.equal((await initial.promise).page,null);
+ assert.equal(initial.valid(),false);
 });

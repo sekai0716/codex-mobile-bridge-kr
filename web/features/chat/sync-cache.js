@@ -73,6 +73,7 @@
   const pageKey=(mode,p)=>JSON.stringify([mode,...Object.entries(p||{}).filter(([key])=>!['version','ifVersion','known','omitTurn'].includes(key)).sort()]);
   const native=()=>window.CodexBridgeNativeOffline;
   const isPhone=()=>!!(native()||typeof BridgeHost!=='undefined'&&BridgeHost.isNativeApp());
+  const residentRowLimit=400;
   class SessionCache {
     constructor(disk){
       this.disk=disk;this.epoch=0;
@@ -83,7 +84,7 @@
         };
       }
       try{this.epoch=Number(sessionStorage.getItem('bridge-cache-access-epoch'))||0;}catch{}
-      this.verified=new Set();this.seeded=new Map();this.scopes=new Map();this.generation=0;this.pending=new Map();this.resident=new Map();
+      this.verified=new Set();this.seeded=new Map();this.scopes=new Map();this.generation=0;this.pending=new Map();this.resident=new Map();this.historyReads=new Map();
     }
     supported(){return !!this.owner;}
     requireValidation(){
@@ -110,7 +111,7 @@
       const sync=auth?.sessionSync,valid=sync?.version===1&&/^[a-f0-9]{32}$/.test(sync.gatewayId)&&/^[a-f0-9]{64}$/.test(sync.identity);
       const tag=auth?.listCacheIdentity||'';
       if(this.owner?.gatewayId===sync?.gatewayId&&this.owner?.identity===sync?.identity&&tag===this.login&&valid)return;
-      this.generation++;this.verified.clear();this.seeded.clear();this.scopes.clear();this.resident.clear();
+      this.generation++;this.verified.clear();this.seeded.clear();this.scopes.clear();this.resident.clear();this.historyReads.clear();
       this.owner=valid?{gatewayId:sync.gatewayId,identity:sync.identity}:null;this.login=tag;this.name=auth?.computer?.name||'';
       window.BridgeSyncPrefetch?.reset();
       if(this.owner){this.lastOwner=this.owner;this.nativeState=null;
@@ -126,12 +127,36 @@
     }
     async suspend(status){
       const owner=this.owner||this.lastOwner||(()=>{try{return JSON.parse(sessionStorage.getItem('bridge-last-cache-owner'));}catch{return null;}})();
-      this.generation++;this.requireValidation();this.seeded.clear();this.scopes.clear();this.resident.clear();this.owner=null;this.nativeState=null;
+      this.generation++;this.requireValidation();this.seeded.clear();this.scopes.clear();this.resident.clear();this.historyReads.clear();this.owner=null;this.nativeState=null;
       window.BridgeSyncPrefetch?.reset();
       if(owner&&native())await native().request({type:'auth',...owner,status}).catch(()=>{});
     }
     event(type,extra={}){return native().request({type,...this.owner,...extra});}
     active(scope){return !!this.owner&&this.scopes.has(scope);}
+    beginHistoryRead(scope,mode){
+      if(!this.active(scope)||!['older','range'].includes(mode))return null;
+      const reads=this.historyReads.get(scope)||new Set();
+      const history={keys:new Set(),close:()=>{
+        reads.delete(history);
+        if(!reads.size&&this.historyReads.get(scope)===reads)this.historyReads.delete(scope);
+      }};
+      reads.add(history);this.historyReads.set(scope,reads);
+      return history;
+    }
+    historyCachePage(page,history){
+      if(history?.overflow)return null;
+      const keys=history?.keys;
+      if(!keys?.size||!Array.isArray(page.index))return page;
+      const overlaps=page.index.some(row=>keys.has(row.key))||page.deleted?.some(key=>keys.has(key));
+      if(!overlaps)return page;
+      // 과거 응답의 겹치는 항목을 빼고 저장한다. 원래 페이지 버전은
+      // 일부만 저장한 페이지를 재검증하는 데 사용할 수 없다.
+      const retained=row=>!keys.has(row.key);
+      return {...page,version:null,index:page.index.filter(retained),
+        rows:(page.rows||page.items||[]).filter(retained),
+        deleted:(page.deleted||[]).filter(key=>!keys.has(key)),
+        turns:page.turns?.map(turn=>({...turn,processes:turn.processes?.filter(retained)}))};
+    }
     memory(scope){
       let memory=this.resident.get(scope);
       if(!memory){
@@ -169,7 +194,7 @@
       if(out.toString().length>6500){out.delete('known');out.delete('ifVersion');out.delete('omitTurn');}
       return out;
     }
-    onlinePage(scope,mode,params,wire,validation){
+    onlinePage(scope,mode,params,wire,validation,{history,canStore}={}){
       if(!this.active(scope)||validation.generation!==this.generation||validation.epoch!==this.epoch)return {discarded:true};
       const memory=this.memory(scope);
       if(validation.revision!==memory.revision)return {discarded:true};
@@ -188,12 +213,24 @@
         if(content?.version!==item.version||content.textRef)return null;
         const row={...content,...item};rows.push(row);kept.push(item);
       }
-      for(const key of wire.deleted||[])memory.rows.delete(key);
-      for(const row of rows){memory.rows.delete(row.key);memory.rows.set(row.key,safeRow(row));}
-      while(memory.rows.size>400)memory.rows.delete(memory.rows.keys().next().value);
-      if(validation.source==='manual')for(const row of rows)memory.bans.delete(row.turnId);
       const page={...wire,index:kept,rows,...(mode==='process'?{items:rows}:{})};
-      memory.pages.set(pageKey(mode,params),safePage(page));
+      // 이미 바뀐 활동 버전의 응답은 실시간 화면에 넘기되 저장하지 않는다.
+      if(canStore?.()===false)return page;
+      if(mode==='recent')for(const read of this.historyReads.get(scope)||[]){
+        if(read.overflow)continue;
+        for(const row of kept)read.keys.add(row.key);
+        for(const key of wire.deleted||[])read.keys.add(key);
+        if(read.keys.size>residentRowLimit){read.keys.clear();read.overflow=true;}
+      }
+      // 반영 여부는 읽기 요청의 수명으로 판정한다. 반환할 행은 호출자가
+      // 현재 화면과 비교할 수 있도록 인증된 응답 그대로 유지한다.
+      const stored=this.historyCachePage(page,history);
+      if(!stored)return page;
+      for(const key of stored.deleted||[])memory.rows.delete(key);
+      for(const row of stored.rows){memory.rows.delete(row.key);memory.rows.set(row.key,safeRow(row));}
+      while(memory.rows.size>residentRowLimit)memory.rows.delete(memory.rows.keys().next().value);
+      if(validation.source==='manual')for(const row of stored.rows)memory.bans.delete(row.turnId);
+      memory.pages.set(pageKey(mode,params),safePage(stored));
       while(memory.pages.size>30)memory.pages.delete(memory.pages.keys().next().value);
       return page;
     }

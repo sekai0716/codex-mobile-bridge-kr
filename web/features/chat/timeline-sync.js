@@ -23,6 +23,7 @@ function mergeChatSyncRows(loaded,incoming,{older=false,range=false}={}){
 }
 
 const chatSyncContextFields=['contextUsage','contextUsageStatus','lastPromptContextUsage'];
+const chatSyncHistoryOverlapLimit=400;
 
 function chatSyncContextPreview(meta){
   return Object.fromEntries(chatSyncContextFields.filter(key=>Object.hasOwn(meta||{},key)).map(key=>[key,meta[key]]));
@@ -54,7 +55,7 @@ class ChatTimelineSync {
     window.addEventListener('bridge-cache-cleared',this.onClear);
   }
   active(){return !this.abort.signal.aborted&&!this.pageHidden&&this.host.active()&&window.BridgeChatSync.foreground()&&this.target.authorized?.()!==false;}
-  dispose(){this.initial?.cancel();this.cancelReads();this.wake?.();window.removeEventListener('bridge-cache-cleared',this.onClear);}
+  dispose(){this.cancelReads();this.wake?.();window.removeEventListener('bridge-cache-cleared',this.onClear);}
   unavailable(error){return [404,405,501].includes(error.status);}
   invalidate(turnIds){
     this.clearRevision++;this.cancelReads();
@@ -66,10 +67,10 @@ class ChatTimelineSync {
     this.needsRefill=true;this.hasMore=false;this.before=null;
     this.paint({history:true});this.host.syncNotice?.();this.wake?.();
   }
-  async read(mode,params={},source='manual',signal){
+  async read(mode,params={},source='manual',signal,canStore){
     const revision=this.clearRevision;
     let page;
-    try{page=await window.BridgeChatSync.read(this.target,mode,params,source,()=>this.active()&&!signal?.aborted&&revision===this.clearRevision,signal);}
+    try{page=await window.BridgeChatSync.read(this.target,mode,params,source,()=>this.active()&&!signal?.aborted&&revision===this.clearRevision,signal,canStore);}
     catch(error){if(mode==='body'&&error.code==='sync_cursor_changed'&&this.active())this.resume();throw error;}
     if(mode==='body'&&page&&page.version!==params.version&&revision===this.clearRevision&&this.active()){
       this.resume();throw Error(timelineText('消息内容已变化，请重试'));
@@ -78,13 +79,14 @@ class ChatTimelineSync {
   }
   readRecent(source){
     if(this.recentRead)return this.recentRead.result;
-    const controller=new AbortController();
-    const result=this.read('recent',{},source,controller.signal).catch(error=>{
-      if(!controller.signal.aborted)throw error;
+    const read={controller:new AbortController()};
+    const {signal}=read.controller;
+    read.result=this.read('recent',{},source,signal).catch(error=>{
+      if(!signal.aborted)throw error;
       return null;
-    }).finally(()=>{this.recentRead=null;});
-    this.recentRead={controller,result};
-    return result;
+    }).finally(()=>{if(this.recentRead===read)this.recentRead=null;});
+    this.recentRead=read;
+    return read.result;
   }
   async start(source='manual'){
     if(this.starting||this.abort.signal.aborted)return this.starting;
@@ -124,6 +126,7 @@ class ChatTimelineSync {
       // Keep the reading position and its paging cursor; the latest page is
       // available separately, and its control state can be applied right away.
       this.deferred=page;
+      this.observeRecent(page);
       this.acceptMetadata(page);
       this.paint();
       this.host.syncNotice?.();
@@ -137,32 +140,58 @@ class ChatTimelineSync {
   }
   clearWindow(){
     this.cancelHistory();
+    this.cancelProcesses();
     this.rows=[];this.turns.clear();this.processes.clear();this.files.clear();this.ranges.clear();
     this.recent=[];this.recentRange=null;this.before=null;this.hasMore=false;
   }
   keepRange(range){if(range?.start&&range?.end)this.ranges.set(range.start,range);}
+  observeRecent(page){
+    // 최신 창을 벗어난 행도 이미 시작한 과거 조회보다 앞선 상태로 유지한다.
+    for(const read of [this.olderRead,this.historyRead]){
+      if(!read)continue;
+      for(const row of page.index||page.rows||[])read.observed.set(row.key,true);
+      for(const key of page.deleted||[])read.observed.set(key,false);
+      // 여러 화면 분량이 바뀌는 동안 끝나지 않은 조회는 현재 커서로 다시 요청할 수 있다.
+      if(read.observed.size>chatSyncHistoryOverlapLimit){
+        read.observed.clear();this.cancelHistory();
+      }
+    }
+  }
   async readOlder(before,limit){
-    this.historyRead?.abort();
-    const controller=this.olderRead=new AbortController();
+    this.cancelHistory();
+    const read=this.olderRead={controller:new AbortController(),observed:new Map()};
+    const {signal}=read.controller;
     try{
-      const page=await this.read('older',{before,limit},'manual',controller.signal);
-      if(!page||controller.signal.aborted||!this.active())return;
-      this.accept(page,{history:true});this.keepRange(page.range);
-    }catch(error){if(!controller.signal.aborted)throw error;}
-    finally{this.olderRead=null;}
+      const page=await this.read('older',{before,limit},'manual',signal);
+      if(!page||signal.aborted||!this.active())return;
+      this.accept(page,{history:true,observed:read.observed});this.keepRange(page.range);
+    }catch(error){if(!signal.aborted)throw error;}
+    finally{if(this.olderRead===read)this.olderRead=null;}
   }
   refreshHistory(){
     if(this.historyRead||this.olderRead||!this.ranges.size||!this.active())return;
-    const controller=this.historyRead=new AbortController();
-    void this.reconcile(controller.signal).catch(()=>{}).finally(()=>{this.historyRead=null;});
+    const read=this.historyRead={controller:new AbortController(),observed:new Map()};
+    void this.reconcile(read).catch(()=>{}).finally(()=>{
+      if(this.historyRead!==read)return;
+      this.historyRead=null;
+      if(read.refreshAgain)this.refreshHistory();
+    });
   }
-  async reconcile(signal){
+  async reconcile(read){
+    const {controller:{signal},observed}=read;
     for(const [key,range] of [...this.ranges]){
       if(signal.aborted||!this.active())return;
+      observed.clear();
       const page=await this.read('range',{start:range.start,end:range.end,limit:100},'live',signal);
       if(!page||signal.aborted||!this.active())return;
-      this.accept(page,{history:true,range:true});
-      if(page.reset)this.ranges.delete(key);
+      const current=this.ranges.get(key);
+      if(current!==range){
+        // 초기화 응답은 요청한 범위에만 유효하다. 같은 시작점의 새 범위는 다시 확인한다.
+        read.refreshAgain||=!!current;
+        if(page.reset)continue;
+      }
+      this.accept(page,{history:true,range:true,observed});
+      if(page.reset&&this.ranges.get(key)===range)this.ranges.delete(key);
     }
   }
   acceptMetadata(page){
@@ -174,7 +203,7 @@ class ChatTimelineSync {
     this.value={...page,[field]:carryChatSyncContext(meta,account&&previousAccount&&account!==previousAccount?null:context)};
     this.version=page.sourceVersion||this.version;
   }
-  accept(page,{cached=false,history=false,range=false}={}){
+  accept(page,{cached=false,history=false,range=false,observed}={}){
     if(cached&&!history){
       const current=this.value?.session||this.value?.meta;
       if(!current||current.loadingHistory&&!current.contextUsage&&current.contextUsageStatus!=='unsupported'){
@@ -183,21 +212,23 @@ class ChatTimelineSync {
           this.host.renderCachedContext?.(this.previewContext);
       }
     }
-    if(!cached&&!history)this.acceptMetadata(page);
+    if(!cached&&!history){this.observeRecent(page);this.acceptMetadata(page);}
     const deleted=new Set(page.deleted||[]);
     const latest=new Set(history?this.recent?.map(row=>row.key):[]);
-    const current=latest.size?new Map(this.rows.filter(row=>latest.has(row.key)).map(row=>[row.key,row])):null;
+    const keepCurrent=key=>latest.has(key)||observed?.has(key);
+    const current=latest.size||observed?.size?new Map(this.rows.filter(row=>keepCurrent(row.key)).map(row=>[row.key,row])):null;
     // A late history response may overlap a newer window. Keep its anchors
     // for ordering but do not replace or delete rows from the latest response.
-    for(const key of latest)deleted.delete(key);
+    for(const key of deleted)if(keepCurrent(key))deleted.delete(key);
     // A local archive has its own range cursors. Its rows may still have the
     // same native identities, which are sufficient to preserve on-screen order.
-    const input=(page.rows||[]).filter(row=>!deleted.has(row.key)).map(row=>current?.get(row.key)||row);
+    const keepRow=key=>!deleted.has(key)&&(!observed?.has(key)||current?.has(key)&&observed.get(key));
+    const input=(page.rows||[]).filter(row=>keepRow(row.key)).map(row=>current?.get(row.key)||row);
     if(this.target.offline||cached&&page.recordPage===1){
       // The local reader supplies process positions separately from its rows.
       const keys=new Set(input.map(row=>row.key));
       for(const turn of page.turns||[])for(const group of turn.processes||[]){
-        if(!keys.has(group.key)&&!deleted.has(group.key)){
+        if(!keys.has(group.key)&&keepRow(group.key)){
           input.push({...group,role:'activity',kind:'processPage',turnId:turn.id});keys.add(group.key);
         }
       }
@@ -207,7 +238,9 @@ class ChatTimelineSync {
     const overlap=input.some(row=>prior.some(previous=>previous.key===row.key));
     this.rows=mergeChatSyncRows(prior,input,{older:history,range});
     const activeKeys=new Set(this.rows.map(row=>row.key));
-    for(const [key,group] of this.processes)if(!activeKeys.has(key))this.processes.delete(key);
+    for(const [key,group] of this.processes)if(!activeKeys.has(key)){
+      this.cancelProcess(group);this.processes.delete(key);
+    }
     for(const turn of page.turns||[]){
       const previous=this.turns.get(turn.id);
       if(!history||!previous){
@@ -217,8 +250,12 @@ class ChatTimelineSync {
       for(const descriptor of turn.processes||[]){
         if(!activeKeys.has(descriptor.key))continue;
         const group=this.processes.get(descriptor.key)||{rows:[],turnId:turn.id};
-        // Range refresh does not supersede a process on the current recent page.
-        if(!history||!group.cursor||!this.recent?.some(row=>row.key===descriptor.key)){
+        if(!history||!group.cursor||!keepCurrent(descriptor.key)){
+          if(group.cursor&&group.cursor!==descriptor.processCursor){
+            this.cancelProcess(group);group.previous=null;group.next=null;group.loadedVersion=null;
+            group.rows=group.rows.filter(row=>!group.provisional?.has(row.key));
+            group.provisional=null;
+          }
           group.cursor=descriptor.processCursor;
           group.version=descriptor.version;
         }
@@ -288,25 +325,44 @@ class ChatTimelineSync {
     const query={key:group.cursor,...(direction==='earlier'?{before:group.previous}:direction==='later'?{after:group.next}:
       status==='inProgress'||chatTurnStopped(status)&&group.runningWindow?{after:'latest'}:{})};
     try{
-      const page=await this.read('process',query,source,controller.signal);
-      if(!page||!this.active()||group.loading!==loading||group.version!==version||this.processes.get(key)!==group)return;
-      const deleted=new Set(page.deleted||[]);
+      const page=await this.read('process',query,source,controller.signal,()=>group.version===version);
+      if(!page||controller.signal.aborted||!this.active()||group.loading!==loading||group.cursor!==query.key||this.processes.get(key)!==group)return;
+      const currentVersion=group.version===version;
+      // 같은 그룹의 최근 결과는 표시하되, 갱신된 버전의 삭제와 페이지 경계까지 확정하지 않는다.
+      if(!currentVersion&&query.after!=='latest')return;
+      const deleted=new Set(currentVersion?page.deleted||[]:[]);
       let incoming=page.rows||[];
-      if(this.target.offline){
+      if(!currentVersion||this.target.offline){
         const retained=new Map(group.rows.map(row=>[row.key,row]));
+        if(!currentVersion){
+          // 확정된 기록은 그대로 두고 임시 기록은 최신 한 페이지 분량만 보관한다.
+          const keys=new Set(incoming.map(row=>row.key));
+          group.provisional??=new Set();
+          for(const key of group.provisional)if(!keys.has(key)){group.provisional.delete(key);deleted.add(key);}
+          for(const row of incoming)if(!retained.has(row.key))group.provisional.add(row.key);
+        }
         incoming=incoming.map(row=>{
-          const current=retained.get(row.key);
-          return current&&current.version!==row.version?current:row;
+          const previous=retained.get(row.key);
+          return previous&&(!currentVersion||previous.version!==row.version)?previous:row;
         });
       }
+      if(currentVersion&&direction==='recent'&&group.provisional){
+        // 확정된 페이지를 기준으로 임시 항목을 교체한다. 이전 페이지의
+        // 확정 항목은 기존 페이지 커서로 계속 읽을 수 있다.
+        for(const key of group.provisional)deleted.add(key);
+        group.provisional=null;
+      }
       group.rows=mergeChatSyncRows(group.rows.filter(row=>!deleted.has(row.key)),incoming,{older:direction==='earlier'});
-      if(direction==='recent'||direction==='earlier')group.previous=page.previous;
-      if(direction==='recent'||direction==='later')group.next=page.next;
-      for(const file of page.files||[])this.files.set(file.id,file);
-      group.loadedVersion=version;group.runningWindow||=query.after==='latest';group.error=null;
+      if(currentVersion){
+        if(direction==='recent'||direction==='earlier')group.previous=page.previous;
+        if(direction==='recent'||direction==='later')group.next=page.next;
+        for(const file of page.files||[])this.files.set(file.id,file);
+      }
+      if(direction==='recent')group.loadedVersion=version;
+      group.runningWindow||=query.after==='latest';group.error=null;
       this.paint({process:true});
     }catch(error){
-      if(this.active()&&group.loading===loading){
+      if(!controller.signal.aborted&&this.active()&&group.loading===loading&&group.version===version){
         group.error=direction;
         if(error.code==='sync_cursor_changed'){
           group.previous=null;group.next=null;group.loadedVersion=null;group.recovering=true;
@@ -331,9 +387,9 @@ class ChatTimelineSync {
       while(group.open&&group.filling===filling&&this.processes.get(key)===group&&this.active()&&(!this.host.cached||this.target.offline)){
         const direction=group.loadedVersion!==group.version?'recent':group.previous?'earlier':group.next?'later':null;
         if(!direction||group.error||group.loading)break;
-        const before=JSON.stringify([group.loadedVersion,group.previous,group.next]);
+        const before=JSON.stringify([group.version,group.loadedVersion,group.previous,group.next]);
         await this.readProcess(key,direction);
-        if(before===JSON.stringify([group.loadedVersion,group.previous,group.next]))break;
+        if(before===JSON.stringify([group.version,group.loadedVersion,group.previous,group.next]))break;
       }
     }finally{if(group.filling===filling)group.filling=null;}
   }
@@ -344,11 +400,12 @@ class ChatTimelineSync {
     for(const [key,group] of this.processes){
       if(group.turnId!==turnId)continue;
       group.open=open;
-      if(!open)group.filling=null;
       if(!open&&status==='completed'&&(group.runningWindow||group.loading)){
-        group.rows=[];group.previous=null;group.next=null;group.runningWindow=false;group.loadedVersion=null;group.loading=null;
+        group.rows=[];group.previous=null;group.next=null;group.runningWindow=false;group.loadedVersion=null;
+        group.provisional=null;
         reset=true;
       }
+      if(!open)this.cancelProcess(group);
       if(open)void this.fillProcess(key);
     }
     if(reset)queueMicrotask(()=>{if(!this.abort.signal.aborted)this.paint({process:true});});
@@ -364,11 +421,24 @@ class ChatTimelineSync {
     }
   }
   cancelWatch(){this.watch?.abort();}
-  cancelHistory(){this.historyRead?.abort();this.olderRead?.abort();}
-  cancelReads(){this.cancelWatch();this.recentRead?.controller.abort();this.cancelHistory();}
+  cancelRecent(){
+    const read=this.recentRead;this.recentRead=null;read?.controller.abort();
+  }
+  cancelHistory(){
+    const history=this.historyRead,older=this.olderRead;
+    this.historyRead=null;this.olderRead=null;
+    history?.controller.abort();older?.controller.abort();
+  }
+  cancelProcess(group){
+    const loading=group.loading;
+    group.loading=null;group.filling=null;loading?.controller.abort();
+  }
+  cancelProcesses(){for(const group of this.processes.values())this.cancelProcess(group);}
+  cancelReads(){this.initial?.cancel();this.cancelWatch();this.cancelRecent();this.cancelHistory();this.cancelProcesses();}
   refreshLatest(){
     this.needsRefresh=true;
-    this.cancelWatch();this.recentRead?.controller.abort();this.historyRead?.abort();this.wake?.();
+    const history=this.historyRead;this.historyRead=null;
+    this.cancelWatch();this.cancelRecent();history?.controller.abort();this.wake?.();
   }
   resume(){
     for(const group of this.processes.values())if(group.open&&group.error){

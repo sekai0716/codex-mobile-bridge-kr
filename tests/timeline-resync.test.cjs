@@ -22,7 +22,7 @@ test('history expansion during catch-up restarts bounded resync without clearing
 function syncProjection(){
  const events={addEventListener(){},removeEventListener(){}};
  const context=vm.createContext({queueMicrotask,AbortController,document:events,window:{...events,BridgeChatSync:{foreground:()=>true}},
-  chatTurnStopped:status=>['interrupted','failed'].includes(status)});
+  chatTurnStopped:status=>['interrupted','failed'].includes(status),chatFinalAnswer:row=>row.phase==='final_answer'});
  vm.runInContext(fs.readFileSync('web/features/chat/timeline-sync.js','utf8'),context);
  return vm.runInContext('({mergeChatSyncRows,carryChatSyncContext,ChatTimelineSync})',context);
 }
@@ -107,6 +107,74 @@ test('a late manual history reply cannot repopulate a replaced recent window',as
  assert.equal(sync.before,'new-cursor');
  assert.deepEqual(Array.from(sync.rows,row=>row.key),['new']);
 });
+
+test('a held range cannot rewind, remove, or resurrect rows as the recent window moves',async()=>{
+ const {ChatTimelineSync}=syncProjection(),abort=new AbortController();
+ const sync=new ChatTimelineSync({target:{},host:{abort,active:()=>true,following:true,renderSync(){}}});
+ const row=(key,text=key)=>({key,text,role:'assistant',turnId:key});
+ const [start,edited,kept,removed,b,c]=['start','edited','kept','removed','b','c'].map(key=>row(key));
+ const recent=(index,deleted=[])=>({index,rows:index,deleted,before:'history',hasMore:true,
+  range:{start:index[0].key,end:index.at(-1).key},meta:{status:'active'}});
+ let finish;
+ sync.read=async(mode,params)=>{
+  assert.equal(mode,'range');assert.equal(params.start,'start');
+  return new Promise(resolve=>{finish=resolve;});
+ };
+ sync.mergeRecent(recent([start,edited,kept,removed]));
+ sync.mergeRecent(recent([edited,kept,removed,b]));
+ sync.refreshHistory();
+ sync.mergeRecent(recent([row('edited','current'),kept,b],['removed']));
+ sync.mergeRecent(recent([b,c]));
+ finish({...recent([start,row('backfilled'),edited,removed],['kept']),range:null});
+ await new Promise(setImmediate);
+ assert.deepEqual(Array.from(sync.rows,item=>item.key),['start','backfilled','edited','kept','b','c']);
+ assert.equal(sync.rows.find(item=>item.key==='edited').text,'current');
+ sync.read=async(_mode,params)=>params.start==='start'
+  ?recent([start,row('backfilled'),row('edited','confirmed')],['kept']) : null;
+ sync.refreshHistory();await new Promise(setImmediate);
+ assert.equal(sync.rows.find(item=>item.key==='edited').text,'confirmed');
+ assert.equal(sync.rows.some(item=>item.key==='kept'),false);
+});
+
+test('a range reset cannot remove the newer interval registered with the same anchor',async()=>{
+ const {ChatTimelineSync}=syncProjection(),abort=new AbortController(),requests=[];
+ const sync=new ChatTimelineSync({target:{},host:{abort,active:()=>true,following:true,renderSync(){}}});
+ const recent=keys=>{
+  const rows=Array.from(keys,key=>({key,text:key,role:'assistant',turnId:key}));
+  return {rows,index:rows,before:'old',hasMore:true,range:{start:keys[0],end:keys.at(-1)},meta:{status:'active'}};
+ };
+ let finish;
+ sync.read=async(_mode,params)=>{
+  requests.push([params.start,params.end]);
+  return params.end==='c'?new Promise(resolve=>{finish=resolve;}):{rows:[]};
+ };
+ sync.mergeRecent(recent('abc'));
+ sync.mergeRecent(recent('bcd'));
+ sync.refreshHistory();
+ sync.mergeRecent(recent('abd'));
+ sync.mergeRecent(recent('def'));
+ assert.equal(sync.ranges.get('a').end,'d');
+ finish({reset:true,deleted:['c'],rows:[]});
+ await new Promise(setImmediate);
+ assert.equal(sync.ranges.get('a')?.end,'d');
+ assert.deepEqual(requests.filter(([start])=>start==='a'),[['a','c'],['a','d']]);
+});
+
+test('a history request cannot hold an unbounded set of later observations',async()=>{
+ const {ChatTimelineSync}=syncProjection(),abort=new AbortController();
+ const sync=new ChatTimelineSync({target:{},host:{abort,active:()=>true,following:true,renderSync(){}}});
+ let signal,finish;
+ sync.read=async(_mode,_params,_source,current)=>new Promise(resolve=>{signal=current;finish=resolve;});
+ sync.keepRange({start:'older',end:'newer'});
+ sync.refreshHistory();
+ const rows=Array.from({length:401},(_,i)=>({key:'row-'+i}));
+ sync.mergeRecent({index:rows,rows});
+ assert.equal(signal.aborted,true);
+ assert.equal(sync.historyRead,null);
+ finish({rows:[{key:'stale'}]});
+ await new Promise(setImmediate);
+ assert.equal(sync.rows.some(item=>item.key==='stale'),false);
+});
 test('a visible running process drains its older pages without waiting for a disclosure click',async()=>{
  const {ChatTimelineSync}=syncProjection(),calls=[];
  const group={cursor:'process',version:'v1',rows:[],turnId:'turn'};
@@ -139,6 +207,88 @@ test('the newest running process paints before an obsolete older page finishes',
  await new Promise(setImmediate);
  assert.equal(calls[3].before,'older-v2');
  assert.deepEqual(Array.from(group.rows,row=>row.key),['earlier','first','latest']);
+});
+
+test('successive process versions paint progress before the descriptor stops changing',async()=>{
+ const {ChatTimelineSync}=syncProjection(),abort=new AbortController(),reads=[];
+ const sync=new ChatTimelineSync({target:{},host:{abort,active:()=>true,following:true,renderSync(){}}});
+ const marker={key:'process',role:'activity',kind:'processPage',turnId:'run'};
+ const recent=version=>({index:[marker],rows:[marker],turns:[{id:'run',status:'inProgress',
+  processes:[{key:'process',processCursor:'process',version}]}]});
+ sync.read=async(mode,params,_source,_signal,canStore)=>{
+  assert.equal(mode,'process');assert.equal(params.after,'latest');
+  return new Promise(resolve=>reads.push({resolve,canStore}));
+ };
+ sync.mergeRecent(recent('v1'));
+ const group=sync.processes.get('process');
+ group.rows=[{key:'first',text:'last shown',turnId:'run'}];
+ for(let revision=0;revision<5;revision++){
+  sync.mergeRecent(recent('v'+(revision+2)));
+  assert.equal(reads.length,revision+1);
+  assert.equal(reads[revision].canStore(),false);
+  const rows=[{key:'first',text:'stale',turnId:'run'},...Array.from({length:revision+1},(_,i)=>({key:'step-'+i,turnId:'run'}))];
+  reads[revision].resolve({rows,
+   deleted:['first'],previous:'obsolete',next:'obsolete'});
+  await new Promise(setImmediate);
+  assert.deepEqual(Array.from(group.rows,row=>row.key),['first',...Array.from({length:revision+1},(_,i)=>'step-'+i)]);
+  assert.equal(group.rows[0].text,'last shown');
+  assert.notEqual(group.loadedVersion,group.version);
+  assert.equal(group.previous,undefined);assert.equal(group.next,undefined);
+ }
+ assert.equal(reads[5].canStore(),true);
+ reads[5].resolve({rows:[{key:'finished',turnId:'run'}],deleted:['first'],previous:null,next:null});
+ await new Promise(setImmediate);
+ assert.equal(group.loadedVersion,group.version);
+ assert.deepEqual(Array.from(group.rows,row=>row.key),['finished']);
+ sync.dispose();
+});
+
+test('a continuously revised process retains one interim page and publishes only confirmed files',async()=>{
+ const {ChatTimelineSync}=syncProjection(),abort=new AbortController(),renders=[];
+ const sync=new ChatTimelineSync({target:{},host:{abort,active:()=>true,following:true,renderSync:page=>renders.push(page)}});
+ const group={cursor:'process',version:'v0',turnId:'run',rows:[{key:'confirmed',turnId:'run'}]};
+ sync.processes.set('process',group);
+ sync.turns.set('run',{status:'inProgress'});
+ sync.rows=[{key:'process',role:'activity',kind:'processPage',turnId:'run'}];
+ sync.files.set('original',{id:'original'});
+ for(let revision=1;revision<=64;revision++){
+  sync.read=async()=>{
+   group.version='v'+revision;
+   return {rows:[{key:'progress-'+revision,turnId:'run'}],files:[{id:'attachment-'+revision}]};
+  };
+  await sync.readProcess('process','recent','live');
+ }
+ assert.deepEqual(Array.from(group.rows,row=>row.key),['confirmed','progress-64']);
+ assert.deepEqual(Array.from(renders.at(-1).files,file=>file.id),['original']);
+ assert.deepEqual(Array.from(sync.files.keys()),['original']);
+ sync.read=async()=>({rows:[{key:'final',turnId:'run'}],files:[{id:'confirmed-file'}]});
+ await sync.readProcess('process','recent','live');
+ assert.deepEqual(Array.from(group.rows,row=>row.key),['confirmed','final']);
+ assert.deepEqual(Array.from(renders.at(-1).files,file=>file.id),['original','confirmed-file']);
+});
+
+test('closing or disposing a process aborts the request without clearing a new load',async()=>{
+ const {ChatTimelineSync}=syncProjection(),abort=new AbortController(),reads=[];
+ const sync=new ChatTimelineSync({target:{},host:{abort,active:()=>true,following:true,renderSync(){}}});
+ const marker={key:'process',role:'activity',kind:'processPage',turnId:'run'};
+ const answer={key:'answer',role:'assistant',phase:'final_answer',turnId:'run'};
+ sync.mergeRecent({index:[marker,answer],rows:[marker,answer],turns:[{id:'run',status:'completed',
+  processes:[{key:'process',processCursor:'process',version:'v1'}]}]});
+ sync.read=async(_mode,_params,_source,signal)=>new Promise(resolve=>reads.push({resolve,signal}));
+ const group=sync.processes.get('process');
+ sync.disclosure('run',true);
+ sync.disclosure('run',false);
+ assert.equal(reads[0].signal.aborted,true);
+ sync.disclosure('run',true);
+ const reopened=group.loading;
+ reads[0].resolve({rows:[{key:'obsolete'}]});
+ await new Promise(setImmediate);
+ assert.equal(group.loading,reopened);assert.equal(group.rows.length,0);
+ sync.dispose();
+ assert.equal(reads[1].signal.aborted,true);
+ reads[1].resolve({rows:[{key:'obsolete'}]});
+ await new Promise(setImmediate);
+ assert.equal(group.loading,null);assert.equal(group.rows.length,0);
 });
 
 test('native range order updates older rows without crossing the current turn',()=>{
