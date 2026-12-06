@@ -22,6 +22,11 @@ def _rollout_revision(stat):
     return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
 
 
+def _retained_history_revision(snapshot):
+    return ['native-index-retained', *snapshot['file'], snapshot['end'], *snapshot['signature'],
+            *(snapshot['lastTurn'].get(key) for key in ('status', 'started_at', 'completed_at', 'error_json'))]
+
+
 def _reverse_matching_lines(stream, end, markers, *, split_cr=False):
     """Yield (offset, line) backwards, materializing only candidate records."""
     position = line_end = end
@@ -1128,9 +1133,8 @@ class SessionStore:
             stat = rollout.stat()
         except FileNotFoundError:
             saved = _retained_index_module().pin(self.home, thread_id)
-            return {'revision': ['native-index-retained', *saved['file'], saved['end'], *saved['signature'],
-                    *(saved['lastTurn'].get(key) for key in ('status', 'started_at', 'completed_at', 'error_json'))]}
-        revision = [stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns]
+            return {'revision': _retained_history_revision(saved)}
+        revision = list(_rollout_revision(stat))
         result = {'revision': revision}
         if include_usage and revision != known_revision:
             result['tokenUsage'] = _last_recorded_usage(_rollout_metadata_tail(rollout, stat.st_size), thread_id)
@@ -1231,7 +1235,9 @@ class SessionStore:
             raise ValueError('会话记录路径不在 Codex 数据目录中')
         if not path.exists():
             index = _retained_index_module()
-            return index.history(self.home, meta, index.pin(self.home, thread_id), max(1, int(item_limit or 40)))
+            snapshot = index.pin(self.home, thread_id)
+            return {**index.history(self.home, meta, snapshot, max(1, int(item_limit or 40))),
+                    '_historyRevision': _retained_history_revision(snapshot)}
         if item_limit is not None:
             indexed = self._indexed_history(thread_id, meta, max(1, int(item_limit)))
             if indexed is not None:
@@ -1390,7 +1396,8 @@ class SessionStore:
                     'latestTokenUsageInfo': token_usage, 'tokenUsageFromHistory': True,
                     **({'_historyMetadata': {'id': thread_id, 'turns': list(metadata_turns.values())}} if metadata_turns else {}),
                     'turns': list(turns.values()), 'turnsPagination': {'hasLoadedOldest': not more},
-                    'requests': [], 'threadRuntimeStatus': {'type': 'notLoaded'}, 'historyReadSource': 'native-index'}
+                    'requests': [], 'threadRuntimeStatus': {'type': 'notLoaded'}, 'historyReadSource': 'native-index',
+                    '_historyRevision': list(_rollout_revision(rollout_stat))}
         except (OSError, sqlite3.Error, ValueError, TypeError, KeyError):
             return None
 
@@ -1503,6 +1510,8 @@ class SessionStore:
         segments, complete = self._history_tail(resolved, thread_id, turn_limit)
         cacheable = sum(end - start for _, _, start, end in segments) <= 4 * 1024 * 1024
         result = self._decode_history(thread_id, meta, _records(_history_lines(segments)), complete)
+        # 조회 전 별도 stat이 아니라 파싱한 최신 세그먼트의 고정 위치를 표시한다.
+        result['_historyRevision'] = list(_rollout_revision(segments[-1][1]))
         stored = self._cache_history(cache_key, result if cacheable else None)
         return copy.deepcopy(result) if stored else result
 

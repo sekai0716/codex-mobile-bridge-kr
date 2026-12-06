@@ -698,6 +698,229 @@ class CodexProviderSyncTests(unittest.TestCase):
             self.assertEqual(history.call_count, 2)
             self.assertEqual(attach.call_count, 2)
 
+    def test_overlapping_recent_and_older_reads_keep_their_rows_and_revision(self):
+        from bridge.app.service import LiveSession
+
+        thread = test_bridge.THREAD
+        turns = raw_example()
+        revisions = {64: [1, 2, 100, 100, 100], 65: [1, 2, 120, 120, 120]}
+        saved_count = 64
+
+        def read(mode, **options):
+            return self.bridge.timeline_read(thread, 'sync', sync_mode=mode, **options)
+
+        for first in ('recent', 'older'):
+            with self.subTest(first=first):
+                session = LiveSession(thread)
+                saved_count = 64
+                entered = {mode: threading.Event() for mode in ('recent', 'older')}
+                release = {mode: threading.Event() for mode in entered}
+
+                def saved_history(sid, *, turn_limit, item_limit):
+                    worker = threading.current_thread().name.split('_', 1)[0]
+                    count = 64 if worker == 'older' else saved_count
+                    if worker in entered:
+                        entered[worker].set()
+                        if not release[worker].wait(5):
+                            raise TimeoutError(f'{worker} fixture read was not released')
+                    return {'id': sid, 'turns': turns[:count][-turn_limit:], '_historyRevision': revisions[count],
+                            'turnsPagination': {'hasLoadedOldest': turn_limit >= count}}
+
+                with (patch.object(self.bridge, 'session', return_value=session),
+                      patch.object(self.bridge, '_refresh_async'),
+                      patch.object(self.bridge.store, 'history', side_effect=saved_history) as history,
+                      patch.object(self.bridge.store, 'history_revision', side_effect=lambda _: revisions[saved_count]),
+                      ThreadPoolExecutor(max_workers=1, thread_name_prefix='older') as older_worker,
+                      ThreadPoolExecutor(max_workers=1, thread_name_prefix='recent') as recent_worker):
+                    initial = read('recent')
+                    older = older_worker.submit(read, 'older', before=initial['before'], limit=100)
+                    try:
+                        self.assertTrue(entered['older'].wait(2))
+                        saved_count = 65
+                        recent = recent_worker.submit(read, 'recent')
+                        self.assertTrue(entered['recent'].wait(2))
+                        release[first].set()
+                        {'recent': recent, 'older': older}[first].result(3)
+                    finally:
+                        for event in release.values():
+                            event.set()
+                    earlier, latest = older.result(3), recent.result(3)
+                    self.assertFalse(earlier['reset'])
+                    self.assertTrue(earlier['hasMore'])
+                    self.assertIsNotNone(earlier['before'])
+                    primary = [row['text'] for row in earlier['rows'] if sync.primary(row)]
+                    self.assertEqual((len(primary), primary[-1]), (100, 'answer-61'))
+                    self.assertEqual(latest['rows'][-1]['text'], 'answer-64')
+                    # 같은 출처를 해시한 watch는 본문을 다시 읽을 필요가 없다.
+                    calls = history.call_count
+                    self.assertTrue(read('watch', ifVersion=latest['sourceVersion'])['notModified'])
+                    self.assertEqual(history.call_count, calls)
+
+    def test_narrow_rollout_keeps_visible_diff_until_its_source_is_replaced(self):
+        from bridge.app.service import LiveSession
+
+        thread = test_bridge.THREAD
+        native = raw_example()
+        saved = copy.deepcopy(native)
+        hunk = '@@ -1 +1 @@\n-before\n+after\n'
+        saved[60]['_nativeFileChanges'] = [{'path': 'edited.txt', 'added': 1, 'removed': 1, 'diff': hunk}]
+        original = [1, 2, 100, 100, 100]
+        appended = [1, 2, 120, 120, 120]
+        replaced = [1, 3, 140, 140, 140]
+        revision = original
+        session = LiveSession(thread)
+        with session.condition:
+            session.connected = True
+            session.state = {'id': thread, 'turns': native[-10:], 'turnsPagination': {'hasLoadedOldest': False}}
+            session.changed()
+        def read_history(sid, *, turn_limit, item_limit):
+            turns = native if revision == replaced else saved
+            return {'id': sid, 'turns': turns[-turn_limit:], '_historyRevision': revision,
+                    'turnsPagination': {'hasLoadedOldest': turn_limit >= len(turns)}}
+
+        def read(mode, **options):
+            return self.bridge.timeline_read(thread, 'sync', sync_mode=mode, **options)
+
+        def footer(page):
+            return next((row for row in page['rows'] if row.get('fileSummary') and row['turnId'] == 'turn-60'), None)
+
+        with (patch.object(self.bridge, 'session', return_value=session),
+              patch.object(self.bridge.store, 'history', side_effect=read_history) as history,
+              patch.object(self.bridge.store, 'history_status', side_effect=lambda *args, **kwargs: {'revision': revision})):
+            # 과거 구간 조회가 넓은 원본 및 편집 근거를 이미 캐시에 적재했다.
+            initial = read('recent')
+            read('older', before=initial['before'], limit=18)
+            before = footer(read('recent'))
+            self.assertIsNotNone(before)
+            history.reset_mock()
+            revision = appended
+            after = footer(read('recent'))
+            history.assert_called_once_with(thread, turn_limit=2, item_limit=40)
+            self.assertIsNotNone(after)
+            self.assertEqual((after['key'], after['version']), (before['key'], before['version']))
+            detail = read('body', key=after['key'], version=after['version'], file=0)
+            self.assertEqual(detail['text'], hunk)
+
+            revision = replaced
+            page = read('recent')
+            self.assertIn('answer-60', [row['text'] for row in page['rows']])
+            self.assertIsNone(footer(page))
+            with self.assertRaises(sync.SyncCursorChanged):
+                read('body', key=after['key'], version=after['version'], file=0)
+
+    def test_older_can_finish_while_every_history_read_is_overtaken_by_recent(self):
+        from bridge.app.service import LiveSession
+        from bridge.features.sessions.tool_images import ToolImageCache
+        from test_tool_images import PNG
+
+        thread = test_bridge.THREAD
+        session = LiveSession(thread, image_cache=ToolImageCache())
+        turns = raw_example()
+        turns[14]['items'].insert(1, {'id': 'old-screenshot', 'type': 'mcpToolCall', 'server': 'cua_repl', 'tool': 'js',
+                                    'result': {'_meta': {'codex/toolSurface': {'screenshot': {'url': 'data:image/png;base64,' + PNG}}}}})
+        generation = 100
+        historical_limits = []
+
+        def revision(_):
+            return [1, 2, generation, generation, generation]
+
+        def read(mode, **options):
+            return self.bridge.timeline_read(thread, 'sync', sync_mode=mode, **options)
+
+        def read_history(sid, *, turn_limit, item_limit):
+            nonlocal generation
+            stamp = revision(sid)
+            if turn_limit > 2:
+                historical_limits.append(turn_limit)
+                generation += 1
+                self.assertEqual(read('recent')['rows'][-1]['text'], 'answer-64')
+            return {'id': sid, 'turns': turns[-turn_limit:], '_historyRevision': stamp,
+                    'turnsPagination': {'hasLoadedOldest': turn_limit >= len(turns)}}
+
+        with (patch.object(self.bridge, 'session', return_value=session),
+              patch.object(self.bridge.store, 'history', side_effect=read_history),
+              patch.object(self.bridge.store, 'history_revision', side_effect=revision)):
+            recent = read('recent')
+            older = read('older', before=recent['before'], limit=100)
+            messages = [row['text'] for row in older['rows'] if sync.primary(row)]
+            self.assertEqual((len(messages), messages[-1]), (100, 'answer-62'))
+            self.assertTrue(older['hasMore'])
+            self.assertIsNotNone(older['before'])
+            self.assertEqual(historical_limits, [22, 44, 88])
+            self.assertEqual(len(session.history_state['turns']), 2)
+            self.assertNotIn('_requestHistory', older['meta'])
+            json.dumps(older)  # 내부 이미지 원본 객체는 공개 응답에 포함될 수 없다.
+
+            group = next(item['processCursor'] for item in older['index']
+                         if item.get('processCursor') and item['turnId'] == 'turn-14')
+            activity = read('process', key=group)
+            screenshot = next(row for row in activity['rows'] if row['kind'] == 'mcpToolCall')
+            detail = read('body', key=screenshot['key'], version=screenshot['version'])
+            image, = detail['attachments']
+            self.assertNotIn(PNG, json.dumps(detail))
+            preview, source = self.bridge.desktop_image_preview(thread, image['desktopId'])
+            self.assertEqual((source, preview['previewMime']), ('tool', 'image/png'))
+
+            # 구 접두 구간의 응답에서는 최신 원본의 행 삭제를 확정하지 않는다.
+            missing = 'a' * 24 + '-0'
+            refreshed = read('range', start=older['range']['start'], end=older['range']['end'],
+                             limit=100, known={missing: 'b' * 24})
+            self.assertFalse(refreshed['range']['complete'])
+            self.assertEqual(refreshed['deleted'], [])
+            cases = [('older', {'before': missing}),
+                     ('range', {'start': older['before'], 'end': missing}),
+                     ('body', {'key': missing}),
+                     ('process', {'key': 'process-' + 'a' * 24})]
+            for mode, options in cases:
+                with self.subTest(mode=mode):
+                    with self.assertRaises(sync.SyncCursorChanged):
+                        read(mode, **options)
+
+    def test_narrow_rollout_recovers_only_images_matching_the_visible_tool_call(self):
+        import base64
+        from bridge.app.service import LiveSession
+        from bridge.features.sessions.tool_images import ToolImageCache
+        from test_tool_images import PNG
+
+        thread = test_bridge.THREAD
+        full = base64.b64encode(base64.b64decode(PNG) + bytes(range(256))).decode()
+        clipped = f'{full[:40]}…{len(full) - 80} chars truncated…{full[-40:]}'
+        native = raw_example()[-2:]
+        native[-1]['items'][1:1] = [{'id': f'command-{i}', 'type': 'commandExecution', 'command': 'true'} for i in range(50)]
+
+        def image_call(identifier, encoded):
+            return {'id': identifier, 'type': 'mcpToolCall', 'server': 'cua_repl', 'tool': 'js',
+                    'result': {'_meta': {'codex/toolSurface': {'screenshot': {'url': 'data:image/png;base64,' + encoded}}}}}
+
+        def state(turns, inode, size):
+            return {'id': thread, 'turns': turns, '_historyRevision': [1, inode, size, size, size],
+                    'turnsPagination': {'hasLoadedOldest': False}}
+
+        stored = copy.deepcopy(native)
+        stored[0]['items'].insert(1, image_call('screenshot', full))
+        for boundary in ('raw', 'projection', 'complete-projection', 'replaced', 'other-call'):
+            with self.subTest(boundary=boundary):
+                session = LiveSession(thread, image_cache=ToolImageCache())
+                session.timeline_limit = 100
+                session.connected = True
+                live_turns = copy.deepcopy(native)
+                live_turns[0]['items'].insert(1, image_call('changed' if boundary == 'other-call' else 'screenshot', clipped))
+                session.state = state(live_turns, 2, 100)
+                session.set_history(state(stored, 2, 100))
+                session.timeline_limit = 40
+                retained = boundary in ('raw', 'projection', 'complete-projection')
+                refreshed = state(stored if 'projection' in boundary else stored[-1:], 3 if boundary == 'replaced' else 2, 120)
+                refreshed['turnsPagination']['hasLoadedOldest'] = boundary == 'complete-projection'
+                session.set_history(refreshed)
+                with patch.object(self.bridge, 'session', return_value=session), \
+                        patch.object(self.bridge.store, 'history_status', return_value={'revision': session.sync_history_revision}):
+                    page = self.bridge.timeline_read(thread, 'sync', sync_mode='recent')
+                    group = next(item['processCursor'] for item in page['index'] if item.get('processCursor'))
+                    projection = session.sync_timeline
+                    result = sync.process(projection, key=group, limit=20)
+                    attached = [image for row in result['rows'] for image in row.get('attachments', ())]
+                    self.assertEqual(bool(attached), retained)
+
 
 class HttpSyncAuthorizationTests(unittest.TestCase):
     setUpClass = classmethod(test_bridge.HttpTests.setUpClass.__func__)

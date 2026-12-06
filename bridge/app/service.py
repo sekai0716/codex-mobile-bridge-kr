@@ -97,6 +97,16 @@ class QueueDispatchDeferred(ValueError):
 CHAT_RECONNECT_ERROR = 'Could not reconnect this chat to Codex. Try reconnecting this chat again.'
 
 
+def _same_rollout_history(previous, current):
+    if previous is None or current is None:
+        return False
+    if previous == current:
+        return True
+    # 줄 추가만 허용한다. 편집으로 생성된 세그먼트나 잘린 파일은 다른 기록이다.
+    return (len(previous) == len(current) == 5 and type(previous[0]) is type(current[0]) is int
+            and previous[:2] == current[:2] and previous[2] < current[2])
+
+
 class LiveSession:
     def __init__(self, thread_id, *, image_cache=None, question_skips=None):
         self.id = thread_id
@@ -322,7 +332,7 @@ class LiveSession:
                     self._remember_view_images(snapshot)
         return result
 
-    def set_history(self, state, *, accept=None):
+    def set_history(self, state, *, accept=None, revision=None):
         with self.condition:
             limit = self.timeline_limit
         saved_view = normalize_state(state, False, image_cache=self.tool_image_cache, item_limit=limit)
@@ -345,8 +355,40 @@ class LiveSession:
         with self.condition:
             if accept is not None and not accept(saved_view):
                 return False
+            revision = state.get('_historyRevision', revision)
+            if (self.connected and (self.saved_file_changes or self.saved_image_calls)
+                    and _same_rollout_history(self.sync_history_revision, revision)):
+                # 좁은 저장본에서 빠진 근거는 현재 화면에 있는 완료 턴에 한해 유지한다.
+                complete_turns = {turn.get('turnId'): turn for turn in saved_turns if turn.get('_itemsComplete') is not False}
+                loaded_calls = {(turn['id'], message.get('id')) for turn in saved_view['turns']
+                                for message in turn['messages'] if message.get('kind') in ('mcpToolCall', 'dynamicToolCall')}
+                native_recent, _ = self._recent_state(self.state)
+                for turn in ordered_turns(native_recent or {}):
+                    identifier = turn.get('turnId')
+                    if turn.get('status') != 'completed':
+                        continue
+                    if (not saved_view['historyComplete'] and identifier not in complete_turns
+                            and identifier in self.saved_file_changes):
+                        saved_file_changes.setdefault(identifier, self.saved_file_changes[identifier])
+                    image_calls = {(identifier, item.get('id')) for item in items_array(turn.get('items'))
+                                   if item.get('type') in ('mcpToolCall', 'dynamicToolCall')}
+                    missing_calls = (image_calls & self.saved_image_calls.keys()) - loaded_calls
+                    if saved_view['historyComplete'] and identifier not in complete_turns:
+                        continue
+                    if missing_calls and identifier in complete_turns:
+                        # 원본에 있는 호출도 항목 제한으로 저장 투영에서 빠질 수 있다.
+                        # 완전한 원본에서 지워졌거나 호출 ID가 모호해진 경우에는 버린다.
+                        counts = {}
+                        for item in items_array(complete_turns[identifier].get('items')):
+                            if item.get('type') in ('mcpToolCall', 'dynamicToolCall', 'function_call', 'custom_tool_call'):
+                                key = identifier, item.get('call_id', item.get('id'))
+                                counts[key] = counts.get(key, 0) + 1
+                        missing_calls = {key for key in missing_calls if counts.get(key) == 1}
+                    for key in missing_calls:
+                        saved_image_calls.setdefault(key, self.saved_image_calls[key])
             first_read = self.saved_view is None
             self.history_state, self.saved_view = state, saved_view
+            self.sync_history_revision = revision
             self.saved_metadata = state.get('_historyMetadata') or saved_view
             self.saved_image_calls, self.saved_file_changes = saved_image_calls, saved_file_changes
             # The first clock lookup may read a complete, empty rollout. Keep
@@ -5264,9 +5306,51 @@ class Bridge:
                 session.changed()
         return status['revision']
 
+    @staticmethod
+    def _native_history_complete(native):
+        # 전체 투영을 만들기 전에 네이티브 원본의 페이지 경계를 확인한다.
+        history = native.get('turnHistory', {}).get('history', {})
+        complete = history.get('isComplete', native.get('turnsPagination', {}).get('hasLoadedOldest', True))
+        return complete and not any(
+            turn.get('_itemsComplete') is False
+            or (turn.get('itemsPagination') or {}).get('hasLoadedOldest') is False
+            or isinstance(turn.get('items'), dict) and turn['items'].get('isComplete') is False
+            for turn in ordered_turns(native))
+
+    def _detached_history_view(self, session, saved, *, recent):
+        # 게시에서 밀린 조회도 현재 롤아웃의 확인된 접두 구간이면 사용할 수
+        # 있다. 독립 투영은 이 요청에만 쓰고 세션의 원본과 주소 인덱스는 건드리지 않는다.
+        revision = saved.get('_historyRevision')
+        if revision is None or saved.get('id') != session.id:
+            return None
+        try:
+            current = self.store.history_revision(session.id)
+        except (OSError, RemoteUnavailable, StoreUnavailable):
+            return None
+        if not _same_rollout_history(revision, current):
+            return None
+        with session.condition:
+            snapshot = copy.copy(session)
+            if recent:
+                snapshot.access = self._access(snapshot.origin, snapshot)
+        sequence = snapshot.sequence
+        snapshot.condition = threading.Condition()
+        snapshot.recent_source = None
+        snapshot.tool_images = {}
+        snapshot.tool_images_sequence = -1
+        snapshot.set_history(saved)
+        if recent:
+            view = snapshot.recent_view()
+            observation = snapshot.watch_state()
+        else:
+            view = snapshot._project_view(item_limit=None, process_bodies=False, include_file_diffs=True,
+                                          sync_history=True)
+            observation = None
+        return view, snapshot.saved_view['historyComplete'], observation, (sequence, snapshot.tool_images)
+
     def _sync_history_source(self, session, mode, options):
-        # History synchronization is passive. Use the already established owner
-        # or bounded persistent history; explicit control reconnect is separate.
+        # 읽은 저장본과 그 저장본으로 만든 화면을 함께 반환한다. 다른 조회가
+        # 공용 저장본을 교체해도 이미 확인한 행과 버전은 그대로 응답에 사용한다.
         local_recent = self.local and mode == 'recent'
         with session.condition:
             refresh = not session.connected and (not session.history_state or mode in ('watch', 'recent'))
@@ -5278,97 +5362,140 @@ class Bridge:
                 saved_limit = max(session.history_limit, session.sync_history_turn_limit)
                 item_limit = max(session.timeline_limit, session.sync_history_item_limit)
             revision = session.sync_history_revision
+        unavailable = False
         if mode in ('watch', 'recent') or refresh:
             try:
                 revision = self._recent_revision(session) if mode == 'recent' else self.store.history_revision(session.id)
             except FileNotFoundError:
                 # A newly opened native session can be visible to its owner
                 # before its first rollout file is present.
-                if refresh and not session.history_state:
-                    return revision
+                unavailable = refresh and not session.history_state
             except (OSError, RemoteUnavailable, StoreUnavailable):
                 if refresh and not session.history_state and mode != 'watch':
                     raise
             with session.condition:
                 refresh = refresh and (session.history_state is None or session.sync_history_revision != revision)
                 check_live = mode != 'watch' and session.connected and session.sync_history_revision != revision
-            if check_live and mode == 'recent':
-                with session.condition:
-                    native = session.state or {}
-                # Test coverage from the native envelope, not from a full
-                # normalization of old commands and attachments.
-                history = native.get('turnHistory', {}).get('history', {})
-                complete = history.get('isComplete', native.get('turnsPagination', {}).get('hasLoadedOldest', True))
-                refresh = not complete or any(
-                    turn.get('_itemsComplete') is False
-                    or (turn.get('itemsPagination') or {}).get('hasLoadedOldest') is False
-                    or isinstance(turn.get('items'), dict) and turn['items'].get('isComplete') is False
-                    for turn in ordered_turns(native))
-            elif check_live:
+            if check_live and mode != 'recent':
                 live = session.timeline_view(True)
                 refresh = not live.get('historyComplete') or any(
                     turn.get('itemsComplete') is False for turn in live.get('turns', ()))
         if mode == 'watch':
-            return revision
+            return revision, None, None, None
         expanding = False
+        detached_floor = None
+        races = 0
         while True:
-            if refresh:
+            with session.condition:
+                expected = session.history_state
+                saved_revision = session.sync_history_revision
+                connected, native = session.connected, session.state
+            candidate = expected
+            if mode == 'recent' and saved_revision != revision:
+                refresh = refresh or not (connected and self._native_history_complete(native or {}))
+            adopted = True
+            unchanged = False
+            if refresh and not unavailable:
                 try:
-                    with session.condition:
-                        previous = session.history_state
                     saved = self.store.history(session.id, turn_limit=saved_limit, item_limit=item_limit)
                 except (FileNotFoundError, RemoteUnavailable, StoreUnavailable):
                     if not session.connected:
                         raise
-                    break
-                unchanged = previous == saved
-                # A newer recent/history result can win while disk or SSH is
-                # still busy. A late result must not overwrite it.
-                def adopt_limits(_):
-                    if session.history_state is not previous:
-                        return False
-                    if local_recent:
-                        if saved.get('historyReadSource') in ('native-index', 'native-index-retained'):
-                            session.sync_recent_item_limit = item_limit
-                    else:
-                        session.sync_history_turn_limit = max(session.sync_history_turn_limit, saved_limit)
-                        session.sync_history_item_limit = max(session.sync_history_item_limit, item_limit)
-                    session.sync_history_revision = revision
-                    return True
-                if unchanged:
-                    with session.condition:
-                        adopted = adopt_limits(None)
+                    unavailable = True
                 else:
-                    adopted = session.set_history(saved, accept=adopt_limits)
-                if not adopted or unchanged and expanding:
-                    break
+                    # 레코드 읽기 전 파일 상태와 실제로 파싱된 데이터가 다를 수 있다.
+                    candidate = saved
+                    saved_revision = saved.get('_historyRevision', revision)
+                    unchanged = expected == saved
+
+                    def adopt_limits(_):
+                        if session.history_state is not expected:
+                            return False
+                        if local_recent:
+                            if saved.get('historyReadSource') in ('native-index', 'native-index-retained'):
+                                session.sync_recent_item_limit = item_limit
+                        else:
+                            session.sync_history_turn_limit = max(session.sync_history_turn_limit, saved_limit)
+                            session.sync_history_item_limit = max(session.sync_history_item_limit, item_limit)
+                        return True
+
+                    if unchanged:
+                        with session.condition:
+                            adopted = adopt_limits(None)
+                            if adopted:
+                                session.sync_history_revision = saved_revision
+                    else:
+                        adopted = session.set_history(saved, accept=adopt_limits, revision=saved_revision)
+                        if adopted:
+                            expected = saved
             index_lock = session.recent_lock if mode == 'recent' else session.timeline_lock
             with index_lock:
-                view = session.recent_view() if mode == 'recent' else session.timeline_view(True, sync_history=True)
-                partial_head = bool(view.get('turns') and view['turns'][0].get('itemsComplete') is False)
-                if view.get('historyComplete') and not partial_head:
-                    break
-                projection = session.sync_timeline if mode == 'recent' else session.history_timeline
-                projection.update(view, conversation=True)
-                projection.meta['syncPartialHead'] = partial_head
-                if mode == 'recent' and session.history_state and session.history_state.get('savedHistoryPartial'):
-                    break
-                if not history_sync.needs_older(projection, mode, options):
-                    break
-                if refresh and not partial_head and session.saved_view and session.saved_view['historyComplete']:
-                    break
-                # A single turn can contain tens of thousands of process rows
-                # between its input and answer. Grow the indexed window without
-                # increasing how many raw turns a fallback must read.
-                if local_recent:
-                    saved_source = (session.history_state or {}).get('historyReadSource')
-                    if session.history_state is not None and saved_source not in ('native-index', 'native-index-retained'):
+                with session.condition:
+                    adopted = adopted and session.history_state is expected and session.sync_history_revision == saved_revision
+                    if adopted and mode == 'recent':
+                        session.access = self._access(session.origin, session)
+                        observation = session.watch_state()
+                    else:
+                        observation = None
+                if adopted:
+                    view = session.recent_view() if mode == 'recent' else session.timeline_view(True, sync_history=True)
+                    with session.condition:
+                        adopted = session.history_state is expected and session.sync_history_revision == saved_revision
+                        saved_complete = session.saved_view and session.saved_view['historyComplete']
+                        still_connected, current_native = session.connected, session.state
+                    if adopted and mode == 'recent' and not refresh and saved_revision != revision:
+                        adopted = still_connected and (current_native is native
+                                                       or self._native_history_complete(current_native or {}))
+                detached = evidence = None
+                if not adopted and self.local and candidate:
+                    detached = self._detached_history_view(session, candidate, recent=mode == 'recent')
+                    if detached is not None:
+                        view, saved_complete, observation, evidence = detached
+                        saved_revision = candidate['_historyRevision']
+                        expected = candidate
+                        # 게시하지 않은 조회도 확장으로 더 앞선 기록을 얻지 못하면 멈춘다.
+                        first = next(iter(view['turns']), {})
+                        messages = first.get('messages', ())
+                        floor = (first.get('id'), first.get('itemsComplete'), len(messages),
+                                 messages[0].get('id') if messages else None)
+                        unchanged = unchanged or detached_floor == floor
+                        detached_floor = floor
+                if adopted or detached is not None:
+                    partial_head = bool(view['turns'] and view['turns'][0].get('itemsComplete') is False)
+                    if ((view.get('historyComplete') and not partial_head) or unavailable or unchanged and expanding
+                            or (mode == 'recent' and (expected or {}).get('savedHistoryPartial'))):
                         break
-                else:
-                    saved_limit += max(20, saved_limit)
-                item_limit += max(100, item_limit)
-                expanding = refresh = True
-        return revision
+                    if detached is not None:
+                        projection = Timeline(session.tool_image_cache)
+                    else:
+                        projection = session.sync_timeline if mode == 'recent' else session.history_timeline
+                    projection.update(view, conversation=True)
+                    projection.meta['syncPartialHead'] = partial_head
+                    if not history_sync.needs_older(projection, mode, options) or (refresh and not partial_head and saved_complete):
+                        break
+                    # 턴 전체를 읽는 원본 경로는 확장하지 않는다. 인덱스만 항목 수를 늘린다.
+                    if local_recent and expected is not None and expected.get('historyReadSource') not in ('native-index', 'native-index-retained'):
+                        break
+                    if not local_recent:
+                        saved_limit += max(20, saved_limit)
+                    item_limit += max(100, item_limit)
+                    expanding = refresh = True
+                    continue
+            # 다른 조회가 먼저 저장본을 갱신했다. 잘린 창을 끝으로 보고하거나
+            # 읽지 않은 revision을 알리는 대신, 제한적으로 다시 읽는다.
+            races += 1
+            if races == 3:
+                raise history_sync.SyncCursorChanged('The saved history changed while reading this page')
+            if mode == 'recent':
+                try:
+                    revision = self.store.history_revision(session.id)
+                except (OSError, RemoteUnavailable, StoreUnavailable):
+                    unavailable = True
+            # 최신 개정판이 이미 게시됐다면 같은 원본을 또 열 필요가 없다.
+            refresh, expanding = mode != 'recent', False
+        if refresh or mode != 'recent' or evidence is not None:
+            revision = saved_revision
+        return revision, view, observation, evidence
 
     def _sync_queue_snapshot(self, thread_id, provider):
         with self.submit_lock:
@@ -5414,28 +5541,30 @@ class Bridge:
                                                          options, recent_process=True)
                     except history_sync.SyncCursorChanged:
                         pass
-        if sync_mode:
-            # Watch never constructs a projection; recent needs no lock held
-            # during a different reader's older-range disk or SSH request.
-            source_lock = nullcontext()
-            if sync_mode == 'recent' and self.local:
-                source_lock = session.sync_recent_history_lock
-            elif sync_mode not in ('watch', 'recent'):
-                source_lock = session.sync_history_lock
-            with source_lock:
-                sync_revision = self._sync_history_source(session, sync_mode, options)
-            if sync_mode == 'watch':
-                self._refresh_async(session)
-                self._refresh_session_goal(session)
-                observation = session.watch_state()
-                queue_meta = self._sync_queue_snapshot(thread_id, observation[0])
-                version = self._sync_source_version(thread_id, observation, sync_revision, queue_meta)
-                return {'version': version, 'notModified': version == options.get('ifVersion')}
-        else:
-            sync_revision = None
-        source_ready = time.monotonic() if recent_started is not None else None
+        if sync_mode == 'watch':
+            sync_revision, _, _, _ = self._sync_history_source(session, sync_mode, options)
+            self._refresh_async(session)
+            self._refresh_session_goal(session)
+            observation = session.watch_state()
+            queue_meta = self._sync_queue_snapshot(thread_id, observation[0])
+            version = self._sync_source_version(thread_id, observation, sync_revision, queue_meta)
+            return {'version': version, 'notModified': version == options.get('ifVersion')}
+
         goal_available = self._refresh_session_goal(session)
-        result = self._timeline_projection(session, thread_id, mode, sync_mode, sync_revision, goal_available, options)
+        source_lock = nullcontext()
+        if sync_mode == 'recent' and self.local:
+            source_lock = session.sync_recent_history_lock
+        elif sync_mode and sync_mode != 'recent':
+            source_lock = session.sync_history_lock
+        # 같은 화면 인덱스에 늦게 끝난 요청이 이전 스냅샷을 덮지 않게 한다.
+        # 최신과 과거 조회는 서로의 디스크·SSH 읽기가 끝날 때까지 기다리지 않는다.
+        with source_lock:
+            sync_revision, sync_view, observation, history_evidence = (self._sync_history_source(session, sync_mode, options)
+                                                                        if sync_mode else (None, None, None, None))
+            source_ready = time.monotonic() if recent_started is not None else None
+            result = self._timeline_projection(session, thread_id, mode, sync_mode, sync_revision, goal_available, options,
+                                               sync_view=sync_view, observation=observation,
+                                               history_evidence=history_evidence)
         if recent_started is not None:
             finished = time.monotonic()
             if finished - recent_started >= 1:
@@ -5445,7 +5574,7 @@ class Bridge:
         return result
 
     def _timeline_projection(self, session, thread_id, mode, sync_mode, sync_revision, goal_available, options,
-                             *, recent_process=False):
+                             *, recent_process=False, sync_view=None, observation=None, history_evidence=None):
         conversation = options.get('projection') == 'conversation' or mode == 'process' or bool(sync_mode)
         use_recent = sync_mode == 'recent' or recent_process
         if mode == 'detail':
@@ -5466,21 +5595,36 @@ class Bridge:
                 session.set_history(saved)
         index_lock = session.recent_lock if use_recent else session.timeline_lock
         with index_lock:
+            stale_source = False
+            if history_evidence is not None:
+                try:
+                    current_revision = self.store.history_revision(thread_id)
+                except (OSError, RemoteUnavailable, StoreUnavailable):
+                    current_revision = None
+                if not _same_rollout_history(sync_revision, current_revision):
+                    raise history_sync.SyncCursorChanged('The saved history changed while reading this page')
+                stale_source = sync_revision != current_revision
             with session.condition:
                 session.access = self._access(session.origin, session)
                 connected = session.connected
                 permission_mode = linux_permissions.current_mode(session.state) if connected else None
             session.last_timeline_sync = bool(sync_mode)
-            projection = session.sync_timeline if use_recent else session.history_timeline if sync_mode else session.timeline
-            observation = session.watch_state() if sync_mode == 'recent' else None
-            display = session.recent_view() if use_recent else session.timeline_view(conversation, sync_history=bool(sync_mode))
+            if history_evidence is not None:
+                projection = Timeline(session.tool_image_cache)
+            else:
+                projection = session.sync_timeline if use_recent else session.history_timeline if sync_mode else session.timeline
+            if sync_view is not None:
+                display = sync_view
+            else:
+                display = session.recent_view() if use_recent else session.timeline_view(conversation, sync_history=bool(sync_mode))
             authoritative_view = self._overlay_native_goal(session, thread_id, display)
             authoritative_view['access'] = dict(session.access)
             projection.update(authoritative_view, limit=None if sync_mode else session.timeline_limit, conversation=conversation)
             if sync_mode:
                 projection.meta['syncPartialHead'] = bool(authoritative_view.get('turns') and
                     authoritative_view['turns'][0].get('itemsComplete') is False)
-                projection.meta['syncSourceComplete'] = bool(authoritative_view.get('historyComplete')
+                projection.meta['syncStaleSource'] = stale_source
+                projection.meta['syncSourceComplete'] = bool(not stale_source and authoritative_view.get('historyComplete')
                     and not authoritative_view.get('loadingHistory')
                     and all(turn.get('itemsComplete', True) for turn in authoritative_view['turns']))
                 if not recent_process:
@@ -5494,12 +5638,35 @@ class Bridge:
             if mode == 'process':
                 return {**projection.process(**options), 'files': []}
             if sync_mode:
+                if stale_source and sync_mode in ('older', 'range'):
+                    anchors = ('before',) if sync_mode == 'older' else ('start', 'end')
+                    if any(options.get(anchor) not in projection.conversation_positions for anchor in anchors):
+                        # 추가된 접두 바깥에 있는 커서는 오래된 원본으로 실종을 판정할 수 없다.
+                        raise history_sync.SyncCursorChanged('The saved history changed while reading this page')
                 if recent_process and history_sync.needs_older(projection, 'process', options):
                     raise history_sync.SyncCursorChanged('The latest process needs its full history')
                 queue_meta = self._sync_queue_snapshot(thread_id, observation[0]) if observation else None
                 result = history_sync.read(projection, sync_mode, queue_meta=queue_meta, **options)
                 if observation:
                     result['sourceVersion'] = self._sync_source_version(thread_id, observation, sync_revision, queue_meta)
+                if history_evidence is not None:
+                    sequence, images = history_evidence
+                    if sync_mode == 'body' and result.get('attachments'):
+                        # 뒤늦게 해석한 상세 원본도 실제로 반환한 사진의 증거가 된다.
+                        images = {**images, **{attachment['desktopId']: attachment
+                                              for attachment in projection.detail_image_evidence.get(result['key'], ())}}
+                    visible_images = {attachment['desktopId']: images[attachment['desktopId']]
+                                      for row in (*result.get('rows', ()), result)
+                                      for attachment in row.get('attachments', ())
+                                      if attachment.get('desktopId') in images}
+                    # 임시 원본 전체를 사진 접근 목록으로 게시하지 않는다. 응답에서
+                    # 참조한 증거만 그대로인 세션의 현재 확인 범위에 넣는다.
+                    with session.condition:
+                        if visible_images and session.sequence == sequence:
+                            if session.tool_images_sequence != sequence:
+                                session.tool_images = {}
+                            session.tool_images.update(visible_images)
+                            session.tool_images_sequence = sequence
                 if sync_mode == 'body' and result.get('notModified'):
                     return result
             detail = mode == 'detail' or sync_mode == 'body'

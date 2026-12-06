@@ -204,7 +204,7 @@ def page(timeline, mode, *, known=None, ifVersion=None, omitTurn=(), indexOnly=F
         if row.get('processCursor'):
             turn['processes'].append({key: row[key] for key in ('key', 'version', 'processCursor', 'order', 'title')})
     coverage = {'start': selected[0]['key'] if selected else None, 'end': selected[-1]['key'] if selected else None,
-                'complete': complete and mode == 'range'}
+                'complete': complete and mode == 'range' and not timeline.meta.get('syncStaleSource')}
     # An ordinary recent or older page cannot prove absence. For an exact
     # matched range the caller's known keys are the previously observed members.
     # A collapsed conversation projection omits process children that remain
