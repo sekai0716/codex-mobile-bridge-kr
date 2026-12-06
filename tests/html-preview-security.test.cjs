@@ -10,9 +10,10 @@ const root = path.resolve(__dirname, '..');
 test('HTML preview sends bounded text only to its opaque shell after a matching ready message', () => {
   const listeners = new Map();
   const sent = [];
+  let deadlines=0;
   const document = {createElement(tag) {
     const node = {tag, children: [], attrs: {}, setAttribute(key, value) {this.attrs[key] = value;},
-      append(child) {this.children.push(child);}, remove() {this.removed = true;}};
+      append(child) {this.children.push(child);child.parentNode=this;}, remove() {this.removed = true;}};
     if (tag === 'iframe') node.contentWindow = {postMessage: (...args) => sent.push(args)};
     return node;
   }};
@@ -20,9 +21,11 @@ test('HTML preview sends bounded text only to its opaque shell after a matching 
     addEventListener(name, callback) {listeners.set(name, callback);},
     removeEventListener(name, callback) {if (listeners.get(name) === callback) listeners.delete(name);}};
   const context = vm.createContext({document, window, TextEncoder, module: {exports: {}},
-    setTimeout: callback => callback, clearTimeout() {}});
+    setTimeout: callback => {deadlines++;return callback;}, clearTimeout() {}});
   vm.runInContext(fs.readFileSync(path.join(root, 'web/features/workspace/html-preview.js'), 'utf8'), context);
   const preview = context.module.exports.create({text: 'x'.repeat(512 * 1024)});
+  assert.equal(deadlines,0,'a detached preview does not start its handshake deadline');
+  preview.setVisible(true);assert.equal(deadlines,1);
   const frame = preview.element.children[0];
   assert.equal(frame.attrs.sandbox, 'allow-scripts');
   assert.equal(frame.src, window.BridgeRelayBase + '/html-preview-shell');
@@ -83,7 +86,7 @@ test('fullscreen Escape accepts only the ready opaque preview and never resends 
   const listeners = new Map(), sent = [];
   let exits = 0;
   const document = {createElement(tag) {
-    const node = {children:[],setAttribute(){},append(child){this.children.push(child);},remove(){}};
+    const node = {children:[],setAttribute(){},append(child){this.children.push(child);child.parentNode=this;},remove(){}};
     if(tag==='iframe')node.contentWindow={postMessage:value=>sent.push(value)};
     return node;
   }};
@@ -91,6 +94,7 @@ test('fullscreen Escape accepts only the ready opaque preview and never resends 
   const context=vm.createContext({document,window,TextEncoder,module:{exports:{}},setTimeout:()=>1,clearTimeout(){}});
   vm.runInContext(fs.readFileSync(path.join(root,'web/features/workspace/html-preview.js'),'utf8'),context);
   const preview=context.module.exports.create({text:'<button>OK</button>',onEscape:()=>exits++});
+  preview.setVisible(true);
   const frame=preview.element.children[0], receive=listeners.get('message');
   const send=(type,source=frame.contentWindow,origin='null')=>receive({source,origin,data:{type,instance:'a'.repeat(32)}});
   send('bridge-html-preview-escape'); assert.equal(exits,0);

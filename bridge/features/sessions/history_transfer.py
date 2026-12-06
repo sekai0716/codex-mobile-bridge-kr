@@ -383,7 +383,7 @@ def _body_parts(timeline, row):
 
 
 def _sync_read(target, session, mode, **options):
-    scan = None
+    scan, seen = None, set()
     while True:
         page = target.history_sync(session['client'], session['sessionId'], mode,
                                    {**options, **({'scan': scan} if scan else {})})
@@ -392,8 +392,9 @@ def _sync_read(target, session, mode, **options):
         if not page.get('pending'):
             return page
         next_scan = page.get('scan')
-        if not next_scan or next_scan == scan:
+        if not isinstance(next_scan, str) or not next_scan or next_scan in seen:
             raise ValueError('聊天历史读取未继续推进')
+        seen.add(next_scan)
         scan = next_scan
 
 
@@ -410,7 +411,7 @@ def _desktop_rows(target, session, newest, uploads):
             group = row.get('processCursor')
             if not group:
                 continue
-            after = None
+            after, seen_process = None, set()
             while True:
                 process = _sync_read(target, session, 'process', key=group, limit=100, transfer=True,
                                      **({'after': after} if after else {}))
@@ -420,8 +421,9 @@ def _desktop_rows(target, session, newest, uploads):
                 new_after = process.get('next')
                 if not new_after:
                     break
-                if new_after == after:
+                if not isinstance(new_after, str) or new_after in seen_process:
                     raise ValueError('过程历史读取未继续推进')
+                seen_process.add(new_after)
                 after = new_after
         if not page.get('hasMore'):
             if page.get('transferSourceComplete') is False:

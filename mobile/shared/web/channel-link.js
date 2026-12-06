@@ -12,6 +12,9 @@
   function headers(input) {return [...new Headers(input)].filter(([name])=>kept.has(name));}
   function api(input) {try {return apiPath(typeof input==='string'||input instanceof URL?String(input):input.url);} catch {return null;}}
   function signalError(){return new DOMException('Channel changed','AbortError');}
+  function unconfirmedWrite(){
+    return Object.assign(new Error('Gateway did not confirm the request'),{name:'AbortError',code:'bridge_route_write_unconfirmed'});
+  }
   let current=null, preview=null, target=location.origin, seq=0, down=false, failures=0, cycle=0, verifying=0, lastRace=0, backoff=3000, timer=0;
   const reads=new Set(), requests=new Map(), peers=new Set();
   const native = action => window.prompt('codexbridge-channels:__BRIDGE_CLIPBOARD_TOKEN__',action);
@@ -52,23 +55,41 @@
   }
   function finish(id,error){
     const call=requests.get(id);if(!call)return;
-    requests.delete(id);call.signal?.removeEventListener('abort',call.abort);call.peer.pending--;
+    requests.delete(id);clearTimeout(call.timer);call.signal?.removeEventListener('abort',call.abort);call.peer.pending--;
     if(error){call.reject(error);try{call.stream?.error(error);}catch{}}
     reap(call.peer);
   }
+  function cancelCall(id,error){
+    const call=requests.get(id);if(!call)return;
+    try{call.peer.port.postMessage({type:'abort',id});}catch{}
+    finish(id,error);
+  }
+  function waitForPeer(id,call,delay){
+    clearTimeout(call.timer);
+    const remaining=call.retireAt===undefined?delay:Math.min(delay,Math.max(0,call.retireAt-performance.now()));
+    call.timer=setTimeout(()=>cancelCall(id,call.method==='POST'?unconfirmedWrite():new TypeError('Gateway response timed out')),remaining);
+  }
   function receive(event){
     const m=event.data||{},call=requests.get(m.id);if(!call || call.peer.port!==event.target)return;
-    if(m.type==='error'){finish(m.id,new TypeError('Gateway connection failed'));return;}
+    if(m.type==='error'){finish(m.id,call.method==='POST'?unconfirmedWrite():new TypeError('Gateway connection failed'));return;}
     if(m.type==='head'){
+      if(call.retireAt===undefined)clearTimeout(call.timer);
       if(call.peer===current && m.status>=200 && m.status<300)traffic(call.path,call.started);
       const stream=m.body?new ReadableStream({
         start(controller){call.stream=controller;},
-        pull(){call.peer.port.postMessage({type:'pull',id:m.id});},
+        pull(){
+          waitForPeer(m.id,call,30000);
+          try{call.peer.port.postMessage({type:'pull',id:m.id});}
+          catch(error){finish(m.id,call.method==='POST'?unconfirmedWrite():error);}
+        },
         cancel(){call.abort();}
       }):null;
       call.resolve(new Response(stream,{status:m.status,headers:m.headers}));
       if(!m.body)finish(m.id);
-    }else if(m.type==='data')call.stream?.enqueue(new Uint8Array(m.bytes));
+    }else if(m.type==='data'){
+      if(call.retireAt===undefined)clearTimeout(call.timer);
+      call.stream?.enqueue(new Uint8Array(m.bytes));
+    }
     else if(m.type==='end'){call.stream?.close();finish(m.id);}
   }
   async function routed(input, options){
@@ -87,9 +108,15 @@
     const peer=current,id=++seq,body=method==='POST'?await req.arrayBuffer():null;
     if(req.signal.aborted || peer!==current)throw signalError();
     return new Promise((resolve,reject)=>{
-      const abort=()=>{peer.port.postMessage({type:'abort',id});finish(id,signalError());};
-      requests.set(id,{resolve,reject,abort,peer,method,path,started,signal:req.signal});peer.pending++;
+      const abort=()=>cancelCall(id,method==='POST'?unconfirmedWrite():signalError());
+      const call={resolve,reject,abort,peer,method,path,started,signal:req.signal};
+      requests.set(id,call);peer.pending++;
       req.signal.addEventListener('abort',abort,{once:true});
+      // The browser doesn't expose upload progress here. Don't put a chat
+      // operation's header deadline on a large streamed upload.
+      if(method!=='POST'||!body.byteLength||req.headers.get('content-type')?.startsWith('application/json')){
+        waitForPeer(id,call,45000);
+      }
       try{peer.port.postMessage({type:'fetch',id,path,method,headers:headers(req.headers),body},body?[body]:[]);}
       catch(e){finish(id,e);}
     });
@@ -176,7 +203,13 @@
         detach();const prev=current;current=peer.port?peer:null;preview=null;target=next;
         ++cycle;verifying=0;clearTimeout(timer);failures=0;backoff=3000;lastRace=0;lastTraffic=-Infinity;lastProof=performance.now();nextLanCheck=0;
         for(const a of reads)a.abort();
-        for(const c of [...requests.values()])if(c.peer===prev && c.method!=='POST')c.abort();
+        for(const [id,call] of requests)if(call.peer===prev){
+          if(call.method==='POST'){
+            // Let an old route's pending reply arrive, without replaying the write.
+            call.retireAt=performance.now()+2000;
+            waitForPeer(id,call,2000);
+          }else call.abort();
+        }
         reap(prev);if(!current)reap(peer);state(false);
         window.dispatchEvent(new Event('bridge-channel-changed'));
       };

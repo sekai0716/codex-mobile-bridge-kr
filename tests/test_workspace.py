@@ -6,11 +6,14 @@ import json
 import os
 from pathlib import Path
 import tempfile
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 from bridge.features.workspace.workspace import Workspace, operate, MAX_TRANSFER, MAX_PREVIEW, display_absolute_path
+from bridge.features.workspace import workspace as workspace_module
 from bridge.app.service import Bridge
 from bridge.clients.codex.remote import RemoteStore
 import test_bridge as support
@@ -23,6 +26,57 @@ class WorkspaceTests(unittest.TestCase):
         self.work = Workspace(self.root)
         (self.root / 'folder').mkdir(); (self.root / 'hello.txt').write_bytes('안녕하세요\nworkspace🙂'.encode('utf-8'))
         (self.root / '.hidden').write_text('hidden')
+
+    def test_prepared_range_wait_does_not_hold_unrelated_archive_cache(self):
+        active, release, range_waiting = threading.Event(), threading.Event(), threading.Event()
+
+        @contextlib.contextmanager
+        def snapshot():
+            with io.BytesIO(b'archive') as stream:
+                yield {'name': 'fixture.zip', 'size': 7, 'etag': '"fixture"'}, stream
+
+        def read(key, *, primary=False, resume=False):
+            with workspace_module._cached_transfer(key, snapshot, 'bytes=1-' if resume else '',
+                                                   '"fixture"' if resume else '') as (_, stream):
+                if primary:
+                    active.set()
+                    if not release.wait(4):
+                        raise TimeoutError('original snapshot was not released')
+                return stream.read()
+
+        class ObserveLock:
+            def __init__(self, lock):
+                self.lock = lock
+
+            def __enter__(self):
+                self.acquire()
+
+            def __exit__(self, *exc):
+                self.release()
+
+            def acquire(self):
+                range_waiting.set()
+                self.lock.acquire()
+
+            def release(self):
+                self.lock.release()
+
+        with (patch.object(workspace_module, '_ARCHIVES', {}), patch.object(threading, 'Timer'),
+              ThreadPoolExecutor(3) as pool):
+            first = pool.submit(read, 'first', primary=True)
+            try:
+                self.assertTrue(active.wait(2))
+                entry = workspace_module._ARCHIVES['first']
+                entry['lock'] = ObserveLock(entry['lock'])
+                resumed = pool.submit(read, 'first', resume=True)
+                self.assertTrue(range_waiting.wait(2))
+                self.assertEqual(pool.submit(read, 'another').result(2), b'archive')
+                self.assertFalse(resumed.done())
+            finally:
+                release.set()
+            self.assertEqual(first.result(2), b'archive')
+            self.assertEqual(resumed.result(2), b'rchive')
+            workspace_module._expire_archives(True)
 
     def test_references_resolve_metadata_without_copying_and_reject_changed_roots(self):
         refs = [{'path': path, 'absolutePath': self.work.info(path)['absolutePath']} for path in ['hello.txt', 'folder']]

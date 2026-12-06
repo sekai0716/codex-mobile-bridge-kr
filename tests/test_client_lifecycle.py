@@ -386,7 +386,7 @@ class ClientLifecycleTests(unittest.TestCase):
         self.manager.workspace_roots[('claude', 'one')] = str(self.root)
         import uuid
         thread = str(uuid.uuid5(uuid.NAMESPACE_URL, 'claude:one'))
-        self.manager.terminals = SimpleNamespace(lock=threading.RLock(),
+        self.manager.terminals = SimpleNamespace(startup_lock=threading.Lock(), lock=threading.RLock(),
             sessions={('local', thread, 'term'): process}, jobs={}, close=Mock())
         self.claude.status.return_value = {'connected': False}
         self.dsh.call.side_effect = BridgeUnavailable('disconnected')

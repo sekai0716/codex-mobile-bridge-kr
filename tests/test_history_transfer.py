@@ -15,7 +15,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import test_bridge
-from bridge.features.sessions.history_transfer import CHUNK_BYTES, HistorySources, HistoryTransfer, _rollout_record_reader
+from bridge.features.sessions.history_transfer import CHUNK_BYTES, HistorySources, HistoryTransfer, _rollout_record_reader, _sync_read
 from bridge.features.sessions.store import SessionStore
 from bridge.features.workspace.uploads import Uploads
 from relay.protocol import download_headers, validate
@@ -53,6 +53,13 @@ class RolloutRecordReaderTests(unittest.TestCase):
 
 
 class HistoryTransferTests(unittest.TestCase):
+    def test_oscillating_history_scan_fails_before_repeating_requests(self):
+        target = SimpleNamespace(history_sync=Mock(side_effect=[
+            {'pending': True, 'scan': 'a'}, {'pending': True, 'scan': 'b'}, {'pending': True, 'scan': 'a'}]))
+        with self.assertRaisesRegex(ValueError, '未继续推进'):
+            _sync_read(target, {'client': 'claude', 'sessionId': 'fixture'}, 'process')
+        self.assertEqual([call.args[3].get('scan') for call in target.history_sync.call_args_list], [None, 'a', 'b'])
+
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(dir=TEMP)
         self.addCleanup(temporary.cleanup)

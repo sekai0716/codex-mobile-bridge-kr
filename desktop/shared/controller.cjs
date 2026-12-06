@@ -60,7 +60,7 @@ function createSnapshotWorker({launch=spawn,timeout=25000}={}){
 
 // Separate from snapshots: serialize private mutations and keep login state
 // alive across requests. The worker hands ownership to the public gateway.
-function createManagementWorker({launch=spawn,timeout=150000}={}){
+function createManagementWorker({launch=spawn,timeout=150000,queueTimeout=30000}={}){
   let owner,pending,queue=Promise.resolve(),generation=0;
   function finish(error,result){
     const request=pending;if(!request)return;
@@ -115,21 +115,34 @@ function createManagementWorker({launch=spawn,timeout=150000}={}){
     return owner;
   }
   function call(options,action,payload){
+    const blocked=()=>Error('이전 로컬 작업의 결과를 기다리는 중입니다. 다시 시도하세요.');
+    if(pending?.timedOut)return Promise.reject(blocked());
     const epoch=generation;
     let resolve,reject;const result=new Promise((yes,no)=>{resolve=yes;reject=no;});
+    let expired=false;
+    const deadline=performance.now()+queueTimeout;
+    const expire=()=>{expired=true;reject(blocked());};
+    // A caller whose queue wait expired must never run later behind a stalled write.
+    const wait=setTimeout(expire,queueTimeout);
     const dispatch=queue.then(async()=>{
+      if(expired)return;
+      if(performance.now()>=deadline){expire();return;}
       const current=await ensure(options,epoch);
+      if(expired)return;
       if(epoch!==generation)throw Error('현지 관리가 종료되었습니다.');
+      if(performance.now()>=deadline){expire();return;}
+      clearTimeout(wait);
       await new Promise(done=>{
         pending={resolve,reject,done,timer:setTimeout(()=>{
           // Tell the caller its outcome is unknown, but keep the internal queue
           // occupied until the original response or worker exit. Never replay.
+          pending.timedOut=true;
           reject(Error('로컬 작업 시간이 초과되었습니다. 결과를 확인하려면 상태를 새로고침하세요.'));
         },timeout)};
         try{current.child.stdin.write(JSON.stringify({action,payload})+'\n');}
         catch(error){clearTimeout(pending.timer);reject(error);retire(current);}
       });
-    }).catch(reject);
+    }).catch(reject).finally(()=>clearTimeout(wait));
     queue=dispatch.catch(()=>{});
     return result;
   }

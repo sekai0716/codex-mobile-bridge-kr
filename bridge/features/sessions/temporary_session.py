@@ -70,7 +70,8 @@ class TemporarySession:
                 return {**timeline.process(**options), 'files': []}
             if sync_mode:
                 timeline.meta['syncSourceComplete'] = True
-                result = history_sync.read(timeline, sync_mode, **options)
+                queue = {key: view[key] for key in ('draftAccountIdentity', 'submissions')}
+                result = history_sync.read(timeline, sync_mode, queue_meta=queue, **options)
                 if sync_mode in ('watch', 'process') or result.get('notModified') and sync_mode == 'body':
                     return result
             else:

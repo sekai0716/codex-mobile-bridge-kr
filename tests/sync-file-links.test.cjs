@@ -2,7 +2,7 @@ const test=require('node:test'),assert=require('node:assert/strict');
 const fs=require('node:fs'),vm=require('node:vm');
 
 async function fixture(){
- const stored=new Map(),context=vm.createContext({window:{addEventListener(){},removeEventListener(){},dispatchEvent(){}},
+ const stored=new Map(),context=vm.createContext({window:{addEventListener(){},removeEventListener(){},dispatchEvent(){}},document:{addEventListener(){}},
    sessionStorage:{getItem:key=>stored.get(key)||null,setItem:(key,value)=>stored.set(key,value),removeItem:key=>stored.delete(key)},
    setTimeout,clearTimeout,AbortController,CustomEvent:class{constructor(type,options){this.type=type;this.detail=options?.detail;}},URLSearchParams,TextEncoder,crypto:require('node:crypto').webcrypto,BridgeI18n:{t:value=>value}});
  for(const file of ['sync-cache.js','sync-transport.js'])vm.runInContext(fs.readFileSync('web/features/chat/'+file,'utf8'),context);
@@ -13,7 +13,7 @@ async function fixture(){
  const files=[{id:'file',reference:'/audit/report.md',references:[],scope:'host',path:'/audit/report.md'}];
  const page={version:'page',rows:[row],index:[row],files,meta:{},turns:[]};
  await cache.write(scope,'recent',{},page);
- return {window:context.window,cache,scope,row,files,page,read:context.window.BridgeChatSync.read};
+ return {context,window:context.window,cache,scope,row,files,page,read:context.window.BridgeChatSync.read};
 }
 
 test('Codex history cache preserves saved titles that match the unnamed-chat translation key',async()=>{
@@ -342,7 +342,10 @@ test('initial selected-chat cancellation aborts the actual request signal',async
  assert.equal(initial.valid(),false);
 });
 
-for(const [mode,deadline] of [['watch',15000],['recent',30000]]){
+for(const mode of ['watch','recent','older','range','process','body','fileDiff']){
+ const deadline=mode==='watch'?15000:30000;
+ const action=mode==='fileDiff'?'body':mode;
+ const params=mode==='watch'?{waitMs:8000}:mode==='fileDiff'?{key:'answer',file:0,offset:0,version:'content'}:mode==='body'?{key:'answer',offset:0,version:'content'}:{};
  test(`a stalled ${mode} read times out and a late reply cannot update the cache`,async t=>{
   t.mock.timers.enable({apis:['setTimeout']});
   const f=await fixture();
@@ -353,9 +356,9 @@ for(const [mode,deadline] of [['watch',15000],['recent',30000]]){
   const target={scope:f.scope,url:'/sync',request:(_url,_body,requestSignal)=>new Promise(resolve=>{
    signal=requestSignal;finish=resolve;
   })};
-  const params=mode==='watch'?{waitMs:8000}:{};
-  const pending=f.read(target,mode,params,'live',()=>true);
+  const pending=f.read(target,action,params,'live',()=>true);
   const rejected=assert.rejects(pending,{code:'sync_read_timeout'});
+  await new Promise(setImmediate);
 
   t.mock.timers.tick(deadline-1);
   assert.equal(signal.aborted,false);
@@ -372,12 +375,13 @@ for(const [mode,deadline] of [['watch',15000],['recent',30000]]){
  test(`a successful ${mode} read clears its deadline`,async t=>{
   t.mock.timers.enable({apis:['setTimeout']});
   const f=await fixture();
-  const result=mode==='watch'?{version:'page',notModified:true,waitSupported:true}:f.page;
+  const result=mode==='watch'?{version:'page',notModified:true,waitSupported:true}:action==='body'?{...params,text:'Full body',next:null,files:[]}:f.page;
   let signal,finish;
   const target={scope:f.scope,url:'/sync',request:(_url,_body,requestSignal)=>new Promise(resolve=>{
    signal=requestSignal;finish=resolve;
   })};
-  const pending=f.read(target,mode,{},'live',()=>true);
+  const pending=f.read(target,action,params,'live',()=>true);
+  await new Promise(setImmediate);
   t.mock.timers.tick(deadline-1);
   finish(result);
   assert.equal((await pending).version,result.version);
@@ -385,6 +389,50 @@ for(const [mode,deadline] of [['watch',15000],['recent',30000]]){
   assert.equal(signal.aborted,false);
  });
 }
+
+test('an advancing process scan keeps its deadline until its last page',async t=>{
+ t.mock.timers.enable({apis:['setTimeout']});
+ const f=await fixture(),scans=[];
+ const target={url:'/sync',request:(url,_body,signal)=>{
+  scans.push(new URL(url,'http://fixture').searchParams.get('scan'));
+  return new Promise(resolve=>setTimeout(()=>{
+   assert.equal(signal.aborted,false);
+   resolve(scans.length===3?f.page:{pending:true,scan:'scan-'+scans.length});
+  },12000));
+ }};
+ const pending=f.read(target,'process',{key:'process'},'manual',()=>true);
+ for(let step=0;step<3;step++){
+  t.mock.timers.tick(12000);
+  await new Promise(resolve=>setImmediate(resolve));
+ }
+ assert.equal(await pending,f.page);
+ assert.deepEqual(scans,[null,'scan-1','scan-2']);
+});
+
+test('a stalled mobile prefetch lets the next queued chat run without blocking foreground reads',async t=>{
+ t.mock.timers.enable({apis:['setTimeout']});
+ const f=await fixture(),calls=[];
+ f.window.CodexBridgeNativeOffline={};
+ f.cache.known=async()=>undefined;f.cache.write=async()=>{};
+ vm.runInContext(fs.readFileSync('web/features/chat/session-transfer.js','utf8'),f.context);
+ const prefetch=f.window.BridgeSyncPrefetch;
+ await prefetch.network({allowPrefetch:true});
+ let stalled;
+ const targets=['slow','next'].map(id=>({scope:f.cache.scope('claude','local',id),url:'/sync',request:(_url,_body,signal)=>{
+  calls.push(id);
+  if(id==='slow'&&!stalled){stalled=signal;return new Promise(()=>{});}
+  return Promise.resolve(f.page);
+ }}));
+ prefetch.list('claude',targets,target=>target);
+ await new Promise(setImmediate);
+ assert.deepEqual(calls,['slow']);
+ assert.equal(stalled.aborted,false);
+ const foreground=await f.read({url:'/sync',request:async()=>f.page},'recent',{},'manual',()=>true);
+ assert.equal(foreground,f.page);
+ t.mock.timers.tick(30000);await new Promise(setImmediate);
+ assert.equal(stalled.aborted,true);
+ assert.deepEqual(calls,['slow','next','slow']);
+});
 
 test('canceling a live read releases it before a stalled target settles',async t=>{
  t.mock.timers.enable({apis:['setTimeout']});

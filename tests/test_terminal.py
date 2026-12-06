@@ -5,9 +5,12 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import uuid
+from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from bridge.features.terminals.manager import CommandJob, RemoteCommandJob, TerminalManager, TerminalSessionMissing, MAX_OUTPUT
@@ -22,6 +25,37 @@ class TerminalTests(unittest.TestCase):
     def test_missing_session_has_typed_error(self):
         with self.assertRaises(TerminalSessionMissing):
             self.manager.session('owner','thread',self.identifier())
+
+    def test_slow_terminal_start_keeps_existing_reads_available(self):
+        existing_id, opening_id = self.identifier(), self.identifier()
+        entered, release = threading.Event(), threading.Event()
+        created = []
+        done = threading.Event()
+        terminal = SimpleNamespace(done=done, read=lambda: {'running': True}, stop=lambda *_: done.set())
+
+        def slow_factory(*args):
+            created.append(args)
+            entered.set()
+            if not release.wait(4):
+                raise TimeoutError('terminal startup was not released')
+            return terminal
+
+        self.manager.open_session('owner', 'other', existing_id, self.root, 80, 24,
+                                  session_factory=lambda *args: terminal)
+        open_slow = lambda: self.manager.open_session('owner', 'thread', opening_id, self.root, 80, 24,
+                                                      session_factory=slow_factory)
+        with ThreadPoolExecutor(3) as pool:
+            opening = pool.submit(open_slow)
+            try:
+                self.assertTrue(entered.wait(2))
+                self.assertIs(pool.submit(self.manager.session, 'owner', 'other', existing_id).result(2), terminal)
+                self.assertRaises(TerminalSessionMissing, self.manager.session, 'another', 'thread', opening_id)
+                retry = pool.submit(open_slow)
+                self.assertFalse(retry.done())
+            finally:
+                release.set()
+            self.assertEqual(opening.result(2), retry.result(2))
+        self.assertEqual(len(created), 1)
     def python_command(self, source):
         script = self.root / (self.identifier() + '.py')
         script.write_text(source, encoding='utf-8')

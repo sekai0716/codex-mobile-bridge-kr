@@ -53,6 +53,21 @@ test('bounded requests reconstruct exact bytes and carry the validator', async (
     assert.equal(request.credentials, 'same-origin'); assert.equal(request.redirect, 'error');
   }
 });
+test('an idle response body releases the download and preserves the verified resume offset', async () => {
+  const bytes=payload.slice(0,10), resumed=source(bytes);
+  let requests=0, firstSignal;
+  const task=new Task({idleTimeout:25,fetcher:async(url,request)=>{
+    if(requests++)return resumed.fetcher(url,request);
+    firstSignal=request.signal;
+    const stream=new ReadableStream({start(controller){controller.enqueue(bytes.slice(0,4));}});
+    return new Response(stream,{status:206,headers:{ETag:tag,'Content-Range':'bytes 0-9/10'}});
+  }});
+  await task.start('/file','fixture');
+  assert.equal(task.status,'error');assert.equal(task.bytes,4);assert.equal(firstSignal.aborted,true);
+  await task.resume();
+  assert.equal(task.status,'complete');assert.equal(resumed.requests[0].first,4);
+  assert.deepEqual(new Uint8Array(await task.blob().arrayBuffer()),bytes);
+});
 test('pause aborts in-flight transfer; resume begins at retained bytes without changing final hash', async () => {
   const server = source(); let now = 0, paused = false;
   const task = new Task({...server, clock:() => now += 250, onChange:task => {

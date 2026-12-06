@@ -32,6 +32,29 @@ test.beforeEach(async ({page, context, baseURL}) => {
   });
 });
 
+test('HTML preview starts on initial mount and survives leaving the reconstructed preview',async({page})=>{
+  await page.evaluate(async()=>{
+    await BridgeFeatures.load('files');
+    const host=document.querySelector('#paged-git-fixture');
+    const session={host:'local',key:'html',files:[]};
+    const wb=Object.create(Workbench.prototype);
+    const node=(tag,cls='',text)=>{const element=document.createElement(tag);element.className=cls;if(text!==undefined)element.textContent=text;return element;};
+    Object.assign(wb,{current:session,sessions:new Map([[session.key,session]]),node,raw:element=>element,url:()=>'/fixture',
+      button(text,action){const element=node('button','',text);element.onclick=action;return element;},
+      async request(){return {kind:'text',name:'sample.html',size:45,text:'<p>HTML mount recovery fixture</p>'};},
+      select(id){const active=session.files.find(tab=>tab.id===id);host.replaceChildren(...(active?[active.body]:[]));this.showHtmlPreview(active?.html);}});
+    window.selectHtmlFixture=visible=>wb.select(visible?'file:sample.html':'chat');
+    await wb.preview(session,{name:'sample.html',path:'sample.html'});
+  });
+  const rendered=page.frameLocator('#paged-git-fixture iframe').getByText('HTML mount recovery fixture');
+  await expect(rendered).toBeVisible();
+  await page.locator('#paged-git-fixture .wb-preview-mode').nth(1).click();
+  await page.locator('#paged-git-fixture .wb-preview-mode').first().click();
+  await page.evaluate(()=>selectHtmlFixture(false));
+  await page.evaluate(()=>selectHtmlFixture(true));
+  await expect(rendered).toBeVisible();
+});
+
 test('large Git lists expand directories and paginate without staging synthetic paths',async({page})=>{
   await page.evaluate(()=>pagedGit.load());
   const root=page.locator('#paged-git-fixture');

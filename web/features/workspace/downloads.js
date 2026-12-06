@@ -41,8 +41,9 @@ const BridgeDownload = (() => {
     clear(){this.closed=true;if(this.db)this.db.close();indexedDB.deleteDatabase(this.name);}
   }
   class Task {
-    constructor({fetcher = (...args) => fetch(...args), onChange = () => {}, clock = () => performance.now()} = {}) {
+    constructor({fetcher = (...args) => fetch(...args), onChange = () => {}, clock = () => performance.now(), idleTimeout = 30000} = {}) {
       this.fetcher = fetcher; this.onChange = onChange; this.clock = clock;
+      this.idleTimeout = idleTimeout;
       this.version = 0; this.status = 'idle'; this.parts = []; this.bytes = 0; this.total = null;
     }
     emit() { this.onChange(this); }
@@ -68,6 +69,18 @@ const BridgeDownload = (() => {
       this.emit();
     }
     restart() { return this.start(this.url, this.name); }
+    async receive(signal, read) {
+      if (signal.aborted) throw signal.reason;
+      let abort, timer;
+      const stopped = new Promise((_, reject) => {
+        abort = () => reject(signal.reason);
+        signal.addEventListener('abort', abort, {once:true});
+        // Headers and each body chunk have their own idle window.
+        timer = setTimeout(() => reject(Error('다운로드가 중단되었습니다. 계속하려면 재개하세요.')), this.idleTimeout);
+      });
+      try { return await Promise.race([stopped, read()]); }
+      finally { clearTimeout(timer); signal.removeEventListener('abort', abort); }
+    }
     async resume() {
       if (this.status === 'downloading' || this.status === 'complete' || this.status === 'exported') return;
       if (this.bytes && (!this.ranged || !this.etag || this.restartRequired)) {
@@ -84,9 +97,9 @@ const BridgeDownload = (() => {
           const offset = this.bytes, end = Math.max(offset, Math.min(offset + CHUNK - 1, LIMIT - 1));
           const headers = {Range:`bytes=${offset}-${end}`};
           if (offset && this.etag) headers['If-Range'] = this.etag;
-          const response = await this.fetcher(this.url, {
+          const response = await this.receive(controller.signal, () => this.fetcher(this.url, {
             credentials:'same-origin', cache:'no-store', redirect:'error', headers, signal:controller.signal
-          });
+          }));
           if (version !== this.version) { await response.body?.cancel(); return; }
           const etag = strongTag(response.headers.get('ETag'));
           if (response.status === 416) {
@@ -128,7 +141,7 @@ const BridgeDownload = (() => {
           const reader = response.body.getReader();
           let received = 0;
           while (true) {
-            const {done, value} = await reader.read();
+            const {done, value} = await this.receive(controller.signal, () => reader.read());
             if (version !== this.version) { await reader.cancel(); return; }
             if (done) break;
             received += value.byteLength;

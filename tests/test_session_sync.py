@@ -398,6 +398,125 @@ def raw_example():
 
 
 class WslProviderSyncTests(unittest.TestCase):
+    def test_wsl_stalled_native_history_preserves_current_connection(self):
+        from bridge.features.endpoints.wsl import Session, WslEntry
+
+        session = Session(test_bridge.THREAD)
+        thread = {'thread': {'id': session.id, 'status': {'type': 'idle'}, 'canAcceptDirectInput': True}}
+        first_turn = {'id': 'first', 'items': []}
+        runtime = SimpleNamespace(request=Mock(), closed=False)
+        endpoint = SimpleNamespace(store=Mock(), runtime=lambda: runtime, generation=1, _verify_thread=Mock(),
+                                   released_cli=SimpleNamespace(contains=lambda _: False), _refresh_features=Mock())
+        endpoint.store.get.return_value = {}
+        good_pages = [thread, {'data': [first_turn], 'nextCursor': None}]
+        runtime.request.side_effect = good_pages
+        WslEntry._refresh(endpoint, session)
+        current = session.state
+        self.assertTrue(session.connected)
+        for pages in ([{'data': [], 'nextCursor': 'stalled'}],
+                      [{'data': [first_turn], 'nextCursor': 'stalled'},
+                       {'data': [{'id': 'second', 'items': []}], 'nextCursor': 'stalled'}]):
+            with self.subTest(pages=len(pages)):
+                runtime.request.reset_mock()
+                runtime.request.side_effect = [thread, *pages]
+                WslEntry._refresh(endpoint, session)
+                self.assertEqual(runtime.request.call_count, len(pages) + 1)
+                self.assertIs(session.state, current)
+                self.assertTrue(session.connected)
+                self.assertIsNotNone(session.error)
+        runtime.request.side_effect = good_pages
+        WslEntry._refresh(endpoint, session)
+        self.assertIsNone(session.error)
+        self.assertEqual([turn['turnId'] for turn in session.state['turns']], ['first'])
+        endpoint.store.history.assert_not_called()
+
+    def test_wsl_late_disconnected_history_cannot_replace_newer_read(self):
+        from bridge.features.endpoints.wsl import Session, WslEntry
+
+        session = Session(test_bridge.THREAD)
+        started, release = threading.Event(), threading.Event()
+        store = Mock()
+        store.history_revision.side_effect = [[1], [2]]
+
+        def history(sid, turn_limit):
+            if started.is_set():
+                return {'id': sid, 'turns': [], 'latestModel': 'new', '_historyRevision': [3]}
+            started.set()
+            if not release.wait(3):
+                raise TimeoutError('first saved read was not released')
+            return {'id': sid, 'turns': [], 'latestModel': 'old'}
+
+        store.history.side_effect = history
+        endpoint = SimpleNamespace(store=store)
+        with ThreadPoolExecutor(2) as pool:
+            older = pool.submit(WslEntry._sync_saved_history, endpoint, session, refresh=True)
+            try:
+                self.assertTrue(started.wait(2))
+                pool.submit(WslEntry._sync_saved_history, endpoint, session, refresh=True).result(2)
+                self.assertEqual(session.sync_source_revision, [3])
+            finally:
+                release.set()
+            older.result(2)
+        self.assertEqual(session.sync_source_revision, [3])
+        self.assertEqual(session.state['latestModel'], 'new')
+
+    def test_wsl_queue_only_edit_invalidates_watch(self):
+        from bridge.features.endpoints.wsl import Session, WslEntry
+
+        session = Session(test_bridge.THREAD)
+        session.connected = True
+        session.loading = False
+        submission = {'id': 'draft', 'text': 'before', 'version': 'v1'}
+        endpoint = SimpleNamespace(session=Mock(return_value=session), view=lambda _, **options: {
+            **session.view(process_bodies=options['process_bodies']), 'submissions': [dict(submission)]})
+        read = lambda mode, **options: WslEntry.timeline_read(endpoint, session.id, 'sync', sync_mode=mode, **options)
+        old = read('recent')
+        submission.update(text='after', version='v2')
+        changed = read('watch', ifVersion=old['sourceVersion'])
+        recent = read('recent')
+        self.assertFalse(changed['notModified'])
+        self.assertEqual(recent['sourceVersion'], changed['version'])
+        self.assertEqual(recent['meta']['submissions'][0]['text'], 'after')
+
+    def test_wsl_draft_account_ready_invalidates_watch_with_empty_queue(self):
+        from bridge.features.endpoints.wsl import Session, WslEntry
+
+        session = Session(test_bridge.THREAD)
+        session.connected = True
+        session.loading = False
+        identity = ''
+        endpoint = SimpleNamespace(session=Mock(return_value=session), view=lambda _, **options: {
+            **session.view(process_bodies=options['process_bodies']),
+            'draftAccountIdentity': identity, 'queue': [], 'submissions': []})
+        read = lambda mode, **options: WslEntry.timeline_read(endpoint, session.id, 'sync', sync_mode=mode, **options)
+        old = read('recent')
+        identity = 'verified-account'
+        changed = read('watch', ifVersion=old['sourceVersion'])
+        recent = read('recent')
+        self.assertFalse(changed['notModified'])
+        self.assertEqual(recent['sourceVersion'], changed['version'])
+        self.assertEqual(recent['meta']['draftAccountIdentity'], identity)
+
+    def test_temporary_queue_only_edit_without_precomputed_version_invalidates_watch(self):
+        from bridge.features.sessions.temporary_session import TemporarySession
+
+        submission = {'id': 'draft', 'text': 'before', 'status': 'queued', 'attachments': []}
+        chat = SimpleNamespace(id='child', parent='parent', state={'turns': []}, condition=threading.Condition(),
+                               timeline=Timeline(), sync_timeline=Timeline())
+        chat.view = lambda **options: {'sequence': 1, 'turns': [], 'status': 'active', 'connected': True,
+                                       'submissions': [dict(submission)]}
+        bridge = SimpleNamespace(host='local', host_label='PC', closed=threading.Event(),
+                                 store=SimpleNamespace(home=None))
+        endpoint = TemporarySession(bridge, chat)
+        read = lambda mode, **options: endpoint.timeline_read(chat.id, 'sync', sync_mode=mode, **options)
+        old = read('recent')
+        submission['text'] = 'after'
+        changed = read('watch', ifVersion=old['sourceVersion'])
+        recent = read('recent')
+        self.assertFalse(changed['notModified'])
+        self.assertEqual(recent['sourceVersion'], changed['version'])
+        self.assertEqual(recent['meta']['submissions'][0]['text'], 'after')
+
     def test_wsl_passive_follow_and_remote_revision_do_not_activate_a_writer(self):
         from bridge.features.endpoints.wsl import Session, WslEntry
         session = Session(test_bridge.THREAD)

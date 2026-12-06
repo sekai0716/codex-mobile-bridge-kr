@@ -63,6 +63,15 @@ test('multi-select uploads independently and switching chats preserves host-scop
  ui.panel.open('local|one');assert.equal(ui.panel.rows[0].name,'a.txt');assert.equal(ui.panel.rows[1].name,'photo.png');
  assert.equal(ui.calls[2][0],'remote|one');
 });
+test('a stalled optional thumbnail cannot block message readiness or another attachment',async()=>{
+ let finish;
+ const ui=fixture({thumbnail:()=>new Promise(resolve=>{finish=resolve;})});
+ ui.setUpload(async(_key,id,file)=>({id,name:file.name,size:file.size,image:file.name.endsWith('.png')}));
+ ui.panel.add([file('image.png'),file('continued.txt')]);await tick();
+ assert.equal(ui.calls.length,2);assert.equal(ui.panel.ready(),true);
+ ui.panel.reset();finish({mime:'image/webp',thumbWidth:6});await tick();
+ assert.equal(ui.panel.rows.length,0);
+});
 test('failed uploads block send and retry keeps the same attachment id',async()=>{
  const ui=fixture();ui.setUpload(()=>{throw Error('offline');});ui.panel.add([file('a.txt')]);await tick();
  assert.equal(ui.panel.ready(),false);assert.equal(ui.panel.rows[0].status,'failed');

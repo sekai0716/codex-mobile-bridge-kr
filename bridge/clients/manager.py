@@ -3918,7 +3918,7 @@ class DesktopSessions:
                 self._prepare_codex_runtime(descriptor, allow_cold_start=False)
             if not enabled and hasattr(self, 'terminals'):
                 identifiers = {str(uuid.uuid5(uuid.NAMESPACE_URL, p + ':' + sid)) for p, sid in self.workspace_roots if p == provider}
-                with self.terminals.lock:
+                with self.terminals.startup_lock, self.terminals.lock:
                     for collection in (self.terminals.sessions, self.terminals.jobs):
                         for (_, thread, _), process in collection.items():
                             if thread in identifiers:
@@ -4415,7 +4415,7 @@ class DesktopSessions:
                 raise ValueError('此接入有排队或待核对操作，请先在原客户端处理')
         terminals = getattr(self, 'terminals', None)
         if terminals is not None:
-            with terminals.lock:
+            with terminals.startup_lock, terminals.lock:
                 if any(not job.done.is_set() for jobs in (terminals.jobs, terminals.sessions)
                        for job in jobs.values()):
                     raise ValueError('此客户端仍有网关终端或命令运行，请先关闭终端')

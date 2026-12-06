@@ -285,6 +285,7 @@ class Workbench {
     }
     // Keep the visible tool mounted across resizing (including its focus and scroll).
     if(this.panel.firstElementChild!==active?.body)this.panel.replaceChildren(...(active?[active.body]:[]));
+    this.showHtmlPreview(active?.html);
     if(active?.chatId&&!active.childView)active.childView=new SideChatView(this,session,active);
     if(this.activeSideView!==active?.childView){
       this.activeSideView?.setVisible(false);this.activeSideView=active?.childView;this.activeSideView?.setVisible(true);
@@ -301,6 +302,10 @@ class Workbench {
     }
     if(restoreMain)this.chat.querySelector('.timeline').scrollTop=session.scroll;
     this.refreshThumbnails();
+  }
+  showHtmlPreview(html) {
+    if(this.activeHtml===html)return;
+    this.activeHtml?.setVisible(false);this.activeHtml=html;html?.setVisible(true);
   }
   back() {
     if (this.previewFullscreen) { this.closePreviewFullscreen(); return true; }
@@ -742,6 +747,7 @@ class Workbench {
             tab.fileFont.setZoom(mode === 'preview');
             if (mode === 'preview') { tab.html = BridgeHtmlPreview.create({text:result.text, onEscape:() => { if (this.previewFullscreen?.tab === tab) this.closePreviewFullscreen(); }}); content.replaceChildren(tab.html.element); }
             else content.replaceChildren(BridgeSourceView.create({name:result.name, text:result.text, location:tab.sourceLocation}));
+            if(content.isConnected)this.showHtmlPreview(tab.html||undefined);
           };
           tab.showSourceLocation = () => { show('source'); BridgeSourceView.locate(content.firstChild, tab.sourceLocation.start, tab.sourceLocation.end); };
           show(tab.sourceLocation ? 'source' : 'preview');
@@ -758,6 +764,7 @@ class Workbench {
       }
       if (copyAction) actions.append(copyAction);
       tab.body.replaceChildren(...(modes ? [head, modes, content] : [head, content]));
+      if(content.isConnected&&tab.html)this.showHtmlPreview(tab.html);
       if (result.kind === 'text') {
         tab.showSourceLocation ||= () => { content.replaceChildren(BridgeSourceView.create({name:result.name, text:result.text, location:tab.sourceLocation})); BridgeSourceView.locate(content.firstChild, tab.sourceLocation.start, tab.sourceLocation.end); };
         if (tab.sourceLocation) tab.showSourceLocation();
@@ -907,8 +914,15 @@ class Workbench {
       offset = end;
       progress(Math.floor(100 * offset / file.size));
     }
+    const finishDeadline = Date.now() + 120000;
     do {
       state = await this.uploadPart(transfer, 'finish');
+      if (state.state === 'checking') {
+        // The verified upload ID and offset can be resumed after a stuck check.
+        if (transfer.controller.signal.aborted || Date.now() >= finishDeadline)
+          throw Error(BridgeI18n.t('Retry to resume the upload.'));
+        await new Promise(resolve => setTimeout(resolve, 250));
+      }
     } while (state.state === 'checking');
     if (state.state !== 'done' || state.size !== file.size) throw Error(BridgeI18n.t('Invalid upload response.'));
     return state;

@@ -264,7 +264,8 @@ class DelegatedCodexInstancesTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=ROOT/'.tmp') as directory:
             root=Path(directory);home=root/'.codex-custom';home.mkdir();(home/'config.toml').write_text('model="fixture"')
             owner=SimpleNamespace(entry_gate=OperationGate(),submit_lock=threading.RLock(),create_lock=threading.RLock(),message_lock=threading.RLock(),
-                submissions={},creations={},message_actions={},goal_commands={},terminals=SimpleNamespace(lock=threading.RLock(),jobs={},sessions={}),
+                submissions={},creations={},message_actions={},goal_commands={},
+                terminals=SimpleNamespace(startup_lock=threading.Lock(),lock=threading.RLock(),jobs={},sessions={}),
                 cli_sessions=SimpleNamespace(cli_connections=lambda:[]),side_chats=SimpleNamespace(lock=threading.RLock(),chats={}),
                 accounts=SimpleNamespace(lock=threading.RLock(),enrollment=None))
             owner.assert_detachable=functools.partial(Bridge.assert_detachable,owner);owner.close=Mock()

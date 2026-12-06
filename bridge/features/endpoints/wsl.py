@@ -94,6 +94,8 @@ class Session:
         self.touched = time.monotonic()
         self.history_limit = 20
         self.sync_source_revision = None
+        self.saved_read_sequence = 0
+        self.saved_read_published = 0
         self.refreshing = False
         self.stamp = None
         self.watched = False
@@ -302,14 +304,26 @@ class WslEntry(WslFeatures):
                 generation = self.generation
                 thread = runtime.request('thread/read', {'threadId': session.id, 'includeTurns': False})['thread']
                 self._verify_thread(session.id, metadata, thread)
-                turns, cursor = [], None
+                turns, cursor, seen = [], None, set()
                 while len(turns) < session.history_limit:
                     page = runtime.request('thread/turns/list', {'threadId': session.id, 'cursor': cursor,
                         'limit': min(50, session.history_limit - len(turns)), 'sortDirection': 'desc', 'itemsView': 'full'})
-                    turns.extend(page.get('data', []))
-                    cursor = page.get('nextCursor')
+                    items = page.get('data') if isinstance(page, dict) else None
+                    cursor = page.get('nextCursor') if isinstance(page, dict) else None
+                    invalid_cursor = cursor is not None and (not isinstance(cursor, str) or cursor and (not items or cursor in seen))
+                    if not isinstance(items, list) or invalid_cursor:
+                        # 잘못된 페이지 응답으로 확인한 채팅 연결이나 기록을 교체하지 않는다.
+                        reason = 'WSL 채팅 기록을 계속 불러올 수 없습니다. 새로고침한 후 다시 시도하세요.'
+                        with session.condition:
+                            if session.loading or session.error != reason:
+                                session.loading = False
+                                session.error = reason
+                                session.changed()
+                        return
+                    turns.extend(items)
                     if not cursor:
                         break
+                    seen.add(cursor)
                 turns.reverse()
                 title = thread.get('name') or metadata.get('name') or metadata.get('display_title') or metadata.get('title')
                 state = {'id': session.id, **chat_title_fields(title),
@@ -345,7 +359,9 @@ class WslEntry(WslFeatures):
                 if session.state.get('currentPermissions'):
                     state['currentPermissions'] = copy.deepcopy(session.state['currentPermissions'])
                 state['requests'] = requests
-                if stamp != session.stamp or session.loading:
+                if stamp != session.stamp or session.loading or session.error != error:
+                    if connected:
+                        session.saved_read_published = session.saved_read_sequence
                     session.state = state
                     session.connected, session.error, session.loading = connected, error, False
                     session.stamp = stamp
@@ -599,18 +615,29 @@ class WslEntry(WslFeatures):
         return probe, wait, 2
 
     def _sync_saved_history(self, session, *, refresh):
+        with session.condition:
+            if session.connected:
+                return
+            session.saved_read_sequence += 1
+            sequence = session.saved_read_sequence
         revision = self.store.history_revision(session.id)
         if not refresh:
             with session.condition:
-                if session.connected or session.sync_source_revision == revision:
+                if session.connected:
+                    return
+                if session.sync_source_revision == revision:
+                    session.saved_read_published = max(session.saved_read_published, sequence)
                     return
         state = self.store.history(session.id, turn_limit=session.history_limit)
         with session.condition:
-            if not session.connected:
-                changed = session.state != state or session.loading
+            if not session.connected and sequence > session.saved_read_published:
+                # 더 최근 조회가 먼저 게시되면 늦게 도착한 저장본은 사용하지 않는다.
+                session.saved_read_published = sequence
+                source_revision = state.get('_historyRevision', revision)
+                changed = session.state != state or session.loading or session.sync_source_revision != source_revision
                 session.state = state
                 session.loading = False
-                session.sync_source_revision = revision
+                session.sync_source_revision = source_revision
                 if changed:
                     session.changed()
 
@@ -657,10 +684,12 @@ class WslEntry(WslFeatures):
         with session.condition:
             if snapshot['sequence'] >= timeline.sequence:
                 timeline.update(snapshot, conversation=conversation)
+                if sync_mode:
+                    timeline.meta['syncSourceComplete'] = bool(snapshot.get('historyComplete') and not snapshot.get('loadingHistory'))
             if sync_mode:
-                timeline.meta['syncSourceComplete'] = bool(snapshot.get('historyComplete') and not snapshot.get('loadingHistory'))
                 timeline.meta['syncSourceRevision'] = history_sync.digest(session.sync_source_revision)
-                result = history_sync.read(timeline, sync_mode, **options)
+                queue = {key: snapshot[key] for key in ('draftAccountIdentity', 'queue', 'submissions') if key in snapshot}
+                result = history_sync.read(timeline, sync_mode, queue_meta=queue, **options)
                 if sync_mode in ('watch', 'process') or sync_mode == 'body' and (result.get('notModified') or 'fileIndex' in result):
                     return result
                 messages = result['rows'] if sync_mode != 'body' else [{'role': 'assistant', 'text': result['text']}]

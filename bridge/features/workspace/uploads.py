@@ -9,6 +9,7 @@ import tempfile
 import time
 import uuid
 from pathlib import Path
+from weakref import WeakValueDictionary
 
 # 기존 이미지 미리보기의 메모리 예산이며, 첨부 업로드 크기를 제한하지 않는다.
 MAX_FILE = 20 * 1024 * 1024
@@ -54,6 +55,7 @@ class Uploads:
         self.remote = remote
         self.lock = threading.RLock()
         self._incoming = {}
+        self._publication_locks = WeakValueDictionary()
 
     def put(self, thread, identifier, name, data):
         """첨부를 작은 단위로 저장하고, 전체 해시를 확인한 뒤 원래 ID로 확정한다."""
@@ -71,6 +73,10 @@ class Uploads:
             stream = tempfile.NamedTemporaryFile(prefix='incoming-', suffix='.part', dir=internal, delete=False)
             active = (thread, identifier)
             self._incoming[active] = self._incoming.get(active, 0) + 1
+            publication = self._publication_locks.get(active)
+            if publication is None:
+                publication = threading.Lock()
+                self._publication_locks[active] = publication
         temporary = Path(stream.name)
         digest, size, header = hashlib.sha256(), 0, b''
         try:
@@ -88,7 +94,8 @@ class Uploads:
             if not size:
                 raise ValueError('첨부파일은 1바이트 이상이어야 합니다.')
             digest = digest.hexdigest()
-            with self.lock:
+            # 같은 첨부 ID의 공개 순서는 유지하되 다른 채팅을 원격 전송에 묶지 않는다.
+            with publication:
                 if meta.exists():
                     row = self.get(thread, identifier)
                     if row['sha256'] != digest or row['name'] != name:

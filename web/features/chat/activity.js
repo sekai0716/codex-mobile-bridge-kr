@@ -82,7 +82,7 @@ function chatMessageHeading(row,agent){
 }
 function chatProcessPagerLabel(row){
   const t=source=>typeof BridgeI18n==='undefined'?source:BridgeI18n.t(source);
-  return t(row.pageError?'读取失败，点击重试':row.pageDirection==='earlier'?'加载更早过程':'加载后续过程');
+  return t(row.pageLoading?'正在读取中间过程…':row.pageError?'读取失败，点击重试':row.pageDirection==='earlier'?'加载更早过程':'加载后续过程');
 }
 function renderChatPartialOfflineNote(){
   const node=document.createElement('p');node.className='muted';node.textContent=BridgeI18n.t('本机仅保存了部分内容');
@@ -90,9 +90,10 @@ function renderChatPartialOfflineNote(){
 }
 function renderChatProcessPager(row,activate){
   const node=document.createElement(row.pageLoading?'span':'button');
-  if(row.pageLoading){node.className='muted timeline-row chat-process-page';node.textContent=typeof BridgeI18n==='undefined'?'正在读取中间过程…':BridgeI18n.t('正在读取中间过程…');node.setAttribute('role','status');return node;}
+  node.textContent=chatProcessPagerLabel(row);
+  if(row.pageLoading){node.className='muted timeline-row chat-process-page';node.setAttribute('role','status');return node;}
   node.type='button';node.className='plain timeline-row chat-process-page';
-  node.textContent=chatProcessPagerLabel(row);node.onclick=()=>activate(row.processKey,row.pageDirection);
+  node.onclick=()=>activate(row.processKey,row.pageDirection);
   return node;
 }
 function chatFinalAnswer(row){

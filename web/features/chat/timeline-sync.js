@@ -68,6 +68,7 @@ class ChatTimelineSync {
     this.paint({history:true});this.host.syncNotice?.();this.wake?.();
   }
   async read(mode,params={},source='manual',signal,canStore){
+    signal??=mode==='body'?(this.bodyReads??=new AbortController()).signal:this.abort?.signal;
     const revision=this.clearRevision;
     let page;
     try{page=await window.BridgeChatSync.read(this.target,mode,params,source,()=>this.active()&&!signal?.aborted&&revision===this.clearRevision,signal,canStore);}
@@ -167,20 +168,43 @@ class ChatTimelineSync {
     this.cancelHistory();
     const read=this.olderRead={controller:new AbortController(),observed:new Map()};
     const {signal}=read.controller;
+    const current=()=>!signal.aborted&&this.active()&&this.olderRead===read;
     try{
-      const page=await this.read('older',{before,limit},'manual',signal);
-      if(!page||signal.aborted||!this.active())return;
+      let page=await this.read('older',{before,limit},'manual',signal);
+      if(!current())return;
+      if(page?.reset){
+        // 무효 커서는 기록의 끝이 아니다. 최신 응답의 커서만 사용해 읽던 범위를 유지한다.
+        const recent=await this.read('recent',{},'manual',signal);
+        if(!current())return;
+        if(recent?.before){
+          page=await this.read('older',{before:recent.before,limit},'manual',signal);
+          // 서로 겹치지 않는 새 창을 과거 기록 앞에 잘못 붙이지 않는다.
+          if(recent.before!==this.rows[0]?.key){
+            const keys=new Set(this.rows.map(row=>row.key));
+            if(!page?.rows?.some(row=>keys.has(row.key)))page=null;
+          }
+        }
+      }
+      if(!current())return;
+      if(!page||page.reset)throw Error(timelineText('读取失败，点击重试'));
       this.accept(page,{history:true,observed:read.observed});this.keepRange(page.range);
     }catch(error){if(!signal.aborted)throw error;}
     finally{if(this.olderRead===read)this.olderRead=null;}
   }
-  refreshHistory(){
+  refreshHistory(attempt=0){
     if(this.historyRead||this.olderRead||!this.ranges.size||!this.active())return;
+    this.cancelRangeRetry();
     const read=this.historyRead={controller:new AbortController(),observed:new Map()};
-    void this.reconcile(read).catch(()=>{}).finally(()=>{
+    void this.reconcile(read).catch(error=>{
+      read.retry=error.status===undefined||error.status===408||error.status===429||error.status>=500;
+    }).finally(()=>{
       if(this.historyRead!==read)return;
       this.historyRead=null;
       if(read.refreshAgain)this.refreshHistory();
+      else if(read.retry&&attempt<2&&this.active()){
+        // 최신 버전이 그대로여도 읽던 범위의 일시적인 실패는 제한적으로 다시 읽는다.
+        this.rangeRetry=setTimeout(()=>{this.rangeRetry=null;this.refreshHistory(attempt+1);},1000*(attempt+1));
+      }
     });
   }
   async reconcile(read){
@@ -189,7 +213,8 @@ class ChatTimelineSync {
       if(signal.aborted||!this.active())return;
       observed.clear();
       const page=await this.read('range',{start:range.start,end:range.end,limit:100},'live',signal);
-      if(!page||signal.aborted||!this.active())return;
+      if(signal.aborted||!this.active())return;
+      if(!page){read.retry=true;return;}
       const current=this.ranges.get(key);
       if(current!==range){
         // 초기화 응답은 요청한 범위에만 유효하다. 같은 시작점의 새 범위는 다시 확인한다.
@@ -295,12 +320,16 @@ class ChatTimelineSync {
       const group=this.processes.get(row.key);
       if(!group)continue;
       const marker={...row,role:'activity',kind:'syncProcessPage',id:undefined,processKey:row.key};
-      const filling=group.open&&!group.error&&(group.loading||group.filling)&&!!(group.previous||group.next);
+      const filling=this.processLoading(group);
       append({...marker,key:'process-earlier:'+row.key,pageDirection:'earlier',pageVisible:!!group.previous&&!filling});
       for(const step of group.rows)append(step);
       append({...marker,key:'process-later:'+row.key,pageDirection:'later',pageVisible:!!group.next||!!group.error||!!filling,pageError:!!group.error,pageLoading:!!filling});
     }
     return rows;
+  }
+  processLoading(group){return !!(group.open&&!group.error&&(group.loading||group.filling)&&(group.previous||group.next));}
+  settleProcessProjection(key,group,wasLoading){
+    if(wasLoading&&!this.processLoading(group)&&this.processes.get(key)===group&&this.active())this.paint({process:true});
   }
   paint(options={}){
     this.host.renderSync({rows:this.project(),files:[...this.files.values()],before:this.before,hasMore:this.hasMore,value:this.value,...options});
@@ -379,8 +408,10 @@ class ChatTimelineSync {
       }
     }finally{
       if(group.loading===loading){
+        const wasLoading=this.processLoading(group);
         group.loading=null;
         if(group.open&&!group.filling&&!group.error)void this.fillProcess(key);
+        this.settleProcessProjection(key,group,wasLoading);
       }
     }
   }
@@ -396,14 +427,27 @@ class ChatTimelineSync {
         await this.readProcess(key,direction);
         if(before===JSON.stringify([group.version,group.loadedVersion,group.previous,group.next]))break;
       }
-    }finally{if(group.filling===filling)group.filling=null;}
+    }finally{
+      if(group.filling===filling){
+        const wasLoading=this.processLoading(group);
+        group.filling=null;
+        this.settleProcessProjection(key,group,wasLoading);
+      }
+    }
   }
-  processAction(key,direction){const group=this.processes.get(key);if(group){group.open=true;group.recovering=false;group.recoveredAt=null;this.readProcess(key,group.error||direction);}}
+  processAction(key,direction){
+    const group=this.processes.get(key);if(!group)return;
+    const requested=group.error||direction;
+    const lostCursor=requested==='earlier'&&!group.previous||requested==='later'&&!group.next;
+    group.open=true;group.recovering=false;group.recoveredAt=null;
+    this.readProcess(key,lostCursor?'recent':requested);
+  }
   disclosure(turnId,open){
     const status=this.turns.get(turnId)?.status;
     let reset=false;
     for(const [key,group] of this.processes){
       if(group.turnId!==turnId)continue;
+      if(!open&&this.processLoading(group))reset=true;
       group.open=open;
       if(!open&&status==='completed'&&(group.runningWindow||group.loading)){
         group.rows=[];group.previous=null;group.next=null;group.runningWindow=false;group.loadedVersion=null;
@@ -435,7 +479,9 @@ class ChatTimelineSync {
   cancelRecent(){
     const read=this.recentRead;this.recentRead=null;read?.controller.abort();
   }
+  cancelRangeRetry(){clearTimeout(this.rangeRetry);this.rangeRetry=null;}
   cancelHistory(){
+    this.cancelRangeRetry();
     const history=this.historyRead,older=this.olderRead;
     this.historyRead=null;this.olderRead=null;
     history?.controller.abort();older?.controller.abort();
@@ -445,9 +491,13 @@ class ChatTimelineSync {
     group.loading=null;group.filling=null;loading?.controller.abort();
   }
   cancelProcesses(){for(const group of this.processes.values())this.cancelProcess(group);}
-  cancelReads(){this.initial?.cancel();this.cancelWatch();this.cancelRecent();this.cancelHistory();this.cancelProcesses();}
+  cancelReads(){
+    this.initial?.cancel();this.cancelWatch();this.cancelRecent();this.cancelHistory();this.cancelProcesses();
+    this.bodyReads?.abort();this.bodyReads=null;
+  }
   refreshLatest({preserveRecent=false}={}){
     this.needsRefresh=true;
+    this.cancelRangeRetry();
     const history=this.historyRead;this.historyRead=null;
     this.cancelWatch();
     // A confirmation read can queue behind a recent history scan in progress.
@@ -471,7 +521,7 @@ class ChatTimelineSync {
     const lifecycle=event=>{
       if(event.type==='beforeunload'||event.type==='pagehide')this.pageHidden=true;
       if(event.type==='pageshow')this.pageHidden=false;
-      let networkChanged=false;
+      let networkChanged=event.type==='bridge-channel-changed';
       if(event.type===nativeState&&window.CodexBridgeNativeOffline){
         const {networkAvailable,networkEpoch:epoch}=event.detail||{};
         if(typeof networkAvailable==='boolean'){
@@ -489,14 +539,14 @@ class ChatTimelineSync {
         if(this.nativeNetworkAvailable===false)this.cancelReads();
         else if(networkChanged||!wasActive||event.type==='online'||event.type==='pageshow'){
           // 네트워크가 계속 온라인이어도 이전 네트워크의 요청은 취소하고 현재 채팅만 갱신한다.
-          if(networkChanged){recoverRecent=true;this.initial?.cancel();}
+          if(networkChanged){recoverRecent=true;this.cancelReads();}
           this.resume();
         }
       }
       wasActive=active;
       this.wake?.();
     };
-    const events=['bridge-chat-foreground',nativeState,'offline','online','beforeunload','pagehide','pageshow'];
+    const events=['bridge-chat-foreground',nativeState,'bridge-channel-changed','offline','online','beforeunload','pagehide','pageshow'];
     for(const event of events)window.addEventListener(event,lifecycle);
     document.addEventListener('visibilitychange',lifecycle);
     try{

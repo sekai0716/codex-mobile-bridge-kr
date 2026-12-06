@@ -135,7 +135,7 @@ test('file preview copies the original source rather than rendered tokens or lin
 
 test('HTML preview keeps mode controls separate and its Escape signal exits only its fullscreen', async () => {
   let options, exits = 0;
-  context.BridgeHtmlPreview = {create(value) { options = value; return {element:new Element('iframe'), dispose() {}}; }};
+  context.BridgeHtmlPreview = {create(value) { options = value; return {element:new Element('iframe'), setVisible:shown=>assert.equal(shown,false), dispose() {}}; }};
   const Workbench = vm.runInContext('Workbench', context), workbench = Object.create(Workbench.prototype);
   const session = {key:'html', files:[]};
   Object.assign(workbench, {

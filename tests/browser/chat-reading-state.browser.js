@@ -332,3 +332,33 @@ async function runActivityLiveFollowChecks(){
     return {width:innerWidth,passed:checks.length,checks};
   }finally{timeline.dispose();viewport.remove();}
 }
+
+async function runChatBodyRecoveryChecks(){
+  await BridgeFeatures.load('chat');
+  const checks=[],check=(result,label)=>{if(!result)throw Error(label);checks.push(label);};
+  const viewport=document.createElement('div'),container=document.createElement('div');
+  const elements={viewport,container,older:document.createElement('button'),newer:document.createElement('button')};
+  viewport.style.cssText='position:fixed;inset:1rem 1rem auto;height:220px;overflow:auto';
+  viewport.append(container);document.body.append(viewport);
+  const row={key:'reply',turnId:'turn',order:0,kind:'agentMessage',role:'assistant',text:'Old preview',version:'v1',truncated:true,detailCursor:'reply'};
+  const offsets=[];
+  const request=async url=>{
+    const offset=Number(new URL(url,location.href).searchParams.get('offset'));offsets.push(offset);
+    if(offsets.length===2)return null;
+    return offset===0?{key:'reply',version:'v1',text:'First chunk',offset:0,next:11}:
+      {key:'reply',version:'v1',text:' and last chunk',offset:11,next:null};
+  };
+  const timeline=new ChatTimeline({elements,url:action=>'/synthetic/'+action+'?',request,
+    syncTarget:{url:'/synthetic/sync?',request},renderMeta(){},renderText:(node,text)=>node.textContent=text,status(){}});
+  try{
+    timeline.sync.mergeRecent({sourceVersion:'one',index:[row],rows:[row],meta:{requests:[]}});
+    const button=container.querySelector('.detail-more'),body=container.querySelector('.message-body');
+    await button.onclick();
+    check(body.textContent==='First chunk'&&!button.hidden,'the partial detail remains available');
+    await button.onclick();
+    check(body.textContent==='First chunk'&&!button.disabled&&!button.hidden&&button.textContent===BridgeI18n.t('로드할 수 없습니다. 다시 시도하려면 클릭하세요.'),'a discarded page leaves a retry control and keeps the previous body');
+    await button.onclick();
+    check(body.textContent==='First chunk and last chunk'&&button.hidden&&offsets.join(',')==='0,11,11','retry resumes the same offset without duplicating previous chunks');
+    return {width:innerWidth,passed:checks.length,checks};
+  }finally{timeline.dispose();viewport.remove();}
+}

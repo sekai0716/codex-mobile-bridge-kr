@@ -6,8 +6,10 @@ import json
 import tempfile
 import unittest
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from email.message import Message
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 
 import test_bridge as support
@@ -61,6 +63,33 @@ class UploadStreamTests(unittest.TestCase):
         with self.assertRaises(ValueError):self.store.put(self.thread,self.identifier,'file.bin',io.BytesIO(b'changed'))
         self.assertEqual(Path(self.store.get(self.thread,self.identifier)['localPath']).read_bytes(),b'original')
         self.assertEqual(list(self.store.root.rglob('*.part')),[])
+
+    def test_slow_remote_publication_does_not_block_other_uploads_or_duplicate_an_id(self):
+        entered, release = Event(), Event()
+        published = []
+
+        def remote(thread, identifier, name, data, digest):
+            published.append((thread, identifier))
+            if thread == self.thread:
+                entered.set()
+                if not release.wait(4):
+                    raise TimeoutError('blocked remote upload was not released')
+            return '/fixture/' + identifier
+
+        self.store.remote = remote
+        other_thread, other_id = str(uuid.uuid4()), str(uuid.uuid4())
+        with ThreadPoolExecutor(3) as pool:
+            first = pool.submit(self.store.put, self.thread, self.identifier, 'first.txt', b'first')
+            try:
+                self.assertTrue(entered.wait(2))
+                retry = pool.submit(self.store.put, self.thread, self.identifier, 'first.txt', b'first')
+                second = pool.submit(self.store.put, other_thread, other_id, 'second.txt', b'second')
+                self.assertEqual(second.result(2)['id'], other_id)
+                self.assertFalse(retry.done())
+            finally:
+                release.set()
+            self.assertEqual(retry.result(2), first.result(2))
+        self.assertEqual(published, [(self.thread, self.identifier), (other_thread, other_id)])
 
     def test_invalid_http_lengths_and_thumbnail_budget_are_rejected(self):
         for values,encoding,maximum in [([],None,None),(['0'],None,None),(['-1'],None,None),(['3','3'],None,None),(['3'],'chunked',None),([str(1024*1024+1)],None,1024*1024)]:

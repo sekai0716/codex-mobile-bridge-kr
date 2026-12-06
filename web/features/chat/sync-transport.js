@@ -45,7 +45,8 @@ async function readChatSync(target,mode,params={},source='manual',isActive=chatS
   if(history)signal?.addEventListener('abort',history.close,{once:true});
   try{
     const load=(requestSignal,onScanProgress)=>readChatSyncPage(target,mode,params,source,isActive,requestSignal,cache,{history,canStore},onScanProgress);
-    if(!offline&&source!=='prefetch'&&(mode==='watch'||mode==='recent'))return await readChatSyncWithDeadline(mode,signal,load);
+    // 온라인 조회는 페이지 종류와 관계없이 응답 정체에 상한을 두고, 스캔이 진행되면 기한을 갱신한다.
+    if(!offline)return await readChatSyncWithDeadline(mode,signal,load);
     return await load(signal);
   }
   finally{if(history){signal?.removeEventListener('abort',history.close);history.close();}}
@@ -61,7 +62,8 @@ async function readChatSyncPage(target,mode,params,source,isActive,signal,cache,
   if(mode==='watch'||mode==='body'&&params.file!==undefined){
     if(signal?.aborted||!active()||target.authorized&&!target.authorized())return null;
     const query=new URLSearchParams({mode,...params});
-    return target.request(target.url+(target.url.includes('?')?'&':'?')+query,undefined,signal,target.authorized);
+    const page=await target.request(target.url+(target.url.includes('?')?'&':'?')+query,undefined,signal,target.authorized);
+    return active()&&target.authorized?.()!==false?page:null;
   }
   const independent=source!=='prefetch'&&cache?.onlineKnown;
   let known=independent&&target.scope?cache.onlineKnown(target.scope,mode,params,source):undefined;

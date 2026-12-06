@@ -168,6 +168,9 @@ class RemoteCommandJob(CommandJob):
 class TerminalManager:
     def __init__(self):
         self.lock = threading.RLock(); self.jobs = {}; self.seen = {}; self.sessions = {}; self.closed = set()
+        self.startup_lock = threading.Lock()
+        self.opening = {}
+        self.shutting_down = False
 
     def start(self, owner, thread, identifier, root, command, alias=None):
         uuid.UUID(identifier)
@@ -176,6 +179,7 @@ class TerminalManager:
         if not root or (not alias and not Path(root).is_dir()): raise ValueError('聊天项目目录不可用')
         key = (owner, thread, identifier); fingerprint = hashlib.sha256((str(root)+'\0'+command).encode()).hexdigest()
         with self.lock:
+            if self.shutting_down: raise ValueError('网关已停止')
             if key in self.seen:
                 if self.seen[key] != fingerprint: raise ValueError('执行编号已用于另一条命令')
                 if key not in self.jobs: raise ValueError('此命令记录已过期，不会重复执行')
@@ -203,27 +207,46 @@ class TerminalManager:
             TerminalSession = WindowsTerminalSession
         uuid.UUID(identifier); dimensions(cols, rows)
         key = (owner, thread, identifier)
-        with self.lock:
-            if key in self.closed: raise ValueError('此终端已关闭，请打开新终端')
-            if key in self.sessions: return self.sessions[key].read()
-            if not root or (not alias and session_factory is None and not Path(root).is_dir()): raise ValueError('聊天项目目录不可用')
-            active = [k for k, job in self.sessions.items() if not job.done.is_set()]
-            if len(active) >= 16 or sum(k[0] == owner for k in active) >= 4: raise ValueError('请先关闭其他终端')
-            if len(self.closed) >= 4096: raise ValueError('终端记录已满，请重启网关')
-            for old in list(self.sessions):
-                if self.sessions[old].done.is_set(): self.closed.add(old); del self.sessions[old]
-            self.sessions[key] = (session_factory(root, cols, rows) if session_factory else
-                                  RemoteTerminalSession(alias, root, cols, rows) if alias else TerminalSession(root, cols, rows))
-            return self.sessions[key].read()
+        # 새 연결은 중복 시작 방지를 위해 직렬화하되 이미 열린 터미널 조회를 막지 않는다.
+        with self.startup_lock:
+            with self.lock:
+                if self.shutting_down: raise ValueError('网关已停止')
+                if key in self.closed: raise ValueError('此终端已关闭，请打开新终端')
+                if key in self.sessions: return self.sessions[key].read()
+                active = [k for k, job in self.sessions.items() if not job.done.is_set()]
+                if len(active) >= 16 or sum(k[0] == owner for k in active) >= 4: raise ValueError('请先关闭其他终端')
+                if len(self.closed) >= 4096: raise ValueError('终端记录已满，请重启网关')
+                for old in list(self.sessions):
+                    if self.sessions[old].done.is_set(): self.closed.add(old); del self.sessions[old]
+                ready = self.opening[key] = threading.Event()
+            try:
+                if not root or (not alias and session_factory is None and not Path(root).is_dir()):
+                    raise ValueError('聊天项目目录不可用')
+                session = (session_factory(root, cols, rows) if session_factory else
+                           RemoteTerminalSession(alias, root, cols, rows) if alias else TerminalSession(root, cols, rows))
+                with self.lock:
+                    self.sessions[key] = session
+                return session.read()
+            finally:
+                with self.lock:
+                    self.opening.pop(key)
+                    ready.set()
 
     def session(self, owner, thread, identifier):
+        key = (owner, thread, identifier)
         with self.lock:
-            session = self.sessions.get((owner, thread, identifier))
+            ready = self.opening.get(key)
+        if ready is not None:
+            ready.wait()
+        with self.lock:
+            session = self.sessions.get(key)
             if session is None: raise TerminalSessionMissing('终端已关闭或不属于当前登录，请重新打开')
             return session
 
     def close(self):
-        with self.lock: jobs = list(self.jobs.values()) + list(self.sessions.values())
+        with self.startup_lock, self.lock:
+            self.shutting_down = True
+            jobs = list(self.jobs.values()) + list(self.sessions.values())
         for job in jobs: job.stop('网关已停止')
         deadline = time.monotonic() + 5
         for job in jobs: job.done.wait(max(0, deadline-time.monotonic()))

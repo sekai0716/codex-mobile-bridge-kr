@@ -60,3 +60,25 @@ test('vendored PDF.js renders selectable text with its real worker and disposes 
   await page.evaluate(() => pdfReader.dispose());
   await expect(page.locator('.wb-pdf canvas')).toHaveCount(0);
 });
+
+test('reopening PDF preview retries a failed PDF.js module request',async({page,context,baseURL})=>{
+  await context.route('**/*',route=>new URL(route.request().url()).origin===baseURL?route.continue():route.abort());
+  const document=fixturePdf();let requests=0;
+  await page.route('**/vendor/pdfjs/pdf.min.mjs*',route=>++requests===1?route.abort():route.continue());
+  await page.route('**/__fixture.pdf*',route=>route.fulfill({contentType:'application/pdf',body:document}));
+  await page.goto('/?case=success');
+  await page.waitForFunction(()=>document.getElementById('bootstrap-status')?.hidden);
+  await page.evaluate(async()=>{await BridgeFeatures.load('files');});
+  const mount=size=>{
+    window.testPdf?.dispose();window.testPdf?.element.remove();
+    window.testPdf=BridgePdfPreview.create({url:'/__fixture.pdf?fixture=1',info:{size,clickDownloadMiB:1}});
+    testPdf.element.style.cssText='position:fixed;inset:0;z-index:99999';
+    document.body.append(testPdf.element);
+    return testPdf.load();
+  };
+  await page.evaluate(mount,document.length);
+  await expect(page.locator('.wb-pdf .wb-status.error')).toBeVisible();
+  await page.evaluate(mount,document.length);
+  await expect(page.locator('.wb-pdf .textLayer')).toContainText('PDF regression fixture');
+  expect(requests).toBe(2);
+});

@@ -10,7 +10,7 @@ function fixture({request,local=storage(),temporary=storage()}={}){
  const drafts=new ComposerDrafts(local,{});let tail=Promise.resolve();drafts.coordinate=update=>{const task=tail.then(()=>update(true));tail=task.catch(()=>{});return task;};
  let target={scope:{...baseScope},drafts,temporary,temporaryKey:'pending:local|chat',url:'/messages?host=local',sendUrl:'/send?host=local',uuid:()=> 'editor-id'},changed=0;
  const calls=[],response={version:'v',queue:[],unknown:[],receipts:[],capabilities:{reorder:true,withdraw:true,edit:true},draftAccountIdentity:baseScope.account};
- const binding=new MessageManagementBinding({target:()=>target,Panel,request:async(url,value)=>{calls.push({url,value});return request?request(url,value):response;},notify(){},translate:value=>value,beforeOpen(){},onChanged(){changed++;}});
+ const binding=new MessageManagementBinding({target:()=>target,Panel,request:async(url,value,signal)=>{calls.push({url,value});return request?request(url,value,signal):response;},notify(){},translate:value=>value,beforeOpen(){},onChanged(){changed++;}});
  return {binding,drafts,local,temporary,calls,response,scope:target.scope,get target(){return target;},set target(value){target=value;},get changed(){return changed;}};
 }
 
@@ -23,6 +23,30 @@ test('background reconciliation is read-only, deduplicated and recovers an accep
  assert.equal(ui.drafts.pendingSend(ui.scope),null);assert.equal(JSON.stringify(ui.drafts.load(ui.scope)),before);
  assert.equal(ui.drafts.pending(ui.scope).id,'legacy/id?','An old page storage record is not deleted');
  assert.equal(await ui.binding.reconcile(),null);assert.equal(ui.calls.length,1,'No automatic replay or redundant read after recovery');
+});
+
+test('receipt lookup expiry keeps its original submission and releases the same-scope retry',async t=>{
+ t.mock.timers.enable({apis:['Date','setTimeout']});
+ let calls=0,oldSignal,late;
+ const ui=fixture({request:(_url,_body,signal)=>{
+   if(++calls===1){oldSignal=signal;return new Promise(resolve=>late=resolve);}
+   return {...ui.response,receipts:[{id:'original',status:'accepted'}]};
+ }});
+ ui.drafts.begin(ui.scope,body,'original');
+ const first=ui.binding.reconcile();
+ assert.equal(first,ui.binding.reconcile());
+ t.mock.timers.tick(10000);
+ assert.equal(await first,null);
+ assert.equal(oldSignal.aborted,true);
+ assert.equal(ui.drafts.pendingSend(ui.scope).id,'original');
+ late({...ui.response,receipts:[{id:'original',status:'accepted'}]});
+ await new Promise(setImmediate);
+ assert.equal(ui.drafts.pendingSend(ui.scope).id,'original','an expired receipt cannot settle the submission');
+ t.mock.timers.tick(1000);
+ await ui.binding.reconcile();
+ assert.equal(ui.drafts.pendingSend(ui.scope),null);
+ assert.equal(ui.calls.length,2);
+ assert.ok(ui.calls.every(call=>call.value===undefined&&call.url.includes('id=original')));
 });
 
 test('GET receipts recover old scoped session storage plus memory without dispatching queue work',async()=>{

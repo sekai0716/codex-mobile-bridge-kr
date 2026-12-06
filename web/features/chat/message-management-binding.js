@@ -19,6 +19,20 @@ class MessageManagementBinding {
   }
   options(target,records){return {temporary:target.temporary,temporaryKey:target.temporaryKey,...(records?{records}:{})};}
   records(target){return target.drafts.pendingRecords(target.scope,this.options(target));}
+  async readReceipts(url,scope){
+    const controller=new AbortController();
+    let timer;
+    const deadline=new Promise((_,reject)=>{timer=setTimeout(()=>{
+      reject(Error('连接超时'));
+      controller.abort();
+    },10000);});
+    const current=()=>{
+      if(controller.signal.aborted)return false;
+      try{return !!this.current(scope);}catch{return false;}
+    };
+    try{return await Promise.race([deadline,this.request(url,undefined,controller.signal,current)]);}
+    finally{clearTimeout(timer);}
+  }
   async load(scope){
     const target=this.current(scope),records=this.records(target);
     if(!target.url)return {version:'',queue:[],unknown:[],receipts:[],capabilities:{reorder:false,withdraw:false,edit:false},reason:'이 연결은 네이티브 앱의 대기열을 사용합니다. 컴퓨터에서 관리하세요.'};
@@ -29,7 +43,7 @@ class MessageManagementBinding {
       const query=ids.slice(index,index+16).map(id=>'id='+encodeURIComponent(id)).join('&');
       let response;
       for(;;){
-        response=await this.request(target.url+(query?(target.url.includes('?')?'&':'?')+query:''));
+        response=await this.readReceipts(target.url+(query?(target.url.includes('?')?'&':'?')+query:''),scope);
         this.current(scope);
         if(response.draftAccountIdentity===scope.account)break;
         if(response.identityPending!==true||response.draftAccountIdentity||identityRetries===3)throw Error('아직 계좌가 확인되지 않았습니다. 잠시 후 다시 시도하세요.');

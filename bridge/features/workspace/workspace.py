@@ -61,19 +61,17 @@ def download_range(size, etag, range_header='', if_range=''):
             'contentRange': 'bytes %d-%d/%d' % (start, end, size)}
 
 
-# At most two large-file/directory snapshots; private temporary handles, never public paths.
+# At most two retained large-file/directory snapshots using private handles.
 # Keep an immutable ZIP across Range requests rather than repacking every chunk.
 _ARCHIVES = {}
-_ARCHIVE_LOCK = threading.RLock()
+_ARCHIVE_LOCK = threading.Condition()
 
 
 def _expire_archives(all_entries=False):
     with _ARCHIVE_LOCK:
         for key, entry in list(_ARCHIVES.items()):
-            if all_entries or time.monotonic() - entry['used'] > 1800:
-                with entry['lock']:
-                    entry['context'].__exit__(None, None, None)
-                del _ARCHIVES[key]
+            if not entry['readers'] and (all_entries or time.monotonic() - entry['used'] > 1800):
+                _ARCHIVES.pop(key)['context'].__exit__(None, None, None)
         if _ARCHIVES and not all_entries:
             timer = threading.Timer(1800, _expire_archives); timer.daemon = True; timer.start()
 
@@ -94,32 +92,43 @@ class _RangeReader:
 @contextmanager
 def _cached_transfer(key, create, range_header, if_range):
     with _ARCHIVE_LOCK:
-        entry = _ARCHIVES.get(key)
+        while True:
+            entry = _ARCHIVES.get(key)
+            if entry and if_range:
+                break
+            idle = [candidate for candidate, snapshot in _ARCHIVES.items() if not snapshot['readers']]
+            if (entry and not entry['readers']) or (not entry and (len(_ARCHIVES) < 2 or idle)):
+                break
+            # 슬롯이 찼거나 같은 파일을 읽는 동안 전체 캐시 잠금을 놓는다.
+            _ARCHIVE_LOCK.wait()
         if not if_range or entry is None:
             first = not _ARCHIVES
             context = create()
             metadata, stream = context.__enter__()
             entry = {'context': context, 'metadata': metadata, 'stream': stream,
-                     'used': time.monotonic(), 'lock': threading.RLock()}
-            old = _ARCHIVES.pop(key, None)
-            if old:
-                with old['lock']: old['context'].__exit__(None, None, None)
-            while len(_ARCHIVES) >= 2:
-                oldest = min(_ARCHIVES, key=lambda k: _ARCHIVES[k]['used'])
-                old = _ARCHIVES.pop(oldest)
-                with old['lock']: old['context'].__exit__(None, None, None)
+                     'used': time.monotonic(), 'lock': threading.RLock(), 'readers': 0}
+            if key in _ARCHIVES:
+                _ARCHIVES.pop(key)['context'].__exit__(None, None, None)
+            elif len(_ARCHIVES) >= 2:
+                oldest = min(idle, key=lambda k: _ARCHIVES[k]['used'])
+                _ARCHIVES.pop(oldest)['context'].__exit__(None, None, None)
             _ARCHIVES[key] = entry
             if first:
                 timer = threading.Timer(1800, _expire_archives); timer.daemon = True; timer.start()
         entry['used'] = time.monotonic()
-        entry['lock'].acquire()
+        entry['readers'] += 1
     try:
-        metadata = entry['metadata']
-        result = {**download_range(metadata['size'], metadata['etag'], range_header, if_range), 'name': metadata['name']}
-        entry['stream'].seek(result['offset'])
-        yield result, _RangeReader(entry['stream'], result['length'])
+        # Seek와 읽기는 같은 스냅샷 안에서만 직렬화한다.
+        with entry['lock']:
+            metadata = entry['metadata']
+            result = {**download_range(metadata['size'], metadata['etag'], range_header, if_range), 'name': metadata['name']}
+            entry['stream'].seek(result['offset'])
+            yield result, _RangeReader(entry['stream'], result['length'])
     finally:
-        entry['lock'].release()
+        with _ARCHIVE_LOCK:
+            entry['readers'] -= 1
+            if not entry['readers']:
+                _ARCHIVE_LOCK.notify_all()
 
 
 def display_absolute_path(path):

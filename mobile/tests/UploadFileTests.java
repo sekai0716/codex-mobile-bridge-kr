@@ -97,8 +97,22 @@ public final class UploadFileTests {
   Capture wrongView=new Capture();main.chooser.onShowFileChooser(new WebView("https://gateway.fixture/"),wrongView,new WebChromeClient.FileChooserParams(0));main.selectedFiles(Activity.RESULT_OK,picked(ONE));wrongView.empty();
  }
 
+ private static void mainActivityReplacedChooser(){
+  MainActivity main=new MainActivity();providers(main);
+  WebChromeClient.FileChooserParams params=new WebChromeClient.FileChooserParams(0);
+  Capture callback=new Capture();
+  main.chooser.onShowFileChooser(main.web,callback,params);
+  main.selectedFiles(Activity.RESULT_OK,picked(ONE));
+  main.worker.drain();
+  main.chooser.onShowFileChooser(main.web,callback,params);
+  callback.empty();
+  main.drainUi();callback.empty();
+  main.selectedFiles(Activity.RESULT_OK,picked(TWO));main.worker.drain();main.drainUi();
+  check(callback.values.size()==2&&Arrays.equals(callback.values.get(1),new Uri[]{TWO}),"only the active MainActivity selection delivers its file even if WebView reuses the callback");
+ }
+
  public static void main(String[] args){
-  helperContract();normalAttachments();rejectedAttachments();chooserBoundaries();navigationAndLifetime();mainActivityCompatibility();
+  helperContract();normalAttachments();rejectedAttachments();chooserBoundaries();navigationAndLifetime();mainActivityCompatibility();mainActivityReplacedChooser();
   System.out.println("Upload validation passed: "+checks+" assertions; real UploadFiles and Activity methods, synthetic providers only");
  }
 }

@@ -37,3 +37,16 @@ test('pending back navigation stays on the requested path and stops at native ro
   assert.equal(wb.directoryParent(path),parent,path);
  }
 });
+
+test('stuck upload verification returns to the same resumable upload',async()=>{
+ let now=0;const calls=[];
+ const clock=vm.createContext({BridgeI18n:{t:x=>x},window:{},Date:{now:()=>now},setTimeout:run=>{now+=120000;run();}});
+ vm.runInContext(fs.readFileSync('web/features/workspace/workbench.js','utf8'),clock);
+ const wb=Object.create(vm.runInContext('Workbench',clock).prototype);
+ const transfer={id:'original-upload',file:{size:10},controller:new AbortController()};
+ wb.uploadPart=async (source,phase)=>{calls.push([source.id,phase]);return {state:'checking',offset:10};};
+ await assert.rejects(wb.upload(transfer,()=>{}),/resume/);
+ assert.deepEqual(calls,[['original-upload','start'],['original-upload','finish'],['original-upload','finish']]);
+ wb.uploadPart=async (source,phase)=>({state:phase==='start'?'checking':'done',offset:10,size:10});
+ assert.equal((await wb.upload(transfer,()=>{})).state,'done');
+});

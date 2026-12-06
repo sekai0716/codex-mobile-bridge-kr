@@ -6,7 +6,7 @@ const {createManagementWorker}=require('../desktop/shared/controller.cjs');
 const options={executable:'fixture',dataDir:'fixture-profile'};
 const tick=()=>new Promise(resolve=>setImmediate(resolve));
 const delay=ms=>new Promise(resolve=>setTimeout(resolve,ms));
-function fixture(timeout=1000){
+function fixture(timeout=1000,queueTimeout){
   const children=[];
   const launch=(executable,args)=>{
     const child=new EventEmitter();
@@ -17,7 +17,7 @@ function fixture(timeout=1000){
     child.reply=result=>child.stdout.emit('data',JSON.stringify({ok:true,result})+'\n');
     children.push(child);return child;
   };
-  return {children,worker:createManagementWorker({launch,timeout})};
+  return {children,worker:createManagementWorker({launch,timeout,queueTimeout})};
 }
 
 test('management commands remain distinct, serialized, and use one persistent owner',async()=>{
@@ -64,6 +64,32 @@ test('explicit close cancels queued commands and waits for old owner before a ne
   old.emit('close',0);await firstRejected;await secondRejected;await tick();
   assert.equal(children.length,2);assert.equal(old.writes.length,1);
   children[1].reply({accounts:[]});await next;worker.close();children[1].emit('close',0);
+});
+
+test('a queued command whose wait expires never runs after the accepted command completes',async()=>{
+  const {children,worker}=fixture(1000,30);
+  const first=worker.call(options,'accounts',{action:'switch',id:'a'});
+  const queued=assert.rejects(worker.call(options,'accounts',{action:'list'}),/이전 로컬 작업/);
+  await tick();const child=children[0];
+  await queued;assert.equal(child.writes.length,1);
+  child.reply({switch:{phase:'complete'}});await first;await tick();
+  assert.equal(child.writes.length,1);
+  const next=worker.call(options,'accounts',{action:'list'});
+  await tick();assert.equal(child.writes.length,2);
+  child.reply({accounts:[]});await next;
+  worker.close();child.emit('close',0);
+});
+
+test('queue expiry also wins when the prior completion runs before a delayed timer callback',async()=>{
+  const {children,worker}=fixture(1000,25);
+  const first=worker.call(options,'accounts',{action:'list'});
+  const queued=assert.rejects(worker.call(options,'accounts',{action:'delete',id:'never'}),/이전 로컬 작업/);
+  await tick();const child=children[0];
+  const end=performance.now()+30;
+  while(performance.now()<end){} // Delay timer delivery while the worker replies.
+  child.reply({accounts:[]});await first;await queued;
+  assert.equal(child.writes.length,1);
+  worker.close();child.emit('close',0);
 });
 
 test('a worker exit rejects the active command without retrying it',async()=>{

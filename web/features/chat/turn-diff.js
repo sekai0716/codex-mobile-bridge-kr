@@ -72,10 +72,12 @@ function renderTurnDiffFile(timeline,row,file,index,card){
   let offset=0,loading=false,failed=false;const cursor={};
   const load=async()=>{
     if(loading||offset===null||timeline.abort.signal.aborted||!disclosure.open)return;
+    const current=()=>!timeline.abort.signal.aborted&&timeline.rows.get(row.key)?.row.version===row.version;
     loading=true;more.disabled=true;notice.textContent=timelineText('로드 중…');
     try{
       const data=await timeline.readDetails(row,offset,index);
-      if(timeline.abort.signal.aborted||!card.isConnected||timeline.rows.get(row.key)?.row.version!==row.version)return;
+      if(!current())return;
+      if(!card.isConnected||!data)throw Error(timelineText('读取失败，点击重试'));
       if(data.key!==row.key||data.version!==row.version||data.fileIndex!==index||data.offset!==offset||
          typeof data.text!=='string'||(data.next!==null&&(!Number.isInteger(data.next)||data.next<=offset)))
         throw Error(timelineText('메시지가 변경되었습니다. 다시 열어보세요.'));
@@ -83,7 +85,7 @@ function renderTurnDiffFile(timeline,row,file,index,card){
       appendTurnDiff(view,cursor,data.text,data.next,review);offset=data.next;failed=false;
       notice.textContent='';more.hidden=offset===null;more.dataset.i18n='Load more diff';
     }catch(error){
-      if(timeline.abort.signal.aborted)return;
+      if(!current())return;
       failed=true;notice.textContent=timelineText(error.message);more.hidden=false;more.dataset.i18n='다시 시도';
     }finally{loading=false;more.disabled=false;more.textContent=timelineText(more.dataset.i18n);}
   };

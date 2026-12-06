@@ -240,7 +240,7 @@ class ChatTimeline {
       const activity=summary?.closest('.activity');
       const row=control||activity?.closest?.('[data-key]');
       if(!row||this.findNode(row.dataset.key)!==row)return;
-      const closing=control?control.getAttribute('aria-expanded')==='true':summary.parentElement.open===true;
+      const closing=control?control.getAttribute('aria-expanded')==='true':summary.parentElement?.open===true;
       this.holdDisclosure(row,closing);
       if(control&&!this.following)this.syncNotice();
     };
@@ -701,14 +701,19 @@ class ChatTimeline {
     const load=async()=>{
       if(more.disabled||this.abort.signal.aborted)return;
       const prior=this.details.get(row.key);if(prior?.next===null)return;
+      const offset=prior?.next||0;
+      const current=()=>!this.abort.signal.aborted&&this.rows.get(row.key)?.row.version===row.version;
       more.disabled=true;more.textContent=timelineText('로드 중…');
       try{
-        const detail=await this.readDetails(row,prior?.next||0);
-        if(!detail||this.abort.signal.aborted||!node.isConnected||detail.key!==row.key||this.rows.get(row.key)?.row.version!==detail.version)return;
+        const detail=await this.readDetails(row,offset);
+        if(!current())return;
+        // 폐기된 응답도 로딩을 끝내고, 마지막으로 표시한 본문에서 다시 시도한다.
+        if(!node.isConnected||!detail||detail.key!==row.key||detail.version!==row.version||detail.offset!==offset||typeof detail.text!=='string'||
+          detail.next!==null&&(!Number.isInteger(detail.next)||detail.next<=offset))throw Error(timelineText('读取失败，点击重试'));
         for(const file of detail.files||[])this.files.set(file.id,file);
-        this.details.set(row.key,{version:detail.version,text:(detail.offset?prior?.text||'':'')+detail.text,
+        this.details.set(row.key,{version:detail.version,text:(offset?prior?.text||'':'')+detail.text,
           next:detail.next,attachments:detail.attachments??prior?.attachments});paint();
-      }catch(e){if(!this.abort.signal.aborted){more.hidden=false;more.textContent=timelineText('로드할 수 없습니다. 다시 시도하려면 클릭하세요.');}}
+      }catch{if(current()){more.hidden=false;more.textContent=timelineText('로드할 수 없습니다. 다시 시도하려면 클릭하세요.');}}
       finally{more.disabled=false;}
     };
     if(row.commandLabelLines)body.relabelCommand=paint;

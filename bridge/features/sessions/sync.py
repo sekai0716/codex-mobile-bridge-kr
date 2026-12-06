@@ -4,6 +4,7 @@ import re
 import time
 
 from .timeline import PAGE_BYTES, assistant_output, encoded
+from .message_management import queue_version
 
 _ITEM = re.compile(r'(?:[0-9a-f]{24}-(?:[0-9]+|error)|process-[0-9a-f]{24})\Z')
 _VERSION = re.compile(r'[0-9a-f]{24}\Z')
@@ -327,7 +328,7 @@ def wait_for_watch(read, wait_ms, source=None):
 
 def watch(timeline, *, ifVersion=None, queue_revision=None):
     control = timeline.meta.get('syncControl', {key: timeline.meta.get(key) for key in
-        ('status', 'connected', 'connecting', 'requests', 'goal', 'access', 'permissionMode', *CONTEXT_FIELDS)})
+        ('status', 'connected', 'connecting', 'loadingHistory', 'error', 'requests', 'goal', 'access', 'permissionMode', *CONTEXT_FIELDS)})
     version_input = [timeline.meta.get('syncSourceRevision'), control,
                      [(row['key'], row['version'], row.get('turnStatus'), row.get('status'), row.get('timestamp'), row.get('model'), row.get('effort'))
                       for row in timeline.rows[-20:]]]
@@ -344,9 +345,12 @@ def read(timeline, mode, *, queue_meta=None, **options):
         return body(timeline, **options)
     # 대기열만 바뀌어도 최근 페이지를 갱신하되 기록 본문은 재사용한다.
     queue_revision = None
-    if mode in ('recent', 'watch') and queue_meta and queue_meta.get('submissions'):
-        entries = [[row['id'], row['version']] for row in queue_meta['submissions']]
-        queue_revision = digest([queue_meta.get('draftAccountIdentity'), entries])
+    if mode in ('recent', 'watch') and queue_meta:
+        identity = queue_meta.get('draftAccountIdentity')
+        submissions = queue_meta.get('submissions', ())
+        if identity or submissions:
+            entries = [[row['id'], row.get('version') or queue_version(row['id'], row)] for row in submissions]
+            queue_revision = digest([identity, entries])
     if mode == 'watch':
         return watch(timeline, queue_revision=queue_revision, **options)
     result = page(timeline, mode, queue_revision=queue_revision, **options)

@@ -588,6 +588,7 @@ for (const [name, file, invoke] of [
   ['shared chat reading state across refreshes', 'chat-reading-state', 'runChatReadingStateChecks'],
   ['activity groups preserve command previews, detail loading and reading state', 'chat-reading-state', 'runChatActivityGroupChecks'],
   ['closing activity preserves latest chat updates at the bottom', 'chat-reading-state', 'runActivityLiveFollowChecks'],
+  ['discarded chat body keeps the last chunk and retries the same offset', 'chat-reading-state', 'runChatBodyRecoveryChecks'],
   ['native turn process folding preserves messages and reading state', 'turn-fold', 'runTurnFoldBrowserChecks'],
   ['account-scoped drafts and late send acknowledgement', 'persistent-drafts', 'runPersistentDraftTests'],
   ['API form labels, layout and upstream model selection', 'api-form', 'runApiFormBrowserChecks'],

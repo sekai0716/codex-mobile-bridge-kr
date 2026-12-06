@@ -19,6 +19,7 @@ from urllib.parse import parse_qs, urlsplit
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 from bridge.api.assets import STATIC, served_asset_bytes  # noqa: E402
+from bridge.api.html_preview import SHELL_PATH as HTML_SHELL, SHELL_FILE as HTML_FILE, SHELL_CSP as HTML_CSP  # noqa: E402
 from bridge.api.visualize import shell_bytes as visualize_shell, SHELL_CSP as VISUALIZE_CSP  # noqa: E402
 
 WEB = ROOT / 'web'
@@ -57,6 +58,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = urlsplit(self.path).path
+        if path == HTML_SHELL:
+            self.output((WEB / HTML_FILE).read_bytes(), 'text/html; charset=utf-8', policy=HTML_CSP)
+            return
         if path == '/visualize-shell':
             self.output(visualize_shell(WEB), 'text/html; charset=utf-8', policy=VISUALIZE_CSP)
             return

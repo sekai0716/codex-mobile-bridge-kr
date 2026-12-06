@@ -145,10 +145,14 @@ class ChatAttachments {
           try{row.objectUrl=URL.createObjectURL(file);}catch{}
         }
         if(row.image&&this.thumbnail){
-          try{
-            const thumb=await this.thumbnail(key,row.id,file);
+          // Optional previews cannot hold the upload queue or message composer.
+          void Promise.resolve().then(()=>{
+            if(this.drafts.get(key)===rows&&rows.includes(row))return this.thumbnail(key,row.id,file);
+          }).then(thumb=>{
+            if(!thumb||this.drafts.get(key)!==rows||!rows.includes(row))return;
             Object.assign(row,thumb,{thumb:thumb.mime||thumb.image||'image/webp'});
-          }catch{}
+            this.save(key,rows);if(this.key===key)this.render();
+          }).catch(()=>{});
         }
       }
       catch(error){row.status='failed';row.error=error.message;}

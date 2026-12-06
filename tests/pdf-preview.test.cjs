@@ -85,6 +85,23 @@ const fixture = (count=30, pending=false, textChunks=[]) => {
   return {events,renders,loadLibrary,options:()=>options};
 };
 
+test('PDF loading times out after progress stops and destroys the incomplete task',async t=>{
+  setup();t.mock.timers.enable({apis:['setTimeout']});
+  try{
+    let destroyed=0;
+    const loading={promise:new Promise(()=>{}),destroy(){destroyed++;}};
+    const reader=pdf.create({url:'/fixture?pdf=1',info:{size:100,clickDownloadMiB:1},
+      loadLibrary:async()=>({GlobalWorkerOptions:{},getDocument:()=>loading})});
+    const pending=reader.load();await new Promise(setImmediate);
+    t.mock.timers.tick(20000);loading.onProgress({loaded:50});
+    t.mock.timers.tick(20000);assert.equal(destroyed,0);
+    t.mock.timers.tick(10000);await pending;
+    assert.equal(destroyed,1);
+    assert.ok(childWithClass(reader.element,'wb-status').className.includes('error'));
+    reader.dispose();assert.equal(destroyed,1);
+  }finally{cleanup();}
+});
+
 test('zoom keeps completed pixels visible until the newest deferred render replaces them', async () => {
   setup();
   try {
@@ -535,7 +552,7 @@ test('workbench uses download info and disposes PDF when the tab closes', async 
 test('HTML preview switches to the original source and disposes its script frame', async () => {
   const lifecycle=[], original='<button>중국어</button>\r\n<script>go()</script>';
   const context={window:{},AbortController,BridgeI18n:{t:text=>text},
-    BridgeHtmlPreview:{create:({text})=>{assert.equal(text,original);lifecycle.push('create');return {element:element('frame'),dispose:()=>lifecycle.push('dispose')};}},
+    BridgeHtmlPreview:{create:({text})=>{assert.equal(text,original);lifecycle.push('create');return {element:element('frame'),setVisible:shown=>assert.equal(shown,false),dispose:()=>lifecycle.push('dispose')};}},
     BridgeSourceView:{create:({text})=>{const view=element('source');view.textContent=text;return view;}},
     document:{createElement:element}};
   vm.createContext(context);

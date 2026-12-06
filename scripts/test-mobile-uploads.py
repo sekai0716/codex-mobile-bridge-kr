@@ -148,11 +148,12 @@ final class DshMobileActivity extends Activity {
     ' @Override protected void onActivityResult(', ' @Override protected void onDestroy(')) + '\n}'
 stubs['io/github/try2love/codexbridge/MainActivity.java'] = imports + '''
 final class MainActivity extends Activity {
- WebView web=new WebView("https://gateway.fixture/");private ValueCallback<Uri[]> files;private WebView fileView;private int fileGeneration;int generation;
+ WebView web=new WebView("https://gateway.fixture/");private ValueCallback<Uri[]> files;private WebView fileView;private int fileGeneration,fileRequest;int generation;
  final FixtureExecutor worker=new FixtureExecutor();final java.util.List<String> messages=new java.util.ArrayList<>();
  void message(String text){messages.add(text);}String L(String text){return text;}
  final WebChromeClient chooser=new WebChromeClient(){
-''' + method(main, '   public boolean onShowFileChooser(') + '\n};\n' + method(main, ' void selectedFiles(') + '\n}'
+''' + method(main, '   public boolean onShowFileChooser(') + '\n};\n' + '\n'.join(method(main, signature) for signature in (
+    ' private void finishFiles(', ' void selectedFiles(')) + '\n}'
 
 java_home = os.environ.get('JAVA_HOME')
 

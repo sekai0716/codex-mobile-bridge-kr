@@ -7301,7 +7301,7 @@ class Bridge:
             with self.accounts.lock:
                 if (self.accounts.enrollment or {}).get('phase') in ('starting', 'waiting'):
                     raise ValueError('이 클라이언트는 로그인 중입니다. 제거하기 전에 로그인을 완료하거나 취소하십시오.')
-        with self.terminals.lock:
+        with self.terminals.startup_lock, self.terminals.lock:
             if any(not job.done.is_set() for job in
                    (*self.terminals.jobs.values(), *self.terminals.sessions.values())):
                 raise ValueError('此客户端有未关闭的终端，请先关闭后再移除')

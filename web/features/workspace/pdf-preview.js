@@ -4,9 +4,29 @@ const BridgePdfPreview = (() => {
   const MAX_BYTES = 20 * 1024 * 1024, MAX_PIXELS = 4 * 1024 * 1024;
   const MIN_ZOOM = .5, MAX_ZOOM = 2, GAP = 16, TOTAL_PIXELS = 12 * 1024 * 1024;
   const base = () => window.BridgeRelayBase || '';
-  let libraryPromise;
+  async function waitForPdf(read,signal){
+    if(signal?.aborted)throw signal.reason;
+    let timer,abort,renew,settled=false;
+    const stopped=new Promise((_,reject)=>{
+      abort=()=>reject(signal.reason);
+      renew=()=>{
+        if(settled)return;
+        clearTimeout(timer);timer=setTimeout(()=>reject(Error('PDF read timed out')),30000);
+      };
+      signal?.addEventListener('abort',abort,{once:true});renew();
+    });
+    try{return await Promise.race([stopped,read(renew)]);}
+    finally{settled=true;clearTimeout(timer);signal?.removeEventListener('abort',abort);}
+  }
+  let libraryPromise, libraryRetry = 0;
   // 서버가 내용 해시를 붙일 수 있도록 버전 태그까지 한 문자열로 유지한다.
-  const library = () => libraryPromise ||= import(base() + '/vendor/pdfjs/pdf.min.mjs?v=6.5.438');
+  const library = () => libraryPromise ||= waitForPdf(()=>import(base() + '/vendor/pdfjs/pdf.min.mjs?v=6.5.438' + (libraryRetry ? '&retry=' + libraryRetry : '')))
+    .catch(error => {
+      // 브라우저는 실패한 모듈 URL도 기억하므로 다음 미리보기에서 새 요청을 보낸다.
+      libraryPromise = null;
+      libraryRetry++;
+      throw error;
+    });
   const allowed = info => Number.isSafeInteger(info?.size) && info.size >= 0
     && Number.isInteger(info?.clickDownloadMiB) && info.clickDownloadMiB > 0
     && info.size <= Math.min(MAX_BYTES, info.clickDownloadMiB * 1024 * 1024);
@@ -23,6 +43,7 @@ const BridgePdfPreview = (() => {
     return 'PDF 미리보기가 실패했습니다. 다운로드하고 다른 앱에서 열어보세요.';
   };
   const create = ({url, info, loadLibrary = library}) => {
+    const opening = new AbortController();
     const element = document.createElement('div'); element.className = 'wb-pdf';
     const toolbar = document.createElement('div'); toolbar.className = 'wb-pdf-toolbar';
     const stage = document.createElement('div'); stage.className = 'wb-pdf-stage';
@@ -387,6 +408,10 @@ const BridgePdfPreview = (() => {
     if (typeof ResizeObserver !== 'undefined') {
       resizeObserver = new ResizeObserver(scheduleResize); resizeObserver.observe(stage);
     }
+    const discardLoadingTask = () => {
+      const task=loadingTask;loadingTask=null;
+      if(task)void Promise.resolve(task.destroy()).catch(()=>{});
+    };
     const load = async () => {
       if (started || disposed) return;
       started = true;
@@ -397,14 +422,20 @@ const BridgePdfPreview = (() => {
       }
       status.textContent = BridgeI18n.t('PDF 여는 중…');
       try {
-        const pdfjs = await loadLibrary(); if (disposed) return;
+        const pdfjs = await waitForPdf(()=>loadLibrary(),opening.signal); if (disposed) return;
         pdfjs.GlobalWorkerOptions.workerSrc = base() + '/vendor/pdfjs/pdf.worker.min.mjs?v=6.5.438';
         loadingTask = pdfjs.getDocument({url:url + '&preview=1', rangeChunkSize:65536, disableStream:true, disableAutoFetch:true,
           cMapUrl:base() + '/vendor/pdfjs/cmaps/', cMapPacked:true,
           standardFontDataUrl:base() + '/vendor/pdfjs/standard_fonts/',
           isEvalSupported:false, enableXfa:false, useWasm:false});
-        documentProxy = await loadingTask.promise; if (disposed) { await loadingTask.destroy(); return; }
-        const first = await documentProxy.getPage(1);
+        documentProxy = await waitForPdf(renew=>{
+          let bytes=0;
+          loadingTask.onProgress=event=>{if(event.loaded>bytes){bytes=event.loaded;renew();}};
+          return loadingTask.promise;
+        },opening.signal);
+        if (disposed) return;
+        loadingTask.onProgress=null;
+        const first = await waitForPdf(()=>documentProxy.getPage(1),opening.signal);
         if (disposed) { first.cleanup(); return; }
         const natural = first.getViewport({scale:1});
         first.cleanup();
@@ -414,12 +445,13 @@ const BridgePdfPreview = (() => {
         initialize();
       } catch (error) {
         if (disposed) return;
+        discardLoadingTask();documentProxy=null;
         status.classList.add('error'); status.textContent = BridgeI18n.t(errorMessage(error));
       }
     };
     const dispose = () => {
       if (disposed) return;
-      disposed = true; gesture = null;
+      disposed = true; gesture = null;opening.abort();
       resizeObserver?.disconnect();
       if (resizeScheduled !== null) {
         if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(resizeScheduled);
@@ -435,7 +467,7 @@ const BridgePdfPreview = (() => {
       }
       if (scheduled !== null && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(scheduled);
       slots.forEach(slot => retire(slot)); pages.replaceChildren();
-      loadingTask?.destroy(); documentProxy = null;
+      discardLoadingTask(); documentProxy = null;
     };
     return {element, load, dispose};
   };
