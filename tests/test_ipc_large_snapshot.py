@@ -10,8 +10,11 @@ import zlib
 import struct
 import tempfile
 import threading
+import tracemalloc
 import unittest
 from concurrent.futures import Future
+from io import BytesIO
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from bridge.app.service import LiveSession
@@ -206,42 +209,84 @@ class LargeSnapshotTests(unittest.TestCase):
 
 class FrameBudgetTests(unittest.TestCase):
     @staticmethod
-    def read_frame(packet, chunk=1024 * 1024):
-        stream = Mock()
-        stream.recv.side_effect = (packet[i:i+chunk] for i in range(0, len(packet), chunk))
-        return FrameReader(stream, len(packet), chunk).read()
+    def read_frame(packet, chunk=1024 * 1024, *, length_known=True):
+        stream = SimpleNamespace(recv=BytesIO(packet).read)
+        return FrameReader(stream, len(packet) if length_known else None, chunk).read()
 
-    def test_bounded_snapshot_keeps_binary_previews_and_retrievable_unicode_body(self):
-        text = ('source line\n한글🚀' * 15000) + '\nlast line'
+    def test_snapshot_keeps_binary_previews_and_retrievable_unicode_body(self):
+        text = ('source line "\n한글🚀' * 15000) + '\nlast line'
         image = 'data:image/png;base64,' + 'QUJD' * 25000
         url = 'https://example.test/' + 'x' * 5000
         item = {'id': 'native-item', 'text': text, 'imageUrl': image, 'url': url}
         state = {'turns': [{'items': [item]}]}
-        packet = json.dumps({'params': {'change': {'conversationState': state}}},
-                            ensure_ascii=False).encode('utf-8')
+        for encode_unicode in (False, True):
+            with self.subTest(encode_unicode=encode_unicode):
+                packet = json.dumps({'params': {'change': {'conversationState': state}}},
+                                    ensure_ascii=encode_unicode).encode('utf-8')
+                decoded = self.read_frame(packet, chunk=32768)['params']['change']['conversationState']['turns'][0]['items'][0]
+                for key in ('text', 'imageUrl'):
+                    self.assertIsInstance(decoded[key], StoredString)
+                    self.assertEqual(decoded[key].digest, hashlib.sha256(item[key].encode()).hexdigest())
+                    self.assertEqual(decoded[key].slice(68000, 70000), item[key][68000:70000])
+                self.assertEqual(decoded['url'], url)
+                self.assertIs(type(decoded['url']), str)
+                self.assertEqual(decoded['id'], item['id'])
 
-        decoded = self.read_frame(packet, chunk=32768)['params']['change']['conversationState']['turns'][0]['items'][0]
-        with patch('bridge.clients.codex.ipc_json._BOUNDED_FRAME_BYTES', 0):
-            streamed = self.read_frame(packet, chunk=32768)['params']['change']['conversationState']['turns'][0]['items'][0]
-        for key in ('text', 'imageUrl'):
-            self.assertIsInstance(decoded[key], StoredString)
-            self.assertEqual(decoded[key].digest, streamed[key].digest)
-            self.assertEqual(decoded[key].slice(68000, 70000), item[key][68000:70000])
-        self.assertEqual(decoded['url'], url)
-        self.assertIs(type(decoded['url']), str)
-        self.assertEqual(decoded['id'], item['id'])
+    def test_fragmented_unicode_and_escape_runs_keep_character_boundaries(self):
+        packet = rb'{"value":["\n\u2665\ud83d\ude80\t\ud800\u2665\udc00\u2665"]}'
+        expected = json.loads(packet)
+        # Limit the escape block separately from the socket read size. Both
+        # boundaries can fall between the high and low surrogate.
+        for budget in (6, 8, 11, 32):
+            for chunk in (1, 11, len(packet)):
+                with self.subTest(budget=budget, chunk=chunk), patch(
+                        'bridge.clients.codex.ipc_json._ESCAPE_RUN_BYTES', budget):
+                    self.assertEqual(self.read_frame(packet, chunk), expected)
 
-    def test_bounded_frame_preserves_streaming_validation(self):
+    def test_flat_objects_preserve_quoted_braces_and_the_nesting_limit(self):
+        parts = (rb'{"v":"{literal } brace","n":1}', rb'{"v":"note } in quoted value","n":1}')
+        for packet in parts:
+            self.assertEqual(self.read_frame(packet), json.loads(packet))
+
+        prefix, suffix = b'{"value":' + b'[' * 127, b']' * 127 + b'}'
+        self.assertEqual(self.read_frame(prefix + b'{}' + suffix), json.loads(prefix + b'{}' + suffix))
+        with self.assertRaisesRegex(ValueError, 'nesting exceeds'):
+            self.read_frame(prefix + b'{"v":1}' + suffix)
+
+    def test_mixed_unicode_snapshot_does_not_allocate_a_wide_frame(self):
+        prefix = b'{"params":{"change":{"conversationState":{"turns":[{"items":[{"text":"'
+        suffix = b'"}]}]}}}}'
+        # A trailing emoji forces a four-byte representation for the entire
+        # document if it is decoded at once. The input itself is built before
+        # tracing, so the check covers memory allocated by parsing only.
+        line = b'Ordinary terminal log with a long progress line. '
+        ending = '완료 😃'
+        ending_bytes = ending.encode()
+        body_budget = 8 * 1024 * 1024 - len(prefix) - len(suffix) - len(ending_bytes)
+        wire_body = line * (body_budget // len(line)) + ending_bytes
+        packet = prefix + wire_body + suffix
+        tracemalloc.start()
+        try:
+            decoded = self.read_frame(packet)
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertLess(peak, len(packet) * 2)
+        text = decoded['params']['change']['conversationState']['turns'][0]['items'][0]['text']
+        self.assertIsInstance(text, StoredString)
+        self.assertEqual(text.digest, hashlib.sha256(wire_body).hexdigest())
+        self.assertEqual(text.slice(text.chars - len(ending), text.chars), ending)
+
+    def test_frame_preserves_streaming_validation(self):
         invalid = [b'{"v":NaN}', b'{"v":Infinity}', b'{"v":' + b'1' * 130 + b'}',
                    b'{"v":' + b'[' * 128 + b'0' + b']' * 128 + b'}',
-                   b'{"v":"\xff"}', '{"v":1}'.encode('utf-16'), b'[]', b'{}{}']
+                   b'{"v":"\xff"}', b'{"v":"\\n\\ubadZ"}', b'{"v":"\\n\x01"}',
+                   '{"v":1}'.encode('utf-16'), b'[]', b'{}{}']
         for packet in invalid:
-            with self.subTest(length=len(packet), prefix=packet[:12]):
-                with self.assertRaises(ValueError):
-                    self.read_frame(packet)
-                with patch('bridge.clients.codex.ipc_json._BOUNDED_FRAME_BYTES', 0):
+            for length_known in (True, False):
+                with self.subTest(length_known=length_known, prefix=packet[:12]):
                     with self.assertRaises(ValueError):
-                        self.read_frame(packet)
+                        self.read_frame(packet, length_known=length_known)
 
     def test_receive_uses_bounded_chunks_and_accepts_fragmented_header(self):
         stream = Mock()
@@ -288,9 +333,9 @@ class FrameBudgetTests(unittest.TestCase):
                 payload = {'path': target, 'value': text} if order == 'before' else {'value': text, 'path': target}
                 source = {'params': {'change': {'patches': [payload, {'value': text, 'path': ['title']}]}}}
                 packet = json.dumps(source, ensure_ascii=False).encode()
-                for bound in (0, len(packet)):
-                    with self.subTest(bound=bound), patch('bridge.clients.codex.ipc_json._BOUNDED_FRAME_BYTES', bound):
-                        result = self.read_frame(packet, chunk=17)['params']['change']['patches']
+                for length_known in (True, False):
+                    with self.subTest(length_known=length_known):
+                        result = self.read_frame(packet, chunk=17, length_known=length_known)['params']['change']['patches']
                         self.assertEqual(result[0]['path'], target)
                         self.assertIsInstance(result[0]['value'], StoredString)
                         self.assertEqual(result[0]['value'].slice(1331, 14402), text[1331:14402])

@@ -9,11 +9,12 @@ from bisect import bisect_right
 
 
 _STRING = re.compile(rb'["\\\x00-\x1f]')
+_ESCAPE_RUN = re.compile(rb'(?:\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4})[^"\\\x00-\x1f]*)+')
+_FLAT_OBJECT_END = re.compile(rb'[^{}\[]*}')
 _NUMBER = re.compile(rb'-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[Ee][+-]?[0-9]+)?\Z')
 _SPACE = b' \r\n\t'
-# Bound peak memory on the native decoder path. Larger IPC frames and native
-# streams without a declared length still use the incremental reader.
-_BOUNDED_FRAME_BYTES = 8 * 1024 * 1024
+_ESCAPE_RUN_BYTES = 64 * 1024
+_MAX_FLAT_OBJECT_BYTES = 4096
 _MAX_DEPTH = 128
 _MAX_SCALAR_BYTES = 129
 # Fields read as identifiers, routing/permission metadata or file evidence
@@ -24,6 +25,23 @@ _ITEM_METADATA = frozenset({
     'tool', 'toolName', 'server', 'name', 'model', 'effort', 'project_id',
     'attached_thread_parent_id', 'diff', 'unified_diff',
 })
+
+
+def _checked_number(convert, atom):
+    if len(atom) > _MAX_SCALAR_BYTES:
+        raise ValueError('Invalid JSON scalar')
+    return convert(atom)
+
+
+def _invalid_constant(_):
+    raise ValueError('Invalid JSON scalar')
+
+
+_FLAT_OBJECT_DECODER = json.JSONDecoder(
+    parse_int=lambda atom: _checked_number(int, atom),
+    parse_float=lambda atom: _checked_number(float, atom),
+    parse_constant=_invalid_constant,
+)
 
 
 class StoredString(str):
@@ -162,6 +180,18 @@ class FrameReader:
             self.pos = end
             if not match:
                 continue
+            # 프레임 전체를 유니코드 문자열로 펼치지 않고 이스케이프를 묶어 해석한다.
+            # 묶음 끝에서 잘린 이스케이프와 서로게이트 쌍은 기존 단건 처리에서 잇는다.
+            if match[0] == b'\\' and high_surrogate is None:
+                run = _ESCAPE_RUN.match(self.buffer, end, end + _ESCAPE_RUN_BYTES)
+                if run:
+                    decoded = json.loads('"' + decoder.decode(run.group()) + '"')
+                    if '\ud800' <= decoded[-1:] <= '\udbff':
+                        high_surrogate = ord(decoded[-1])
+                        decoded = decoded[:-1]
+                    consume(decoded)
+                    self.pos = run.end()
+                    continue
             consume(decoder.decode(b'', final=True))
             marker = self.take()
             if marker == b'"':
@@ -193,21 +223,12 @@ class FrameReader:
                 raise ValueError('Invalid JSON escape')
         raise ValueError('Unterminated JSON string')
 
-    def retain_decoded(self, value, path=(), *, depth=None):
+    def retain_decoded(self, value, path=()):
         """Apply history-leaf storage to an already bounded decoded record."""
-        if depth is not None:
-            if depth > _MAX_DEPTH:
-                raise ValueError('JSON nesting exceeds IPC decoder budget')
-            depth += 1
         if isinstance(value, dict):
-            # A patch's value has the history policy of its destination, even
-            # if the sender serializes the value before the path.
-            patch = depth is not None and path[:3] == ('params', 'change', 'patches') and len(path) == 4
-            return {key: self.retain_decoded(part,
-                    self.patch_target(value.get('path')) if patch and key == 'value' else (*path, key), depth=depth)
-                    for key, part in value.items()}
+            return {key: self.retain_decoded(part, (*path, key)) for key, part in value.items()}
         if isinstance(value, list):
-            return [self.retain_decoded(part, (*path, index), depth=depth) for index, part in enumerate(value)]
+            return [self.retain_decoded(part, (*path, index)) for index, part in enumerate(value)]
         if not isinstance(value, str) or len(value) <= 4096:
             return value
         retain = self.history_leaf(path)
@@ -284,6 +305,19 @@ class FrameReader:
         if marker == b'"':
             self.take()
             return self.string(self.history_leaf(path))
+        if marker == b'{' and depth < _MAX_DEPTH:
+            # 수신 버퍼에 완전히 들어온 작은 단층 객체를 한 번에 해석한다.
+            # 크기·깊이 제한 때문에 이 경로에는 임시 저장이 필요한 본문이 없다.
+            match = _FLAT_OBJECT_END.match(self.buffer, self.pos + 1, self.pos + _MAX_FLAT_OBJECT_BYTES)
+            if match:
+                try:
+                    result = _FLAT_OBJECT_DECODER.decode(self.buffer[self.pos:match.end()].decode('utf-8'))
+                except ValueError:
+                    # 문자열 속 닫는 중괄호가 객체 끝처럼 보일 수 있다.
+                    pass
+                else:
+                    self.pos = match.end()
+                    return result
         if marker in (b'{', b'['):
             obj = marker == b'{'
             result = {} if obj else []
@@ -327,40 +361,10 @@ class FrameReader:
     def read(self, *, allow_eof=False):
         if allow_eof and not self.peek():
             return None
-        if self.remaining is not None and self.remaining + len(self.buffer) - self.pos <= _BOUNDED_FRAME_BYTES:
-            return self._read_bounded()
         message = self.value()
         if not isinstance(message, dict) or self.space():
             raise ValueError('Invalid JSON frame')
         return message
-
-    def _read_bounded(self):
-        """Decode one bounded IPC frame and spool its large history leaves."""
-        def number(convert):
-            def parse(atom):
-                if len(atom) > _MAX_SCALAR_BYTES:
-                    raise ValueError('Invalid JSON scalar')
-                return convert(atom)
-            return parse
-
-        def invalid_constant(_):
-            raise ValueError('Invalid JSON scalar')
-
-        raw = bytearray()
-        while self.peek():
-            raw.extend(self.buffer[self.pos:])
-            self.pos = len(self.buffer)
-        try:
-            # Explicit decoding keeps the wire UTF-8 only. json.loads(bytes)
-            # also accepts BOM-marked UTF-16 and UTF-32 inputs.
-            message = json.loads(raw.decode('utf-8'), parse_int=number(int),
-                                 parse_float=number(float), parse_constant=invalid_constant)
-        except RecursionError as exc:
-            raise ValueError('JSON nesting exceeds IPC decoder budget') from exc
-        del raw
-        if not isinstance(message, dict):
-            raise ValueError('Invalid JSON frame')
-        return self.retain_decoded(message, depth=0)
 
 
 class JsonLine:
