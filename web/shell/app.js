@@ -1257,7 +1257,9 @@ async function openChat(id,host="local",sideWorkspace=null){
   if(messageActions.pending&&messageActions.dialog.open)return;
   if(chatOpenPending?.id===id&&chatOpenPending.host===host&&chatOpenPending.generation===chatOpenGeneration)return;
   const openGeneration=++chatOpenGeneration,routeProvider=clientNavigation.provider;
-  if(currentId===id&&currentHost===host&&chatTimeline&&!chatTimeline.abort.signal.aborted){
+  // Reconnect may have completed from the list with no visible timeline to resume.
+  const staleOfflineView=chatTimeline?.syncTarget?.offline&&!window.OfflineChatReader?.enabled;
+  if(currentId===id&&currentHost===host&&chatTimeline&&!chatTimeline.abort.signal.aborted&&!staleOfflineView){
     chatTimeline.openGeneration=openGeneration;
     workbench.select(workbench.current?.chatId===workbench.current?.id?'chat':'child:'+id);$('app').classList.add('chat-open');renderChatTitle();window.BridgePresentation?.openChat();browserNavigation.sync();reportVisibleChat();return;
   }
@@ -1290,11 +1292,11 @@ const active=()=>!$('app').hidden&&$('app').classList.contains('chat-open')&&cli
   (timeline?chatTimeline===timeline&&timeline.openGeneration===chatOpenGeneration:openGeneration===chatOpenGeneration);
 const cacheKey=listIdentity?JSON.stringify([listIdentity,host,id]):'',authIdentity=listIdentity;
 const syncScope=window.BridgeChatSync?.scope('codex',host,id,cacheKey)||'';
-const offline=window.OfflineChatReader?.enabled;
+let offline=!!window.OfflineChatReader?.enabled;
 syncCodexOfflineComposer();
-const syncTarget=offline||syncScope&&window.BridgeChatSyncCache?.supported()?{scope:syncScope,offline,legacyScope:cacheKey,provider:'codex',title:known?.title,
+const targetFor=offline=>offline||syncScope&&window.BridgeChatSyncCache?.supported()?{scope:syncScope,offline,legacyScope:cacheKey,provider:'codex',title:known?.title,
   url:sessionUrl(id,'sync',host),request:api,authorized:()=>listIdentity===authIdentity&&!$('app').hidden}:undefined;
-const initialSync=syncTarget?window.BridgeChatSync.begin(syncTarget,active):null;
+let syncTarget=targetFor(offline),initialSync=syncTarget?window.BridgeChatSync.begin(syncTarget,active):null;
 try{if(window.BridgeFeatures)await window.BridgeFeatures.load('chat');}
 catch(error){
   initialSync?.cancel();
@@ -1302,6 +1304,13 @@ catch(error){
   return;
 }finally{if(chatOpenPending===pending)chatOpenPending=null;}
 if(!active()){initialSync?.cancel();return;}
+// Hot reconnect can finish before the chat renderer attaches to this route.
+const nowOffline=!!window.OfflineChatReader?.enabled;
+if(offline!==nowOffline){
+  initialSync?.cancel();
+  offline=nowOffline;syncTarget=targetFor(offline);
+  initialSync=syncTarget?window.BridgeChatSync.begin(syncTarget,active):null;
+}
 timeline=chatTimeline=new ChatTimeline({cacheKey,active,syncTarget,initialSync,
   renderCachedContext:usage=>{
     if(active()&&listIdentity===authIdentity&&(!state||state.loadingHistory&&!state.contextUsage)){

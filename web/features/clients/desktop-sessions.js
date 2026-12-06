@@ -417,13 +417,20 @@ class DesktopSessionsView {
     const sid=this.sid,provider=this.provider,revision=this.detailRevision;
     if(this.syncTimeline)return this.syncTimeline.sync.starting;
     const active=()=>generation===this.generation&&revision===this.detailRevision&&provider===this.provider&&sid===this.sid&&this.isChatOpen&&!this.root.hidden;
-    const legacyScope=this.historyCacheScope(),offline=window.OfflineChatReader?.enabled;
+    const legacyScope=this.historyCacheScope();
+    const offline=!!window.OfflineChatReader?.enabled;
     const scope=window.BridgeChatSync?.scope(provider,'local',sid,legacyScope);
-    const target=this.syncUnavailableRevision!==revision&&(offline||scope&&window.BridgeChatSyncCache?.supported())
+    const targetFor=offline=>this.syncUnavailableRevision!==revision&&(offline||scope&&window.BridgeChatSyncCache?.supported())
       ?{scope,offline,legacyScope,provider,title:this.state?.title,url:this.path('sync',sid,provider),request:this.request,
         authorized:()=>active()&&legacyScope===this.historyCacheScope()}:null;
-    const initial=target&&window.BridgeChatSync.begin(target,active);
+    let target=targetFor(offline),initial=target&&window.BridgeChatSync.begin(target,active);
     try{if(window.BridgeFeatures)await window.BridgeFeatures.load('chat');}catch(error){initial?.cancel();throw error;}
+    if(active()){
+      const nowOffline=!!window.OfflineChatReader?.enabled;
+      if(offline!==nowOffline){
+        initial?.cancel();target=targetFor(nowOffline);initial=target&&window.BridgeChatSync.begin(target,active);
+      }
+    }
     if(target&&active()){
       if(this.syncTimeline){initial?.cancel();return this.syncTimeline.sync.starting;}
       return this.startHistorySync(target,initial,active,generation,revision);

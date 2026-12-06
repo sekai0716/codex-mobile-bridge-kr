@@ -27,6 +27,7 @@ async function prepare(page,initialRows=[],sync=false){
         const mode=path.searchParams.get('mode');
         if(mode==='watch')return new Promise((_,reject)=>{
           fixture.watching=true;
+          fixture.watchWait=path.searchParams.get('waitMs');
           options.signal.addEventListener('abort',()=>{fixture.watching=false;reject(new DOMException('aborted','AbortError'));},{once:true});
         });
         if(mode==='recent'){
@@ -992,6 +993,114 @@ test('received Codex activity is shown while a newer process version is still lo
   await page.waitForFunction(()=>sendControlsFixture.pendingProcessPages.length===2);
   await page.evaluate(()=>sendControlsFixture.pendingProcessPages[1]());
   await expect(page.getByText('Latest progress has arrived',{exact:true})).toBeVisible();
+});
+
+test('a live chat retries an answer when its first render fails',async({page})=>{
+  await prepare(page,[],true);
+  await page.waitForFunction(()=>sendControlsFixture.watching);
+  await page.evaluate(()=>{
+    const fixture=sendControlsFixture,timeline=chatTimeline,renderBefore=timeline.renderSync.bind(timeline);
+    const fetchBefore=window.fetch;
+    fixture.syncVersion=2;
+    fixture.extraRows=[{key:'retry-answer',order:3,role:'assistant',kind:'agentMessage',phase:'final_answer',
+      turnId:'recovery-turn',version:'complete',text:'Answer recovered without a reload'}];
+    fixture.meta={...fixture.meta,status:'active'};
+    timeline.renderSync=frame=>{
+      if(!fixture.renderFailed&&frame.rows.some(row=>row.key==='retry-answer')){
+        fixture.renderFailed=true;
+        throw Error('Temporary fixture render failure');
+      }
+      return renderBefore(frame);
+    };
+    window.fetch=(url,options)=>{
+      const query=new URL(url,location.href);
+      if(!query.pathname.endsWith('/sync')||query.searchParams.get('mode')!=='watch')return fetchBefore(url,options);
+      return Promise.resolve(new Response(JSON.stringify({version:'v2',notModified:query.searchParams.get('ifVersion')==='v2'}),
+        {headers:{'Content-Type':'application/json'}}));
+    };
+    timeline.sync.cancelWatch();
+  });
+  await page.waitForFunction(()=>sendControlsFixture.renderFailed);
+  await expect(page.getByText('Answer recovered without a reload',{exact:true})).toBeVisible({timeout:10000});
+  expect(await page.evaluate(()=>sendControlsFixture.writes.length)).toBe(0);
+});
+
+test('an Android network change replaces a stalled live watch while staying online',async({page})=>{
+  await prepare(page,[],true);
+  await page.waitForFunction(()=>sendControlsFixture.watching);
+  await page.route('**/__android-offline-fixture.js',route=>route.fulfill({
+    contentType:'text/javascript',
+    body:readFileSync(path.join(__dirname,'../../mobile/shared/web/mobile-offline.js'),'utf8')
+  }));
+  await page.addScriptTag({url:'/__android-offline-fixture.js'});
+  await page.evaluate(()=>{
+    const fixture=sendControlsFixture;
+    fixture.networkState=epoch=>window.CodexBridgeNativeOffline.receive('__BRIDGE_CLIPBOARD_TOKEN__',
+      {state:{foreground:true,networkAvailable:true,networkEpoch:epoch}});
+    fixture.networkState('fixture-wifi');
+  });
+  await page.waitForFunction(()=>sendControlsFixture.watching&&chatTimeline.sync.watch&&!chatTimeline.sync.watch.signal.aborted);
+  await page.evaluate(()=>{
+    const fixture=sendControlsFixture;
+    fixture.previousWatch=chatTimeline.sync.watch.signal;
+    fixture.syncVersion=2;
+    fixture.extraRows=[{key:'network-answer',order:3,role:'assistant',kind:'agentMessage',phase:'final_answer',
+      turnId:'network-turn',version:'complete',text:'Answer after changing Android networks'}];
+    fixture.networkState('fixture-mobile-data');
+  });
+  await expect(page.getByText('Answer after changing Android networks',{exact:true})).toBeVisible({timeout:8000});
+  expect(await page.evaluate(()=>sendControlsFixture.previousWatch.aborted)).toBe(true);
+  await expect.poll(()=>page.evaluate(()=>sendControlsFixture.watching&&sendControlsFixture.watchWait)).toBe('8000');
+  expect(await page.evaluate(()=>sendControlsFixture.writes.length)).toBe(0);
+});
+
+test('a chat being opened while offline returns to live updates when the renderer attaches',async({page})=>{
+  await prepare(page,[],true);
+  await page.evaluate(async()=>{
+    const fixture=sendControlsFixture,id='88888888-1111-4111-8111-111111111111';
+    await BridgeChatSyncCache.bind({sessionSync:{version:1,gatewayId:'a'.repeat(32),identity:'b'.repeat(64)}});
+    fixture.meta={...fixture.meta,id};
+    listRows.push({id,host:'local',title:'Opening chat'});
+    const reader=window.OfflineChatReader,load=BridgeFeatures.load;
+    let release;
+    const loading=new Promise(resolve=>release=resolve);
+    BridgeFeatures.load=(name,...args)=>name==='chat'?loading:load.call(BridgeFeatures,name,...args);
+    const archivePage=fixture.page();
+    reader.enableHot(()=>Promise.reject(Error('No archive lookup in this fixture')));
+    const request=reader.request;
+    reader.request=()=>Promise.resolve({...archivePage,index:archivePage.rows});
+    const opening=openChat(id,'local');
+    fixture.finishOpening=async()=>{
+      reader.disableHot();reader.request=request;BridgeFeatures.load=load;release();
+      await opening;
+    };
+  });
+  await page.evaluate(()=>sendControlsFixture.finishOpening());
+  await expect.poll(()=>page.evaluate(()=>({
+    offline:!!chatTimeline.syncTarget?.offline,watching:!!chatTimeline.sync.watch
+  }))).toEqual({offline:false,watching:true});
+});
+
+test('a chat opened offline resumes when returning from the list after reconnecting',async({page})=>{
+  await prepare(page,[],true);
+  await page.evaluate(async()=>{
+    const fixture=sendControlsFixture,id='99999999-1111-4111-8111-111111111111';
+    await BridgeChatSyncCache.bind({sessionSync:{version:1,gatewayId:'a'.repeat(32),identity:'b'.repeat(64)}});
+    fixture.meta={...fixture.meta,id};
+    listRows.push({id,host:'local',title:'Offline chat'});
+    const reader=window.OfflineChatReader,request=reader.request,archivePage=fixture.page();
+    reader.enableHot(()=>Promise.reject(Error('No archive lookup in this fixture')));
+    reader.request=path=>Promise.resolve(path.includes('/sessions/')?{...archivePage,index:archivePage.rows}:{sessions:[]});
+    await openChat(id,'local');
+    if(!chatTimeline.syncTarget?.offline)throw Error('The session did not open from offline history');
+    $('back').click();
+    reader.disableHot();reader.request=request;
+    if(!listRows.some(row=>row.id===id))listRows.push({id,host:'local',title:'Offline chat'});
+    await openChat(id,'local');
+  });
+  await expect.poll(()=>page.evaluate(()=>({
+    offline:!!chatTimeline.syncTarget?.offline,watching:!!chatTimeline.sync.watch
+  }))).toEqual({offline:false,watching:true});
 });
 
 test('a real file over 20 MiB reaches upload and the original attachment ID reaches send',async({page})=>{

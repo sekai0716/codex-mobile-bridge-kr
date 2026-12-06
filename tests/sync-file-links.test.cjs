@@ -341,3 +341,97 @@ test('initial selected-chat cancellation aborts the actual request signal',async
  assert.equal((await initial.promise).page,null);
  assert.equal(initial.valid(),false);
 });
+
+for(const [mode,deadline] of [['watch',15000],['recent',30000]]){
+ test(`a stalled ${mode} read times out and a late reply cannot update the cache`,async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  const f=await fixture();
+  const lateRow={...f.row,key:'late'};
+  const latePage={...f.page,rows:[lateRow],index:[lateRow]};
+  let signal,finish,writes=0;
+  f.cache.write=async()=>{writes++;};
+  const target={scope:f.scope,url:'/sync',request:(_url,_body,requestSignal)=>new Promise(resolve=>{
+   signal=requestSignal;finish=resolve;
+  })};
+  const params=mode==='watch'?{waitMs:8000}:{};
+  const pending=f.read(target,mode,params,'live',()=>true);
+  const rejected=assert.rejects(pending,{code:'sync_read_timeout'});
+
+  t.mock.timers.tick(deadline-1);
+  assert.equal(signal.aborted,false);
+  t.mock.timers.tick(1);
+  await rejected;
+  assert.equal(signal.aborted,true);
+
+  finish(latePage);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(writes,0);
+  assert.equal(f.cache.memory(f.scope).rows.has(lateRow.key),false);
+ });
+
+ test(`a successful ${mode} read clears its deadline`,async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  const f=await fixture();
+  const result=mode==='watch'?{version:'page',notModified:true,waitSupported:true}:f.page;
+  let signal,finish;
+  const target={scope:f.scope,url:'/sync',request:(_url,_body,requestSignal)=>new Promise(resolve=>{
+   signal=requestSignal;finish=resolve;
+  })};
+  const pending=f.read(target,mode,{},'live',()=>true);
+  t.mock.timers.tick(deadline-1);
+  finish(result);
+  assert.equal((await pending).version,result.version);
+  t.mock.timers.tick(1);
+  assert.equal(signal.aborted,false);
+ });
+}
+
+test('canceling a live read releases it before a stalled target settles',async t=>{
+ t.mock.timers.enable({apis:['setTimeout']});
+ const f=await fixture(),controller=new AbortController();
+ let signal,attempts=0;
+ const target={scope:f.scope,url:'/sync',request:(_url,_body,requestSignal)=>{
+  signal=requestSignal;attempts++;
+  return new Promise(()=>{});
+ }};
+ const read=()=>f.read(target,'recent',{},'live',()=>true,controller.signal);
+ const pending=read();
+ controller.abort();
+ assert.equal(await pending,null);
+ assert.equal(signal.aborted,true);
+ assert.equal(await read(),null);
+ assert.equal(attempts,1);
+ t.mock.timers.tick(30000);
+});
+
+test('a recent history scan that keeps advancing can finish after thirty seconds',async t=>{
+ t.mock.timers.enable({apis:['setTimeout']});
+ const f=await fixture(),scans=[];
+ const target={url:'/sync',request:(url,_body,signal)=>{
+  const scan=new URL(url,'http://fixture').searchParams.get('scan');
+  scans.push(scan);
+  return new Promise(resolve=>setTimeout(()=>{
+   assert.equal(signal.aborted,false);
+   resolve(scans.length===4?f.page:{pending:true,scan:'scan-'+scans.length});
+  },11000));
+ }};
+ const pending=f.read(target,'recent',{},'live',()=>true);
+ for(let step=0;step<4;step++){
+  t.mock.timers.tick(11000);
+  await new Promise(resolve=>setImmediate(resolve));
+ }
+ assert.equal(await pending,f.page);
+ assert.deepEqual(scans,[null,'scan-1','scan-2','scan-3']);
+});
+
+test('a native offline reader retains its own timing',async t=>{
+ t.mock.timers.enable({apis:['setTimeout']});
+ const f=await fixture();
+ let finish;
+ f.window.OfflineChatReader={enabled:true,request:()=>new Promise(resolve=>{finish=resolve;})};
+ const target={scope:f.scope,url:'/sync',request:()=>assert.fail('network read in offline mode')};
+ const pending=f.read(target,'recent',{},'manual',()=>true);
+ t.mock.timers.tick(30000);
+ finish(f.page);
+ assert.equal(await pending,f.page);
+});

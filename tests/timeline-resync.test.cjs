@@ -19,13 +19,146 @@ test('history expansion during catch-up restarts bounded resync without clearing
  await f.ui.updates();assert.deepEqual(f.received,['fresh']);assert.equal(f.calls[1].after,-1);assert.equal(f.calls[1].through,'');assert.equal(f.calls[1].start,'same.older');
 });
 
-function syncProjection(){
- const events={addEventListener(){},removeEventListener(){}};
- const context=vm.createContext({queueMicrotask,AbortController,document:events,window:{...events,BridgeChatSync:{foreground:()=>true}},
+function syncProjection({preview,native=false}={}){
+ const window=new EventTarget(),document=new EventTarget();
+ window.BridgeChatSync={foreground:()=>window.BridgeChatForeground!==false};
+ if(preview)window.BridgeChatSyncCache={localPreview:()=>preview};
+ const context=vm.createContext({queueMicrotask,AbortController,CustomEvent,setTimeout,clearTimeout,document,window,
+  navigator:{userAgent:'BridgeMobile/2.2.2-Android'},timelineText:key=>key,
   chatTurnStopped:status=>['interrupted','failed'].includes(status),chatFinalAnswer:row=>row.phase==='final_answer'});
+ if(native){
+  window.top=window;window.prompt=()=>'';
+  vm.runInContext(fs.readFileSync('mobile/shared/web/mobile-offline.js','utf8'),context);
+ }
  vm.runInContext(fs.readFileSync('web/features/chat/timeline-sync.js','utf8'),context);
- return vm.runInContext('({mergeChatSyncRows,carryChatSyncContext,ChatTimelineSync})',context);
+ return vm.runInContext('({window,mergeChatSyncRows,carryChatSyncContext,ChatTimelineSync})',context);
 }
+
+const liveRow=text=>({key:'reply',role:'assistant',turnId:'turn',text});
+const liveRecent=(version,rows,loadingHistory=false)=>({sourceVersion:version,index:rows,rows,meta:{status:'active',loadingHistory}});
+
+test('a late local preview cannot rewind a recent answer accepted by the watch loop',async()=>{
+ let release;
+ const preview=new Promise(resolve=>release=resolve);
+ const {ChatTimelineSync}=syncProjection({preview}),abort=new AbortController(),frames=[];
+ const sync=new ChatTimelineSync({target:{scope:'test'},host:{abort,active:()=>true,following:true,
+  renderSync:page=>frames.push({cached:page.cached,text:Array.from(page.rows,row=>row.text)})}});
+ let watches=0,observedVersion;
+ sync.pause=async()=>{};
+ sync.read=async(mode,params)=>{
+  if(mode==='recent')return watches?liveRecent('current',[liveRow('Full response')]):liveRecent('loading',[],true);
+  if(++watches===1)return {version:'current'};
+  observedVersion=params.ifVersion;
+  release(liveRecent('saved',[liveRow('Older response fragment')]));
+  await new Promise(setImmediate);
+  abort.abort();
+  return {notModified:true,version:'current'};
+ };
+ await sync.updates();
+ assert.equal(observedVersion,'current');
+ assert.deepEqual(frames,[{cached:false,text:[]},{cached:false,text:['Full response']}]);
+});
+
+test('a transient render failure keeps the last applied watch version and retries the latest page',async()=>{
+ const {ChatTimelineSync}=syncProjection(),abort=new AbortController(),frames=[],versions=[];
+ let attempts=0;
+ const sync=new ChatTimelineSync({target:{},host:{abort,active:()=>true,following:true,status(){},
+  renderSync:page=>{
+   if(page.value?.sourceVersion==='current'&&++attempts===1)throw Error('Transient render failure');
+   frames.push(Array.from(page.rows,row=>row.text));
+  }}});
+ sync.mergeRecent(liveRecent('base',[liveRow('Earlier response')]));
+ sync.enabled=true;sync.pause=async()=>{};
+ sync.read=async(mode,params)=>{
+  if(mode==='recent')return liveRecent('current',[liveRow('Full response')]);
+  versions.push(params.ifVersion);
+  if(versions.length===3)abort.abort();
+  return {version:'current',notModified:params.ifVersion==='current'};
+ };
+ await sync.updates();
+ assert.deepEqual(versions,['base','base','current']);
+ assert.deepEqual(frames,[['Earlier response'],['Full response']]);
+});
+
+test('a recent page only acknowledges its own version when watch is ahead',async()=>{
+ const {ChatTimelineSync}=syncProjection(),abort=new AbortController(),versions=[];
+ const sync=new ChatTimelineSync({target:{},host:{abort,active:()=>true,following:true,renderSync(){}}});
+ const recentVersions=['middle',undefined,'latest'];
+ sync.mergeRecent(liveRecent('base',[liveRow('Earlier response')]));
+ sync.enabled=true;sync.pause=async()=>{};
+ sync.read=async(mode,params)=>{
+  if(mode==='recent')return liveRecent(recentVersions.shift(),[liveRow('Updated response')]);
+  versions.push(params.ifVersion);
+  if(versions.length===4)abort.abort();
+  return {version:'latest',notModified:params.ifVersion==='latest'};
+ };
+ await sync.updates();
+ assert.deepEqual(versions,['base','middle','middle','latest']);
+ assert.equal(recentVersions.length,0);
+});
+
+test('a timed-out watch refreshes recent history before trusting another change notice',async()=>{
+ const {ChatTimelineSync}=syncProjection(),abort=new AbortController(),calls=[],frames=[];
+ let recentReads=0;
+ const sync=new ChatTimelineSync({target:{},host:{abort,active:()=>true,following:true,status(){},
+  renderSync:page=>frames.push(Array.from(page.rows,row=>row.text))}});
+ sync.mergeRecent(liveRecent('base',[liveRow('Earlier response')]));
+ sync.enabled=true;sync.pause=async()=>{};
+ sync.read=async(mode,params)=>{
+  calls.push([mode,params.ifVersion]);
+  if(mode==='recent')return ++recentReads===1?null:liveRecent('current',[liveRow('Full response')]);
+  if(calls.length===1)throw Object.assign(Error('Watch timed out'),{code:'sync_read_timeout'});
+  abort.abort();
+  return {version:params.ifVersion,notModified:true};
+ };
+ await sync.updates();
+ assert.deepEqual(calls,[['watch','base'],['recent',undefined],['recent',undefined],['watch','current']]);
+ assert.deepEqual(frames,[['Earlier response'],['Full response']]);
+});
+
+test('a native network epoch change refreshes the same visible chat and ignores repeat state', {timeout:2000}, async()=>{
+ const {window,ChatTimelineSync}=syncProjection({native:true}),abort=new AbortController(),frames=[],calls=[],watches=[];
+ const publish=(epoch,networkAvailable=true)=>window.CodexBridgeNativeOffline.receive('__BRIDGE_CLIPBOARD_TOKEN__',
+  {state:{foreground:true,networkAvailable,networkEpoch:epoch}});
+ let route='wifi',authorized=true;
+ publish(route);
+ const sync=new ChatTimelineSync({target:{authorized:()=>authorized},host:{abort,active:()=>true,following:true,status(){},
+  renderSync:page=>frames.push(Array.from(page.rows,row=>row.text))}});
+ const pause=sync.pause.bind(sync);
+ sync.pause=ms=>ms===500?Promise.resolve():pause(ms);
+ sync.read=(mode,_params,_source,signal)=>{
+  calls.push([mode,route]);
+  if(mode==='recent')return Promise.resolve(liveRecent(route,[liveRow(route)]));
+  return new Promise((resolve,reject)=>{
+   watches.push(signal);
+   signal.addEventListener('abort',()=>reject(Error('Watch cancelled')),{once:true});
+  });
+ };
+ await sync.start();
+ const polling=sync.updates();
+ try{
+  assert.equal(watches.length,1);
+  route='cellular';publish(route);
+  await new Promise(setImmediate);
+  assert.equal(watches[0].aborted,true);
+  assert.deepEqual(calls,[['recent','wifi'],['watch','wifi'],['recent','cellular'],['watch','cellular']]);
+  assert.deepEqual(frames,[['wifi'],['cellular']]);
+  publish(route);
+  await new Promise(setImmediate);
+  assert.equal(watches[1].aborted,false);
+  assert.equal(calls.length,4);
+  publish(route,false);
+  await new Promise(setImmediate);
+  assert.equal(watches[1].aborted,true);
+  authorized=false;publish('new-owner');
+  await new Promise(setImmediate);
+  assert.equal(calls.length,4);
+  authorized=true;sync.target.offline=true;window.OfflineChatReader={enabled:true};
+  publish('while-reading-archive');
+  await new Promise(setImmediate);
+  assert.equal(calls.length,4);
+ }finally{abort.abort();sync.dispose();await polling;}
+});
 
 test('opening process disclosure drains every page and closing cancels further reads',async()=>{
  const {ChatTimelineSync}=syncProjection(),calls=[];
@@ -90,6 +223,35 @@ test('a disjoint recent page paints immediately at the bottom and preserves a hi
  assert.deepEqual(renders.at(-1),{status:'active',before:'new-cursor',rows:['new']});
  sync.mergeRecent(recent('next','next-cursor','active'));
  assert.deepEqual(renders.at(-1),{status:'active',before:'next-cursor',rows:['next']});
+});
+
+test('opening a deferred page keeps it recoverable if its first render fails',async()=>{
+ const {ChatTimelineSync}=syncProjection(),abort=new AbortController(),frames=[];
+ let failNext=false;
+ const sync=new ChatTimelineSync({target:{},host:{abort,active:()=>true,following:false,status(){},
+  renderSync:page=>{
+   if(failNext){failNext=false;throw Error('Transient render failure');}
+   frames.push(Array.from(page.rows,row=>row.key));
+  }}});
+ const recent=(key,before)=>({sourceVersion:key,index:[{key}],rows:[{key}],before,hasMore:true,meta:{status:'active'}});
+ sync.mergeRecent(recent('old','old-cursor'));
+ const latest=recent('new','new-cursor');
+ sync.mergeRecent(latest);
+ assert.deepEqual(frames,[['old'],['old']]);
+ assert.equal(sync.version,'new','a retained page can be acknowledged while reading earlier messages');
+ sync.enabled=true;sync.host.following=true;failNext=true;
+ sync.latest();
+ assert.equal(sync.deferred,latest);
+ assert.equal(sync.needsRefresh,true);
+ sync.pause=async()=>{};
+ sync.read=async(mode,params)=>{
+  if(mode==='recent')return latest;
+  assert.equal(params.ifVersion,'new');
+  abort.abort();return null;
+ };
+ await sync.updates();
+ assert.equal(sync.deferred,null);
+ assert.deepEqual(frames.at(-1),['new']);
 });
 
 test('a late manual history reply cannot repopulate a replaced recent window',async()=>{

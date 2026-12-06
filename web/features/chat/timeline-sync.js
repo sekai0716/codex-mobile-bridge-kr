@@ -78,6 +78,7 @@ class ChatTimelineSync {
     return !signal?.aborted&&revision===this.clearRevision?page:null;
   }
   readRecent(source){
+    if(this.nativeNetworkAvailable===false&&!this.target.offline&&!window.OfflineChatReader?.enabled)return null;
     if(this.recentRead)return this.recentRead.result;
     const read={controller:new AbortController()};
     const {signal}=read.controller;
@@ -89,13 +90,12 @@ class ChatTimelineSync {
     return read.result;
   }
   async start(source='manual'){
-    if(this.starting||this.abort.signal.aborted)return this.starting;
+    if(this.starting||this.abort.signal.aborted||this.reconnecting)return this.starting;
     const {scope}=this.target,initial=this.initial,revision=this.clearRevision;
-    let wire=false;
     if(scope&&!this.value&&!this.rows.length){
       const preview=initial?.preview||window.BridgeChatSyncCache?.localPreview(scope);
       preview?.then(page=>{
-        if(page&&!wire&&this.active()&&revision===this.clearRevision&&(!initial?.preview||initial.mayPreview())){
+        if(page&&!this.receivedRecent&&this.active()&&revision===this.clearRevision&&(!initial?.preview||initial.mayPreview())){
           this.accept(page,{cached:true});this.recent=page.index||[];this.recentRange=page.range;
         }
       }).catch(()=>{});
@@ -104,23 +104,27 @@ class ChatTimelineSync {
       if(!this.active())return;
       const receipt=initial?await initial.promise:null,result=initial?.valid()?receipt:null;
       initial?.close();this.initial=null;
+      if(this.reconnecting)return;
       if(initial?.removedTurns&&!this.abort.signal.aborted){
-        wire=true;this.invalidate(initial.removedTurns);
+        this.invalidate(initial.removedTurns);
         // Opening the chat explicitly requests its first screen. Reconcile the
         // cleanup before reading it again with the current deletion revision.
         this.needsRefill=false;
       }
       if(result?.error)throw result.error;
       const page=result?.page||await this.readRecent(source);
-      if(!page||!this.active())return;
+      if(!page||!this.active()||this.reconnecting)return;
       if(!Array.isArray(page.index))throw Object.assign(Error('Session sync is unavailable'),{status:404});
-      wire=page.index.length>0||!(page.meta||page.session)?.loadingHistory;this.enabled=true;
+      this.enabled=true;
       this.mergeRecent(page);
+      return true;
     })().finally(()=>{this.starting=null;window.BridgeSyncPrefetch?.settled(scope,this.target.focusToken);});
     return this.starting;
   }
   mergeRecent(page){
     const index=page.index||[],recent=this.recent||[],keys=new Set(index.map(row=>row.key));
+    // 첫 온라인 응답이 기록 준비 중이어도 이후 감시 응답이 같은 미리보기를 막아야 한다.
+    if(index.length||!(page.meta||page.session)?.loadingHistory)this.receivedRecent=true;
     const disjoint=recent.length&&index.length&&page.before&&!recent.some(row=>keys.has(row.key));
     if(disjoint&&!this.host.following&&!this.host.cached){
       // Keep the reading position and its paging cursor; the latest page is
@@ -130,13 +134,15 @@ class ChatTimelineSync {
       this.acceptMetadata(page);
       this.paint();
       this.host.syncNotice?.();
-      return;
+    }else{
+      this.deferred=null;
+      if(disjoint||this.host.cached&&index.length)this.clearWindow();
+      if(this.recentRange&&recent.some(row=>!keys.has(row.key)))this.keepRange(this.recentRange);
+      this.recent=index;this.recentRange=page.range;
+      this.accept(page);
     }
-    this.deferred=null;
-    if(disjoint||this.host.cached&&index.length)this.clearWindow();
-    if(this.recentRange&&recent.some(row=>!keys.has(row.key)))this.keepRange(this.recentRange);
-    this.recent=index;this.recentRange=page.range;
-    this.accept(page);
+    // 화면에 적용하거나 보류한 페이지의 버전만 감시에 넘긴다.
+    this.version=page.sourceVersion||this.version;
   }
   clearWindow(){
     this.cancelHistory();
@@ -201,7 +207,6 @@ class ChatTimelineSync {
     const context=previous?.loadingHistory?carryChatSyncContext(previous,this.previewContext):previous||this.previewContext;
     const account=page.draftAccountIdentity,previousAccount=this.value?.draftAccountIdentity;
     this.value={...page,[field]:carryChatSyncContext(meta,account&&previousAccount&&account!==previousAccount?null:context)};
-    this.version=page.sourceVersion||this.version;
   }
   accept(page,{cached=false,history=false,range=false,observed}={}){
     if(cached&&!history){
@@ -416,8 +421,14 @@ class ChatTimelineSync {
       this.start('manual').catch(error=>{if(this.active()){this.needsRefill=true;this.host.syncNotice?.();this.host.status(error.message);}});
     }
     if(this.deferred){
-      const page=this.deferred;this.deferred=null;this.clearWindow();this.accept(page);
-      this.recent=page.index||[];this.recentRange=page.range;
+      const page=this.deferred;
+      try{
+        this.clearWindow();this.accept(page);
+        this.recent=page.index||[];this.recentRange=page.range;this.deferred=null;
+      }catch{
+        // 이미 감시에 반영한 페이지를 여는 데 실패하면 최신 기록을 다시 읽는다.
+        this.refreshLatest();this.host.status(timelineText('重新连接中'));
+      }
     }
   }
   cancelWatch(){this.watch?.abort();}
@@ -450,29 +461,52 @@ class ChatTimelineSync {
   async updates(){
     if(this.loop||this.abort.signal.aborted)return;
     this.loop=true;
-    let wasActive=this.active();
+    const nativeState='codexbridge-native-offline-state';
+    const onlineTimeline=()=>!this.reconnecting&&!this.target.offline&&!window.OfflineChatReader?.enabled;
+    const watchActive=()=>this.active()&&onlineTimeline()&&this.nativeNetworkAvailable!==false;
+    let wasActive=this.active(),networkEpoch,recoverRecent=false;
     const lifecycle=event=>{
       if(event.type==='beforeunload'||event.type==='pagehide')this.pageHidden=true;
       if(event.type==='pageshow')this.pageHidden=false;
+      let networkChanged=false;
+      if(event.type===nativeState&&window.CodexBridgeNativeOffline){
+        const {networkAvailable,networkEpoch:epoch}=event.detail||{};
+        if(typeof networkAvailable==='boolean'){
+          networkChanged=networkAvailable&&this.nativeNetworkAvailable===false;
+          this.nativeNetworkAvailable=networkAvailable;
+        }
+        if(typeof epoch==='string'&&epoch){
+          networkChanged||=epoch!==networkEpoch;
+          networkEpoch=epoch;
+        }
+      }
       const active=this.active();
       if(!active)this.cancelReads();
-      else if(!wasActive||event.type==='online'||event.type==='pageshow')this.resume();
+      else if(onlineTimeline()){
+        if(this.nativeNetworkAvailable===false)this.cancelReads();
+        else if(networkChanged||!wasActive||event.type==='online'||event.type==='pageshow'){
+          // 네트워크가 계속 온라인이어도 이전 네트워크의 요청은 취소하고 현재 채팅만 갱신한다.
+          if(networkChanged){recoverRecent=true;this.initial?.cancel();}
+          this.resume();
+        }
+      }
       wasActive=active;
       this.wake?.();
     };
-    const events=['bridge-chat-foreground','offline','online','beforeunload','pagehide','pageshow'];
+    const events=['bridge-chat-foreground',nativeState,'offline','online','beforeunload','pagehide','pageshow'];
     for(const event of events)window.addEventListener(event,lifecycle);
     document.addEventListener('visibilitychange',lifecycle);
     try{
       while(!this.abort.signal.aborted){
-        if(!this.active()||this.needsRefill||this.target.offline||window.OfflineChatReader?.enabled){await this.pause(350);continue;}
+        if(!watchActive()||this.needsRefill){await this.pause(350);continue;}
         const meta=this.value?.session||this.value?.meta;
         const live=meta?.status==='active'||meta?.requests?.length;
         let delay=live?500:2400;
         try{
           this.refreshRunning();
-          if(!this.enabled||this.needsRefresh){
-            this.needsRefresh=false;await this.start(this.enabled?'live':'manual');
+          if(!this.enabled||this.needsRefresh||recoverRecent){
+            this.needsRefresh=false;
+            if(await this.start(this.enabled?'live':'manual'))recoverRecent=false;
             this.refreshHistory();
           }else{
             const params=this.version?{ifVersion:this.version}:{},start=Date.now();
@@ -485,19 +519,20 @@ class ChatTimelineSync {
               if(params.waitMs&&[400,422].includes(error.status)){this.waitSupported=false;continue;}
               throw error;
             }finally{this.watch=null;}
-            if(!watch.signal.aborted&&this.active()&&update&&!update.notModified&&update.version!==this.version){
+            if(watch.signal.aborted)continue;
+            if(watchActive()&&update&&!update.notModified&&update.version!==this.version){
               const page=await this.readRecent('live');
-              if(page&&this.active()){
+              if(page&&watchActive()){
                 this.mergeRecent(page);
                 this.refreshHistory();
-                this.version=page.sourceVersion||update.version;
               }
             }
-            if(params.waitMs){this.waitSupported=update?.waitSupported===true;if(this.waitSupported)delay=Math.max(0,250-(Date.now()-start));}
+            if(params.waitMs&&update){this.waitSupported=update.waitSupported===true;if(this.waitSupported)delay=Math.max(0,250-(Date.now()-start));}
           }
         }catch(error){
           if(this.abort.signal.aborted)return;
           if(this.unavailable(error)){this.host.syncUnavailable?.();return;}
+          if(error.code==='sync_read_timeout')recoverRecent=true;
           if(this.active())this.host.status(timelineText('重新连接中'));
           delay=3000;
         }

@@ -20,14 +20,37 @@ async function chatSyncSaved(cache,scope,mode,params,source,legacyScope){
   // Bound cache work for a manual read or a process not yet opened in this page.
   return chatSyncWithin(lookup);
 }
+async function readChatSyncWithDeadline(mode,signal,load){
+  if(signal?.aborted)return null;
+  const controller=new AbortController();
+  let cancel,timer,restartDeadline;
+  const stopped=new Promise((resolve,reject)=>{
+    cancel=()=>{resolve(null);controller.abort(signal.reason);};
+    restartDeadline=()=>{
+      clearTimeout(timer);
+      timer=setTimeout(()=>{
+        reject(Object.assign(Error('Chat sync read timed out'),{code:'sync_read_timeout'}));
+        controller.abort();
+      },mode==='watch'?15000:30000);
+    };
+    restartDeadline();
+  });
+  signal?.addEventListener('abort',cancel,{once:true});
+  try{return await Promise.race([stopped,load(controller.signal,restartDeadline)]);}
+  finally{clearTimeout(timer);signal?.removeEventListener('abort',cancel);}
+}
 async function readChatSync(target,mode,params={},source='manual',isActive=chatSyncForeground,signal,canStore){
-  const cache=window.BridgeChatSyncCache;
-  const history=source!=='prefetch'&&!window.OfflineChatReader?.enabled&&cache?.beginHistoryRead?.(target.scope,mode);
+  const cache=window.BridgeChatSyncCache,offline=window.OfflineChatReader?.enabled;
+  const history=source!=='prefetch'&&!offline&&cache?.beginHistoryRead?.(target.scope,mode);
   if(history)signal?.addEventListener('abort',history.close,{once:true});
-  try{return await readChatSyncPage(target,mode,params,source,isActive,signal,cache,{history,canStore});}
+  try{
+    const load=(requestSignal,onScanProgress)=>readChatSyncPage(target,mode,params,source,isActive,requestSignal,cache,{history,canStore},onScanProgress);
+    if(!offline&&source!=='prefetch'&&(mode==='watch'||mode==='recent'))return await readChatSyncWithDeadline(mode,signal,load);
+    return await load(signal);
+  }
   finally{if(history){signal?.removeEventListener('abort',history.close);history.close();}}
 }
-async function readChatSyncPage(target,mode,params,source,isActive,signal,cache,storage){
+async function readChatSyncPage(target,mode,params,source,isActive,signal,cache,storage,onScanProgress){
   const active=()=>!signal?.aborted&&isActive();
   const reader=window.OfflineChatReader;
   if(reader?.enabled){
@@ -63,6 +86,9 @@ async function readChatSyncPage(target,mode,params,source,isActive,signal,cache,
       if(value.scanReset&&!restarted){scan='';restarted=true;continue;}
       if(!value.scan||value.scan===scan)throw Error(BridgeI18n.t('读取失败，点击重试'));
       scan=value.scan;
+      // Each continuation advances the server's history scan. Only a stalled
+      // read should expire, even if a complete scan takes several requests.
+      onScanProgress?.();
     }
     return null;
   };

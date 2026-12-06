@@ -1,0 +1,288 @@
+'use strict';
+const test=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('node:vm');
+
+const archive={before:'archive-cursor',hasMore:true};
+const row=text=>({key:'reply',role:'assistant',turnId:'turn',text});
+const recent=(text,before='gateway-cursor')=>{
+  const rows=[row(text)];
+  return {index:rows,rows,before,hasMore:true,sourceVersion:text,meta:{status:'active'}};
+};
+const settled=()=>new Promise(setImmediate);
+const pending=()=>new Promise(()=>{});
+function fixture({native=true}={}){
+  const window=new EventTarget(),document=new EventTarget(),timers=new Map();
+  document.getElementById=id=>id==='app'?{hidden:false}:null;
+  document.hidden=false;
+  window.top=window;window.prompt=()=>'';
+  const owner={gatewayId:'test-gateway',identity:'original-owner'};
+  window.BridgeChatSyncCache={owner,requireValidation(){}};
+  window.OfflineChatReader={
+    enabled:false,enableHot(){this.enabled=true;},disableHot(){this.enabled=false;},
+    async refreshList(){return {sessions:[]};},async request(){return archive;},showStatus(){},
+  };
+  let flushes=0,selected=null,proofs=0;
+  window.BridgeOfflineComposer={flush(){flushes++;}};
+  window.BridgeChatSync={
+    foreground:()=>!document.hidden&&window.BridgeChatForeground!==false,
+    read:(target,...args)=>target.read(...args),
+  };
+  const desktopSessions={syncTimeline:null,path:()=>'/fixture/desktop/sync'};
+  const context=vm.createContext({
+    window,document,navigator:{onLine:true,userAgent:'BridgeMobile/2.2.2-Android'},
+    CustomEvent,Event,AbortController,URLSearchParams,
+    setTimeout:(fn,ms)=>{const id=Symbol();timers.set(id,{fn,ms});return id;},
+    clearTimeout:id=>timers.delete(id),timelineText:text=>text,
+    browserNavigation:{read:()=>selected},chatTimeline:null,desktopSessions,sessionUrl:()=>'/fixture/codex/sync',
+    api:async(path,body,_signal,_current,onlineOnly)=>{
+      assert.equal(body,undefined);assert.equal(onlineOnly,true);
+      if(path==='/api/auth'){
+        proofs++;
+        return {authenticated:true,online:true,sessionSync:{version:1,...owner}};
+      }
+      assert.match(path,/[?&]indexOnly=1(?:&|$)/);
+      return {index:[]};
+    },
+  });
+  if(native)vm.runInContext(fs.readFileSync('mobile/shared/web/mobile-offline.js','utf8'),context);
+  for(const path of ['web/features/chat/timeline-sync.js','web/features/chat/offline-reader/hot-offline.js'])
+    vm.runInContext(fs.readFileSync(path,'utf8'),context);
+  const Timeline=vm.runInContext('ChatTimelineSync',context);
+  const connectivity=(networkAvailable,networkEpoch,foreground=true)=>native?
+    window.CodexBridgeNativeOffline.receive('__BRIDGE_CLIPBOARD_TOKEN__',{state:{foreground,networkAvailable,networkEpoch}}):
+    window.dispatchEvent(new Event(networkAvailable?'online':'offline'));
+  const reconnect=()=>window.BridgeHotOffline.reconnect();
+  function openChat(provider,id,read,initial){
+    selected={provider,id,host:'local'};
+    const route=selected,frames=[],calls=[];
+    const target={offline:window.OfflineChatReader.enabled,authorized:()=>provider==='codex'?
+      window.BridgeChatSyncCache.owner===owner:selected===route,read:(mode,...args)=>{
+      calls.push(mode);
+      return read(mode,...args);
+    }};
+    let starts=0;
+    const view={
+      abort:new AbortController(),active:()=>selected===route,syncTarget:target,following:false,
+      capture:()=>({key:'reply'}),atBottom:()=>false,restore(){},historyStatus(){},
+      status(){},renderSync(page){
+        this.before=page.before;this.hasMore=page.hasMore;
+        frames.push(Array.from(page.rows,value=>value.text));
+      },
+      syncRead:(...args)=>sync.read(...args),
+      mergeSyncRecent(page){sync.before=this.before;sync.hasMore=this.hasMore;return sync.mergeRecent(page);},
+      get syncLoop(){return !!sync.loop;},
+      syncUpdates(){starts++;return sync.updates();},
+      wakeSync:()=>sync.wake?.(),cancelWatch:()=>sync.cancelWatch(),
+      get starts(){return starts;},
+    };
+    const sync=view.sync=new Timeline({target,host:view});
+    if(initial){sync.enabled=true;sync.mergeRecent(initial);}
+    if(provider==='codex')context.chatTimeline=view;
+    else desktopSessions.syncTimeline=view;
+    return {view,frames,calls};
+  }
+  function tick(ms){
+    for(const [id,timer] of timers)if(timer.ms===ms){timers.delete(id);timer.fn();return true;}
+    return false;
+  }
+  return {window,document,connectivity,reconnect,openChat,tick,
+    leaveChat(){const route=selected;selected=null;return ()=>{selected=route;};},
+    get flushes(){return flushes;},get proofs(){return proofs;},
+  };
+}
+
+for(const provider of ['codex','claude'])test(`a rejected recent read starts live recovery for an offline-opened ${provider} chat`,async()=>{
+  const f=fixture();
+  f.connectivity(false,'disconnected');
+  await settled();
+  let recentReads=0;
+  const {view,calls,frames}=f.openChat(provider,'offline',async mode=>{
+    if(mode==='watch')return {notModified:true};
+    if(++recentReads===1)throw Object.assign(Error('Transient recent failure'),{status:500});
+    return recent('Received without refreshing');
+  },recent('Offline history','archive-cursor'));
+  f.connectivity(true,'connected');
+  assert.equal(await f.reconnect(),false);
+  await settled();
+  assert.equal(f.tick(500),true);
+  await settled();
+  assert.deepEqual(calls,['recent','recent','watch']);
+  assert.deepEqual(frames.at(-1),['Received without refreshing']);
+  assert.equal(view.before,'gateway-cursor');
+  assert.equal(view.starts,1);
+  assert.equal(view.syncTarget.offline,false);
+  assert.equal(f.flushes,0);
+});
+
+test('a failed recent read preserves the original gateway history boundary and visible rows',async()=>{
+  const f=fixture();
+  let recentReads=0;
+  const {view,frames}=f.openChat('codex','existing',async mode=>{
+    if(mode==='watch')return {notModified:true};
+    if(++recentReads===1)throw Error('Transient recent failure');
+    return recent('Fresh reply');
+  },recent('Existing reply','original-gateway-cursor'));
+  f.connectivity(false,'disconnected');
+  await settled();
+  assert.equal(view.before,archive.before);
+  f.connectivity(true,'connected');
+  assert.equal(await f.reconnect(),false);
+  await settled();
+  assert.equal(view.before,'original-gateway-cursor');
+  assert.deepEqual(frames,[['Existing reply'],['Fresh reply']]);
+  assert.equal(view.following,false);
+  assert.equal(f.flushes,0);
+});
+
+test('a stalled first recent read honors the reconnect deadline and hands off to live recovery',async()=>{
+  const f=fixture();
+  f.connectivity(false,'disconnected');
+  await settled();
+  let recentReads=0,firstSignal;
+  const {calls,frames}=f.openChat('codex','offline',async(mode,_params,_source,_isActive,signal)=>{
+    if(mode==='watch')return {notModified:true};
+    if(++recentReads===1){
+      firstSignal=signal;
+      return new Promise((_resolve,reject)=>signal?.addEventListener('abort',()=>reject(signal.reason),{once:true}));
+    }
+    return recent('Received after deadline');
+  });
+  f.connectivity(true,'connected');
+  const connecting=f.reconnect();
+  await settled();
+  assert.ok(firstSignal);
+  assert.equal(f.tick(7000),true);
+  assert.equal(await connecting,false);
+  await settled();
+  assert.equal(f.tick(2400),true);
+  await settled();
+  assert.deepEqual(calls,['recent','recent','watch']);
+  assert.deepEqual(frames,[['Received after deadline']]);
+});
+
+for(const transition of ['chat','owner','visibility','disposal'])test(`an in-flight recent read checks ${transition} before applying its result`,async()=>{
+  const f=fixture(),fetch=Promise.withResolvers();
+  f.connectivity(false,'disconnected');
+  await settled();
+  let recentReads=0;
+  const {view,calls,frames}=f.openChat('codex','old',mode=>mode==='watch'?pending():
+    ++recentReads===1?fetch.promise:Promise.resolve(recent('Received after foreground')));
+  f.connectivity(true,'connected');
+  const connecting=f.reconnect();
+  await settled();
+  assert.deepEqual(calls,['recent']);
+  if(transition==='chat')f.openChat('codex','new',pending);
+  else if(transition==='owner')f.window.BridgeChatSyncCache.owner={gatewayId:'other',identity:'other'};
+  else if(transition==='disposal')view.abort.abort();
+  else{
+    f.document.hidden=true;
+    f.document.dispatchEvent(new Event('visibilitychange'));
+  }
+  fetch.resolve(recent('Old or hidden reply'));
+  assert.equal(await connecting,false);
+  assert.deepEqual(frames,[]);
+  assert.deepEqual(calls,['recent']);
+  assert.equal(view.starts,transition==='visibility'?1:0);
+  assert.equal(f.flushes,0);
+  if(transition==='visibility'){
+    f.document.hidden=false;
+    f.document.dispatchEvent(new Event('visibilitychange'));
+    await settled();
+    assert.deepEqual(frames,[['Received after foreground']]);
+    assert.equal(view.starts,1);
+  }
+});
+
+test('another offline visit is retried after the earlier reconnect settles',async()=>{
+  const f=fixture(),first=Promise.withResolvers();
+  f.connectivity(false,'disconnected');
+  await settled();
+  let recentReads=0;
+  const {view,frames}=f.openChat('codex','same',async mode=>{
+    if(mode==='watch')return {notModified:true};
+    if(++recentReads===1)return first.promise;
+    return recent('Second connection');
+  });
+  f.connectivity(true,'connected');
+  const connecting=f.reconnect();
+  await settled();
+  f.connectivity(false,'disconnected-again');
+  await settled();
+  f.connectivity(true,'connected-again');
+  first.resolve(recent('Outdated first connection'));
+  assert.equal(await connecting,false);
+  assert.deepEqual(frames,[]);
+  assert.equal(view.starts,0);
+  assert.equal(f.tick(8000),true);
+  assert.equal(await f.reconnect(),true);
+  await settled();
+  assert.equal(f.proofs,2);
+  assert.equal(view.starts,1);
+  assert.equal(f.flushes,1);
+  assert.deepEqual(frames.at(-1),['Second connection']);
+});
+
+test('returning from the list resumes the retained Codex timeline and its original history boundary',async()=>{
+  const f=fixture(),slow=Promise.withResolvers();
+  let reads=0;
+  const {view,calls,frames}=f.openChat('codex','retained',async mode=>{
+    if(mode==='watch')return {notModified:true};
+    return ++reads===1?slow.promise:recent('Reply after returning');
+  },recent('Existing reply','original-gateway-cursor'));
+  f.connectivity(false,'disconnected');
+  await settled();
+  assert.equal(view.before,archive.before);
+  f.connectivity(true,'connected');
+  const connecting=f.reconnect();
+  await settled();
+  assert.deepEqual(calls,['recent']);
+  const reopen=f.leaveChat();
+  slow.resolve(recent('Stale while in list'));
+  assert.equal(await connecting,false);
+  await settled();
+  assert.deepEqual(frames,[['Existing reply']]);
+  assert.equal(view.syncTarget.offline,false);
+  assert.equal(view.before,'original-gateway-cursor');
+  assert.equal(view.syncLoop,true);
+  assert.equal(f.flushes,0);
+  reopen();
+  assert.equal(f.tick(350),true);
+  await settled();
+  assert.deepEqual(frames,[['Existing reply'],['Reply after returning']]);
+  assert.equal(view.before,'original-gateway-cursor');
+  assert.equal(view.starts,1);
+  assert.equal(f.flushes,0);
+});
+
+for(const native of [true,false])test(`${native?'Android':'browser'} reconnect applies its first gateway page before the live watcher resumes`,async()=>{
+  const f=fixture({native}),slow=Promise.withResolvers();
+  let recentReads=0,version='Before reconnect';
+  f.connectivity(true,'first');
+  const {view,calls,frames}=f.openChat('codex','existing',(mode,params,_source,_active,signal)=>{
+    if(mode==='watch'){
+      if(version==='Latest online reply'&&params.ifVersion!==version)return Promise.resolve({version});
+      return new Promise(resolve=>signal.addEventListener('abort',()=>resolve(null),{once:true}));
+    }
+    return ++recentReads===1?slow.promise:Promise.resolve(recent(version));
+  },recent(version));
+  void view.syncUpdates();
+  await settled();
+  f.connectivity(false,'disconnected');
+  await settled();
+  f.connectivity(true,'reconnected');
+  const connecting=f.reconnect();
+  await settled();
+  assert.deepEqual(calls,['watch','recent']);
+  version='Latest online reply';
+  assert.equal(f.tick(350),true);
+  await view.sync.start();
+  await settled();
+  assert.deepEqual(calls,['watch','recent']);
+  assert.deepEqual(frames,[['Before reconnect']]);
+  slow.resolve(recent('First gateway page'));
+  assert.equal(await connecting,true);
+  await settled();
+  assert.deepEqual(frames,[['Before reconnect'],['First gateway page'],['Latest online reply']]);
+  assert.equal(view.sync.version,'Latest online reply');
+  assert.equal(view.starts,1);
+  assert.equal(f.flushes,1);
+});

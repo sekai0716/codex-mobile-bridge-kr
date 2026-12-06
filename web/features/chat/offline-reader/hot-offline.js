@@ -128,13 +128,68 @@
     if(!await enterOffline()||signal?.aborted||body!==undefined)throw error;
     return reader.request(path);
   }
+  async function resumeTimeline(v,selected,view,online,signal){
+    const target=view.syncTarget,sync=view.sync;
+    const sameView=()=>view===timeline(selected)&&view.syncTarget===target&&
+      !view.abort.signal.aborted&&target.authorized?.()!==false;
+    const retained=()=>online()&&sameView();
+    const selectedRoute=JSON.stringify(selected);
+    const stillSelected=current=>JSON.stringify(current)===selectedRoute;
+    const wasOffline=target.offline,original=v.original;
+    const stayed=()=>original?.view===view&&view.before===original.offlineBefore;
+    const hold={};
+    const ownsView=()=>sync.reconnecting===hold&&retained()&&stillSelected(route());
+    let merged=false;
+    try{
+      if(sameView()){
+        // The handoff owns the first gateway page until its cursor is ready.
+        // Stop the existing loop before finished() disables the archive reader.
+        sync.reconnecting=hold;sync.cancelReads();
+      }
+      finished();
+      if(!ownsView())return false;
+      const fresh=await view.syncRead('recent',{},'manual',signal);
+      if(!ownsView()||!sync.active()||signal.aborted||!Array.isArray(fresh?.index))return false;
+      target.offline=false;
+      // The archive and gateway issue different history cursors. Preserve the
+      // original gateway boundary if the reader stayed in the same window.
+      const keep=stayed();
+      view.before=keep?original.before:fresh.before;
+      view.hasMore=keep?original.hasMore:fresh.hasMore;
+      await view.mergeSyncRecent(fresh,'manual');
+      merged=true;
+      return true;
+    }finally{
+      const held=sync.reconnecting===hold,current=route();
+      if(held)sync.reconnecting=null;
+      // Codex's list can retain the same timeline for reopening. Let it
+      // leave archive mode without applying a background snapshot.
+      if(held&&retained()&&(!current||stillSelected(current))){
+        target.offline=false;
+        if(!merged){
+          if(wasOffline){
+            const keep=stayed();
+            sync.before=view.before=keep?original.before:null;
+            sync.hasMore=view.hasMore=keep?original.hasMore:false;
+          }
+          // Proof already ended the offline visit. The live loop now owns
+          // retries, including when the initial gateway read failed or paused.
+          sync.refreshLatest();
+        }
+        if(!view.syncLoop)void view.syncUpdates();
+        view.wakeSync?.();
+      }
+    }
+  }
   async function reconnect(){
     if(proof)return proof;
     const v=visit;
     if(!v||document.hidden)return false;
     const attempt=async()=>{
-      const selected=route(),view=timeline(selected);
-      const current=()=>stillHere(v)&&!document.hidden&&JSON.stringify(route())===JSON.stringify(selected);
+      const selected=route(),routeKey=JSON.stringify(selected);
+      const sameRoute=()=>JSON.stringify(route())===routeKey;
+      const current=()=>stillHere(v)&&!document.hidden&&sameRoute();
+      const online=()=>!visit&&window.BridgeChatSyncCache?.owner===v.owner;
       const abort=new AbortController(),deadline=setTimeout(()=>abort.abort(),7000);
       try{
         const auth=await api('/api/auth',undefined,abort.signal,current,true);
@@ -148,30 +203,22 @@
           const page=await api(query(sessionPath(selected),{mode:'recent',indexOnly:1,limit:1}),undefined,abort.signal,current,true);
           if(!current()||!Array.isArray(page.index))return false;
         }
-        finished();
-        if(view&&view===timeline(route())&&view.syncTarget){
-          view.syncTarget.offline=false;
-          const fresh=await view.syncRead('recent',{},'manual');
-          if(visit||window.BridgeChatSyncCache.owner!==v.owner)return false;
-          if(fresh&&!view.abort.signal.aborted&&view===timeline(route())){
-            // The archive and the gateway issue different history cursors.
-            // Restore the online boundary if the reader stayed in the original window.
-            const original=v.original;
-            const stayed=original?.view===view&&view.before===original.offlineBefore;
-            view.before=stayed?original.before:fresh.before;
-            view.hasMore=stayed?original.hasMore:fresh.hasMore;
-            await view.mergeSyncRecent(fresh,'manual');
+        const view=timeline(selected);
+        if(view?.syncTarget){
+          if(!await resumeTimeline(v,selected,view,online,abort.signal))return false;
+        }else{
+          finished();
+          if(!online()||!sameRoute())return false;
+          if(!selected){
+            if(isCodexClient(clientNavigation.provider))await loadList(true);else await desktopSessions.refresh();
           }
-          if(!view.syncLoop&&!view.abort.signal.aborted)void view.syncUpdates();
-          view.wakeSync?.();
-        }else if(!selected){
-          if(isCodexClient(clientNavigation.provider))await loadList(true);else await desktopSessions.refresh();
         }
+        if(!online()||!sameRoute()||document.hidden||abort.signal.aborted)return false;
         void window.BridgeOfflineComposer?.flush();
         return true;
-      }catch{return false;}finally{clearTimeout(deadline);if(visit===v)schedule();}
+      }catch{return false;}finally{clearTimeout(deadline);}
     };
-    proof=attempt().finally(()=>{proof=null;});
+    proof=attempt().finally(()=>{proof=null;if(visit)schedule();});
     return proof;
   }
   function change(available){
