@@ -1025,6 +1025,99 @@ test('a live chat retries an answer when its first render fails',async({page})=>
   expect(await page.evaluate(()=>sendControlsFixture.writes.length)).toBe(0);
 });
 
+async function prepareAsyncAnswer(page,status,applyAfterReads=0){
+  await prepare(page,[],true);
+  await page.waitForFunction(()=>sendControlsFixture.watching&&chatTimeline.sync.watch);
+  await page.evaluate(({status,applyAfterReads})=>{
+    const fixture=sendControlsFixture,original=window.fetch;
+    const answer=fixture.asyncAnswer={writes:[],reads:0,originalWatch:chatTimeline.sync.watch.signal};
+    const request={id:'async:question:1',method:'bridge/requestUserInputAsync',supported:true,
+      params:{questions:[{id:'choice',question:'Continue?',options:[{label:'Yes'}]}]}};
+    fixture.update('active',{requests:[request]});
+    const applyReply=()=>{
+      fixture.meta={...fixture.meta,requests:[]};
+      fixture.extraRows=[{key:'answer-result',order:3,role:'assistant',kind:'agentMessage',phase:'final_answer',
+        turnId:'answer-turn',version:'complete',text:'Answer received without reloading'}];
+      fixture.syncVersion=2;
+    };
+    answer.complete=applyReply;
+    window.fetch=async(url,options={})=>{
+      const path=new URL(url,location.origin);
+      if(path.pathname.endsWith('/respond')){
+        answer.writes.push(JSON.parse(options.body));
+        if(status==='accepted'&&!applyAfterReads)applyReply();
+        if(status==='held')return new Promise(resolve=>{
+          answer.accept=()=>resolve(new Response(JSON.stringify({status:'accepted'}),{status:200,headers:{'Content-Type':'application/json'}}));
+        });
+        return new Response(JSON.stringify({status}),{status:200,headers:{'Content-Type':'application/json'}});
+      }
+      if(path.pathname.endsWith('/sync')&&path.searchParams.get('mode')==='recent'&&++answer.reads===applyAfterReads)applyReply();
+      return original(url,options);
+    };
+  },{status,applyAfterReads});
+  const card=page.locator('#approvals [data-request="async:question:1"]');
+  await card.locator('select').selectOption('Yes');
+  await card.locator('button[type=submit]').click();
+  return card;
+}
+
+for(const applyAfterReads of [0,2])test(`an accepted question answer refreshes a stalled watch without posting twice (${applyAfterReads?'delayed reply':'immediate reply'})`,async({page})=>{
+  const card=await prepareAsyncAnswer(page,'accepted',applyAfterReads);
+  await expect(page.getByText('Answer received without reloading',{exact:true})).toBeVisible({timeout:8000});
+  await expect(card).toHaveCount(0);
+  expect(await page.evaluate(()=>{
+    const answer=sendControlsFixture.asyncAnswer;
+    return {writes:answer.writes,reads:answer.reads,watchAborted:answer.originalWatch.aborted};
+  })).toEqual({writes:[{requestId:'async:question:1',response:{answers:{choice:['Yes']}}}],reads:applyAfterReads||1,watchAborted:true});
+});
+
+test('an unknown question receipt can be checked again without submitting the answer twice',async({page})=>{
+  const card=await prepareAsyncAnswer(page,'unknown');
+  await expect(card).toHaveAttribute('data-answer-status','unknown');
+  await expect(card.getByText('답장이 전달됐는지 확인할 수 없습니다.',{exact:true})).toBeVisible();
+  expect(await page.evaluate(()=>{
+    const fixture=sendControlsFixture,previous=$('approvals').firstElementChild;
+    fixture.update('active',{requests:[{...fixture.meta.requests[0],revision:2}]});
+    return previous!==$('approvals').firstElementChild;
+  })).toBe(true);
+  await expect(card).toHaveAttribute('data-answer-status','unknown');
+  await expect(card.locator('button[type=submit]')).toBeDisabled();
+  await expect(card.locator('select')).toBeDisabled();
+  await expect.poll(()=>page.evaluate(()=>sendControlsFixture.asyncAnswer.reads),{timeout:7000}).toBe(2);
+  const check=card.getByRole('button',{name:'상태 새로고침',exact:true});
+  await expect(check).toBeEnabled();
+  await page.evaluate(()=>sendControlsFixture.asyncAnswer.complete());
+  await check.click();
+  await expect(page.getByText('Answer received without reloading',{exact:true})).toBeVisible({timeout:8000});
+  await expect(card).toHaveCount(0);
+  expect(await page.evaluate(()=>{
+    const answer=sendControlsFixture.asyncAnswer;
+    return {writes:answer.writes.length,reads:answer.reads};
+  })).toEqual({writes:1,reads:3});
+});
+
+test('a question receipt survives the card disappearing during a disconnect',async({page})=>{
+  const card=await prepareAsyncAnswer(page,'held');
+  await expect(card).toHaveAttribute('data-answer-status','submitting');
+  await page.waitForFunction(()=>sendControlsFixture.asyncAnswer.accept);
+  await page.evaluate(()=>{
+    const fixture=sendControlsFixture;
+    fixture.asyncAnswer.staleRequests=fixture.meta.requests;
+    fixture.update('active',{connected:false,requests:[]});
+  });
+  await expect(card).toHaveCount(0);
+  await page.evaluate(()=>sendControlsFixture.asyncAnswer.accept());
+  await page.waitForFunction(()=>approvalBusy===0);
+  await page.evaluate(()=>{
+    const fixture=sendControlsFixture;
+    fixture.update('active',{connected:true,requests:fixture.asyncAnswer.staleRequests});
+  });
+  await expect(card).toHaveAttribute('data-answer-status','accepted');
+  await expect(card.locator('button[type=submit]')).toBeDisabled();
+  await expect(card.locator('select')).toBeDisabled();
+  expect(await page.evaluate(()=>sendControlsFixture.asyncAnswer.writes.length)).toBe(1);
+});
+
 test('an Android network change replaces a stalled live watch while staying online',async({page})=>{
   await prepare(page,[],true);
   await page.waitForFunction(()=>sendControlsFixture.watching);

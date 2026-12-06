@@ -446,10 +446,13 @@ class ChatTimelineSync {
   }
   cancelProcesses(){for(const group of this.processes.values())this.cancelProcess(group);}
   cancelReads(){this.initial?.cancel();this.cancelWatch();this.cancelRecent();this.cancelHistory();this.cancelProcesses();}
-  refreshLatest(){
+  refreshLatest({preserveRecent=false}={}){
     this.needsRefresh=true;
     const history=this.historyRead;this.historyRead=null;
-    this.cancelWatch();this.cancelRecent();history?.controller.abort();this.wake?.();
+    this.cancelWatch();
+    // A confirmation read can queue behind a recent history scan in progress.
+    if(!preserveRecent)this.cancelRecent();
+    history?.controller.abort();this.wake?.();
   }
   resume(){
     for(const group of this.processes.values())if(group.open&&group.error){

@@ -430,7 +430,7 @@ test('code syntax leaves large, incomplete and unavailable code readable without
 });
 
 test('answering one pending card leaves the other independently answerable', async ({page}) => {
-  await ready(page);
+  await ready(page,'session-menu');
   const result = await page.evaluate(async () => {
     await BridgeFeatures.load('chat');
     const originalApi = api, originalId = currentId, originalHost = currentHost;
@@ -470,7 +470,7 @@ test('answering one pending card leaves the other independently answerable', asy
 });
 
 test('skipping one async question preserves other drafts and never submits them', async ({page}) => {
-  await ready(page);
+  await ready(page,'session-menu');
   const result = await page.evaluate(async () => {
     await BridgeFeatures.load('chat');
     const originalApi=api,originalId=currentId,originalHost=currentHost,sent=[];
@@ -506,7 +506,7 @@ test('skipping one async question preserves other drafts and never submits them'
 });
 
 test('late skip receipts cannot restore cards removed by newer snapshots', async ({page}) => {
-  await ready(page);
+  await ready(page,'session-menu');
   const result = await page.evaluate(async () => {
     await BridgeFeatures.load('chat');
     const originalApi=api,originalId=currentId,originalHost=currentHost,resolve=[];

@@ -25,6 +25,8 @@ let sourceFilterStamp='';
 let chatTimeline=null;
 const dismissedHostFaults=new Map();
 const submittedRequestIds=new Set();
+const asyncAnswerReceipts=new Map();
+const asyncAnswerScope=()=>JSON.stringify([listIdentity,draftGateway,currentHost,currentId]);
 const sessionActivity=new SessionActivity();
 const recentInteractions=new Map();
 function bumpRecency(id,host,at=Date.now()){
@@ -94,6 +96,7 @@ function renderHostErrors(hosts){
   root.hidden=!root.childElementCount;
 }
 function clearListSnapshot(){
+  asyncAnswerReceipts.clear();
   browserNavigation.invalidate();
   for(let i=sessionStorage.length-1;i>=0;i--){const key=sessionStorage.key(i);if(key?.startsWith('codex-list-v1:')||key?.startsWith('desktop-list-v1:'))sessionStorage.removeItem(key);}
   for(let i=localStorage.length-1;i>=0;i--){const key=localStorage.key(i);if(key?.startsWith('codex-list-v1:')||key?.startsWith('desktop-list-v1:'))localStorage.removeItem(key);}
@@ -364,7 +367,7 @@ async function enter(authInfo){
   sessionPins.bind(draftGateway?JSON.stringify([window.BridgeRelayBase||location.origin,draftGateway]):'');
   desktopSessions.bindDraftGateway?.(draftGateway);
   const nextListIdentity=await listAuthIdentity(verified);
-  if(listIdentity&&listIdentity!==nextListIdentity)renderCodexContext(null);
+  if(listIdentity&&listIdentity!==nextListIdentity){asyncAnswerReceipts.clear();renderCodexContext(null);}
   listIdentity=nextListIdentity;
   desktopSessions.bindListCache(listIdentity,verified.instanceId||window.BridgeRelayBase||location.host);
   restoreListSnapshot();
@@ -1501,11 +1504,24 @@ function renderState(view){
   workbench.current.access=access;
   // Parent workspace identity is resolved before opening the native child route.
   chatTimeline?.refreshActions();
-  renderApprovals(access.canApprove?view.requests:[]);renderQueue(view.submissions||[]);
+  renderApprovals(access.canApprove?view.requests:[],view.connected&&!view.loadingHistory&&access.canApprove);
+  renderQueue(view.submissions||[]);
   if(typeof composerCommands!=='undefined')composerCommands.refresh();
 }
 function jsonPretty(value){return typeof value==='string'?value:JSON.stringify(value,null,2);}
-function renderApprovals(requests){
+function renderApprovals(requests,confirmed=false){
+  // 숨겨진 카드와 실제로 해결된 요청을 구분한다. 권한 있는 최신 상태만 답장 기록을 정리한다.
+  if(confirmed){
+    const scope=asyncAnswerScope(),receipts=asyncAnswerReceipts.get(scope);
+    if(receipts){
+      const pending=new Set(requests.map(request=>request.id));
+      for(const [id,receipt] of receipts){
+        if(receipt.status==='submitting')receipt.resolved=!pending.has(id);
+        else if(!pending.has(id))receipts.delete(id);
+      }
+      if(!receipts.size)asyncAnswerReceipts.delete(scope);
+    }
+  }
   const stamp=JSON.stringify([BridgeI18n.language(),requests]);if(stamp===approvalStamp)return;
   approvalStamp=stamp;
   const container=$('approvals'),previous=new Map([...container.children].map(card=>[card.dataset.request,card])),kept=new Set();
@@ -1647,17 +1663,64 @@ function renderNativeRequest(request){
 
 function renderAsyncApproval(request, previous){
   const id=currentId,host=currentHost,card=el('section','approval'),form=el('form'),error=el('p','error');
+  const scope=asyncAnswerScope(),receipt=()=>asyncAnswerReceipts.get(scope)?.get(request.id);
+  const status=el('p','muted'),check=el('button','plain',t('刷新状态'));
+  status.setAttribute('role','status');check.type='button';check.dataset.action='refresh-answer-status';
+  card.asyncAnswerScope=scope;
   card.dataset.request=String(request.id);card.append(el('h3','',t('Codex에는 귀하의 답변이 필요합니다')));
   const controls={},fields=new Map([...(previous?.querySelectorAll('[data-question]')||[])].map(node=>[node.dataset.question,node]));
-  let busy=submittedRequestIds.has(request.id);
-  function setBusy(value){busy=value;form.querySelectorAll('button,input,select,textarea').forEach(node=>node.disabled=value);}
+  let skipping=false;
+  const sameScope=()=>scope===asyncAnswerScope()&&!$('app').hidden;
+  const viewCurrent=timeline=>sameScope()&&timeline===chatTimeline&&timeline?.active?.()!==false;
+  const currentCard=()=>[...$('approvals').children].find(node=>node.asyncAnswerScope===scope&&node.approvalRequest?.id===request.id);
+  const checkStatus=timeline=>refreshCodexSubmissionState(timeline,()=>viewCurrent(timeline),{preserveRecent:true});
+  card.renderAnswerStatus=()=>{
+    const phase=receipt()?.status;
+    const message={submitting:'正在提交…',accepted:'Reply received. Updating the chat…',
+      unconfirmed:'The reply has not appeared in the chat yet.',unknown:'Could not confirm whether the reply was delivered.'}[phase];
+    if(phase)card.dataset.answerStatus=phase;else delete card.dataset.answerStatus;
+    form.querySelectorAll('button,input,select,textarea').forEach(node=>node.disabled=skipping||!!phase);
+    if(message)status.textContent=t(message);
+    status.hidden=!message;check.hidden=!phase;
+  };
+  check.onclick=()=>{if(sameScope()&&receipt()&&currentCard()===card)checkStatus(chatTimeline);};
   async function submit(response){
-    if(busy)return;
-    setBusy(true);error.textContent='';approvalBusy++;setLanguageBusy();
+    if(skipping||receipt()||!sameScope()||currentCard()!==card)return;
+    const timeline=chatTimeline,skip=response.action==='skip';
+    let receipts,attempt;
+    if(skip)skipping=true;
+    else{
+      receipts=asyncAnswerReceipts.get(scope)||new Map();
+      attempt={status:'submitting'};receipts.set(request.id,attempt);asyncAnswerReceipts.set(scope,receipts);
+    }
+    card.renderAnswerStatus();error.textContent='';approvalBusy++;setLanguageBusy();
+    function forgetReceipt(){
+      receipts.delete(request.id);if(!receipts.size)asyncAnswerReceipts.delete(scope);
+    }
+    function refreshAfterReceipt(phase){
+      if(receipt()!==attempt)return;
+      if(attempt.resolved){forgetReceipt();return;}
+      attempt.status=phase;
+      if(!sameScope())return;
+      const updated=currentCard();
+      if(!updated)return;
+      updated.renderAnswerStatus();
+      if(!viewCurrent(timeline)||!timeline)return;
+      checkStatus(timeline);
+      // The write receipt can precede the native history update. Retry only
+      // the read, once, while this request is still pending in the same view.
+      setTimeout(()=>{
+        if(!viewCurrent(timeline)||receipt()!==attempt)return;
+        const visible=currentCard();if(!visible)return;
+        if(attempt.status==='accepted')attempt.status='unconfirmed';
+        visible.renderAnswerStatus();
+        checkStatus(timeline);
+      },3000);
+    }
     try{
-      const result=await api(sessionUrl(id,'respond',host),{requestId:request.id,response});
-      if(id!==currentId||host!==currentHost)return;
-      if(response.action==='skip'){
+      const result=await api(sessionUrl(id,'respond',host),{requestId:request.id,response},undefined,sameScope);
+      if(skip){
+        if(!viewCurrent(timeline))return;
         if(result.status!=='skipped')throw Error('건너뛰기를 확인할 수 없습니다. 새로고침하고 다시 시도하세요.');
         // A late receipt must not replace newer SSE state or another card's result.
         const remaining=[...$('approvals').children].flatMap(node=>{
@@ -1668,11 +1731,20 @@ function renderAsyncApproval(request, previous){
         });
         renderApprovals(remaining);toast('원격 액세스를 건너뛰었습니다.');
       }else{
-        submittedRequestIds.add(request.id);bumpRecency(id,host);toast('답장을 보냈습니다');
-        card.append(el('p','muted',t('전송된. 데스크톱 확인을 기다리는 중…')));
+        const accepted=result?.status==='accepted';
+        refreshAfterReceipt(accepted?'accepted':'unknown');
+        if(accepted&&viewCurrent(timeline)){bumpRecency(id,host);toast('답장을 보냈습니다');}
       }
     }catch(e){
-      if(id===currentId&&host===currentHost){error.textContent=t(e.message);setBusy(false);}
+      if(skip){
+        skipping=false;
+        if(viewCurrent(timeline)&&currentCard()===card){error.textContent=t(e.message);card.renderAnswerStatus();}
+      }else if(e.status===400&&receipt()===attempt){
+        forgetReceipt();
+        const updated=sameScope()&&currentCard();
+        if(updated){updated.renderAnswerStatus();updated.querySelector('form .error').textContent=t(e.message);}
+        if(viewCurrent(timeline))checkStatus(timeline);
+      }else refreshAfterReceipt('unknown');
     }finally{approvalBusy--;setLanguageBusy();}
   }
   for(const question of request.params.questions){
@@ -1710,8 +1782,7 @@ function renderAsyncApproval(request, previous){
     submit({answers});
   };
   if(!singleQuestion)form.append(actions);
-  form.append(error);card.append(form);setBusy(busy);
-  if(busy)card.append(el('p','muted',t('전송된. 데스크톱 확인을 기다리는 중…')));
+  form.append(error);card.append(form,status,check);card.renderAnswerStatus();
   return card;
 }
 
@@ -1788,9 +1859,9 @@ async function ignoreSubmission(value){
   return result;
 }
 const queuedSends=new Set();
-function refreshCodexSubmissionState(timeline,current){
+function refreshCodexSubmissionState(timeline,current,{preserveRecent=false}={}){
   if(!timeline||!current())return;
-  if(timeline.sync){timeline.sync.refreshLatest();return;}
+  if(timeline.sync){timeline.sync.refreshLatest({preserveRecent});return;}
   // Older clients can refresh the composer without resetting their transcript window.
   const {sequence,epoch}=timeline;
   void timeline.read('timeline',{limit:1}).then(page=>{
