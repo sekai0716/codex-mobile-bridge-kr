@@ -95,6 +95,7 @@ class QueueDispatchDeferred(ValueError):
 
 
 CHAT_RECONNECT_ERROR = 'Could not reconnect this chat to Codex. Try reconnecting this chat again.'
+DESKTOP_SNAPSHOT_SCAN_INTERVAL = .5
 
 
 def _same_rollout_history(previous, current):
@@ -173,6 +174,11 @@ class LiveSession:
         self.desktop_restart_recommended = False
         self.desktop_stream_error = None
         self.desktop_stream_version = None
+        self.desktop_snapshot_check = None
+        self.desktop_snapshot_scan = None
+        self.desktop_snapshot_pending = False
+        self.desktop_snapshot_retry = None
+        self.desktop_snapshot_attempt = None
         self.viewers = 0
         self.watched = False
         self.notification_probe_until = 0
@@ -5329,6 +5335,7 @@ class Bridge:
                 revision = self.store.history_revision(thread_id)
             except (OSError, RemoteUnavailable, StoreUnavailable):
                 revision = None
+            self._check_desktop_snapshot(session, revision)
             return session.sequence, revision, self._goal_data_revision()
 
         def wait(previous, delay):
@@ -5354,6 +5361,130 @@ class Bridge:
                 session.recorded_context_usage = usage
                 session.changed()
         return status['revision']
+
+    @staticmethod
+    def _desktop_snapshot_behind(state, activity):
+        """확인된 최신 턴의 시작·완료·메시지 사건으로 원본 지연을 판단한다."""
+        turns = ordered_turns(state or {})
+        latest = turns[-1] if turns else {}
+        current = latest.get('turnId')
+        recorded_turn = next(reversed(activity), None)
+        if recorded_turn is not None and all(turn.get('turnId') != recorded_turn for turn in turns):
+            recorded = activity[recorded_turn]
+            # Only an ordered start after a known turn supports ongoing retries.
+            kind = 'new-turn' if recorded.get('started') and (not turns or current in activity) else 'unanchored'
+            return (kind, recorded_turn, recorded.get('status'), recorded.get('message'))
+        event = activity.get(current, {})
+        if event.get('status') and latest.get('status') == 'inProgress':
+            return (event['status'], current)
+        items = latest.get('items', [])
+        partial = (latest.get('_itemsComplete') is False
+                   or (latest.get('itemsPagination') or {}).get('hasLoadedOldest') is False
+                   or isinstance(items, dict) and items.get('isComplete') is False)
+        message = event.get('message')
+        if message and not partial and all(item.get('id') != message for item in items_array(items)):
+            return ('message', current, message)
+        return None
+
+    def _check_desktop_snapshot(self, session, revision):
+        """읽기 응답을 막지 않고 같은 채팅의 원래 소유자에게만 스냅샷을 다시 요청한다."""
+        if not self.local or not revision or len(revision) != 5 or type(revision[0]) is not int:
+            return
+        with session.condition:
+            scope = (session.owner, session.connection_epoch)
+            key = (scope, revision)
+            now = time.monotonic()
+            scan = session.desktop_snapshot_scan
+            retry = session.desktop_snapshot_retry
+            if (not self._desktop_snapshot_current(session, scope) or session.desktop_snapshot_pending
+                    or session.desktop_snapshot_check == key
+                    or scan and scan[0] == scope and scan[1] > now - DESKTOP_SNAPSHOT_SCAN_INTERVAL
+                    or retry and retry[0] == key and retry[1] > now):
+                return
+            if self.ipc.is_shared_owner(scope[0]) and not self.ipc.hosted_snapshot_refresh:
+                return
+            session.desktop_snapshot_check = key
+            session.desktop_snapshot_scan = (scope, now)
+            session.desktop_snapshot_retry = None
+            session.desktop_snapshot_pending = True
+
+        def recover():
+            retry_delay = None
+            try:
+                activity = self.store.live_rollout_activity(session.id, revision)
+                if activity is None:
+                    retry_delay = 2
+                    return
+                with session.condition:
+                    missing = self._desktop_snapshot_behind(session.state, activity)
+                    previous = session.desktop_snapshot_attempt
+                    if not missing:
+                        return
+                    uncertain = missing[0] == 'unanchored'
+                    max_attempts = 1 if uncertain and not self.ipc.is_shared_owner(scope[0]) else 2
+                    attempts = 0
+                    if previous and previous[0] == scope:
+                        same = previous[1] == missing
+                        if same and uncertain:
+                            attempts = previous[3]
+                            if attempts >= max_attempts:
+                                return
+                        # 같은 누락은 저속으로 재확인하고 인접한 새 사건도 한꺼번에 요청하지 않는다.
+                        delay = previous[2] + (15 if same and not uncertain else 1) - time.monotonic()
+                        if delay > 0:
+                            retry_delay = delay
+                            return
+                for _ in range(max_attempts - attempts):
+                    with session.condition:
+                        if not self._desktop_snapshot_current(session, scope):
+                            return
+                        current = self._desktop_snapshot_behind(session.state, activity)
+                        if current != missing:
+                            retry_delay = 1 if current else None
+                            return
+                    if not self._request_desktop_snapshot(session.id, scope[0]):
+                        retry_delay = 2
+                        return
+                    with session.condition:
+                        attempts += 1
+                        session.desktop_snapshot_attempt = (scope, missing, time.monotonic(), attempts)
+                        if session.condition.wait_for(lambda: not self._desktop_snapshot_current(session, scope)
+                                or self._desktop_snapshot_behind(session.state, activity) != missing, timeout=1):
+                            if self._desktop_snapshot_current(session, scope) and self._desktop_snapshot_behind(session.state, activity):
+                                retry_delay = 1
+                            return
+                # 자동 시도에 응답이 없으면 이후 감시에서 저속으로 다시 확인할 수 있다.
+                if not uncertain:
+                    retry_delay = 15
+            except (OSError, KeyError, ValueError, StoreUnavailable, IPCError):
+                retry_delay = 2
+                logging.getLogger(__name__).debug('Could not recheck original Codex desktop snapshot')
+            finally:
+                with session.condition:
+                    if retry_delay is not None:
+                        session.desktop_snapshot_check = None
+                        session.desktop_snapshot_retry = (key, time.monotonic() + retry_delay)
+                    session.desktop_snapshot_pending = False
+                    session.condition.notify_all()
+
+        threading.Thread(target=recover, daemon=True, name='desktop-snapshot-recheck').start()
+
+    def _request_desktop_snapshot(self, thread_id, owner):
+        if self.ipc.is_shared_owner(owner):
+            # Refresh the existing shared subscription. Re-following can drop it on a read failure.
+            if not self.ipc.hosted_snapshot_refresh:
+                return False
+            response = self.ipc.request('thread-follower-refresh-snapshot', {'conversationId': thread_id},
+                                        target=owner, host=self.native_host, timeout=2, deadline=time.monotonic() + 2)
+            return response['result']['queued'] is True
+        else:
+            self.ipc.follow(thread_id, owner, host=self.native_host)
+        return True
+
+    def _desktop_snapshot_current(self, session, scope):
+        return (session.connected and session.runtime == 'desktop' and scope[0]
+                and (session.owner, session.connection_epoch) == scope
+                and not session.desktop_stream_error and not self.closed.is_set() and self.observation_enabled())
 
     @staticmethod
     def _native_history_complete(native):
@@ -5422,6 +5553,8 @@ class Bridge:
             except (OSError, RemoteUnavailable, StoreUnavailable):
                 if refresh and not session.history_state and mode != 'watch':
                     raise
+            if mode in ('watch', 'recent'):
+                self._check_desktop_snapshot(session, revision)
             with session.condition:
                 refresh = refresh and (session.history_state is None or session.sync_history_revision != revision)
                 check_live = mode != 'watch' and session.connected and session.sync_history_revision != revision

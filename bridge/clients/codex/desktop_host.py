@@ -19,6 +19,7 @@ import sys
 import threading
 import uuid
 from pathlib import Path
+from weakref import WeakValueDictionary
 
 from .app_server import (AppServerError, AppServerRequestNotSent, AppServerUnavailable,
                          AppServerUnknownResult, response_result)
@@ -134,11 +135,54 @@ class HostedSessions(CliSessions):
         self.editing = set()
         self.event_condition = threading.Condition()
         self.dirty = set()
+        self.snapshot_refreshing = set()
+        self.refresh_locks = WeakValueDictionary()
         self.event_closed = False
         router.observer = self
         self.event_worker = threading.Thread(target=self._process_events, daemon=True,
                                              name='desktop-observation')
         self.event_worker.start()
+
+    def refresh_snapshot(self, thread_id):
+        # Keep optional reads off the follower socket and don't queue behind an existing read.
+        read_lock = self._refresh_lock(thread_id)
+        with self.lock:
+            if (thread_id not in self.joined or thread_id in self.refreshing
+                    or len(self.snapshot_refreshing) >= 2 or not read_lock.acquire(blocking=False)):
+                return False
+            self.snapshot_refreshing.add(thread_id)
+
+        def release():
+            with self.lock:
+                self.snapshot_refreshing.discard(thread_id)
+            read_lock.release()
+
+        def run():
+            try:
+                super(HostedSessions, self).refresh(thread_id, timeout=2)
+            except AppServerError:
+                logging.getLogger(__name__).debug('Could not refresh an observed native snapshot')
+            finally:
+                release()
+
+        try:
+            threading.Thread(target=run, daemon=True, name='desktop-snapshot-read').start()
+        except RuntimeError:
+            release()
+            return False
+        return True
+
+    def _refresh_lock(self, thread_id):
+        with self.lock:
+            read_lock = self.refresh_locks.get(thread_id)
+            if read_lock is None:
+                read_lock = threading.Lock()
+                self.refresh_locks[thread_id] = read_lock
+            return read_lock
+
+    def refresh(self, thread_id):
+        with self._refresh_lock(thread_id):
+            return super().refresh(thread_id)
 
     def retain(self, thread_id, subscriber):
         with self.lock:
@@ -455,7 +499,7 @@ class _Follower:
                     not hmac.compare_digest(params['controlToken'], self.token)):
                 raise ValueError('原生桌面接入身份无效')
             self.authenticated = True
-            return {'clientId': self.client_id}
+            return {'clientId': self.client_id, 'snapshotRefresh': True}
         if (message.get('sourceClientId') != self.client_id or message.get('hostId', 'local') != 'local'):
             raise AppServerRequestNotSent('原生桌面接入归属不匹配')
         if method == 'native-metadata':
@@ -494,6 +538,8 @@ class _Follower:
             return {}
         if message.get('targetClientId') != self.owner or thread_id not in self.following:
             raise AppServerRequestNotSent('原生桌面 owner 尚未核验')
+        if method == 'thread-follower-refresh-snapshot':
+            return {'queued': self.sessions.refresh_snapshot(thread_id)}
         timeout = min(90, max(.01, message.get('timeoutMs', 30000) / 1000))
         if method == 'thread-follower-load-complete-history':
             self.sessions.refresh(thread_id)

@@ -8,11 +8,14 @@ from concurrent.futures import ThreadPoolExecutor
 import unittest
 import uuid
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import ANY, Mock, patch
 
 import test_bridge
+from bridge.app.service import Bridge
+from bridge.clients.codex.ipc import IPCError
 from bridge.clients.manager import DesktopSessions
 from bridge.features.sessions import sync
+from bridge.features.sessions.store import _live_rollout_activity
 from bridge.features.sessions.timeline import Timeline
 from relay.protocol import validate
 
@@ -31,6 +34,50 @@ def projection(turns, sequence=1, **meta):
     timeline = Timeline()
     timeline.update({'sequence': sequence, 'turns': turns, **meta}, conversation=True)
     return timeline
+
+
+class DesktopSnapshotEvidenceTests(unittest.TestCase):
+    def test_shared_snapshot_failure_never_resubscribes(self):
+        ipc = Mock()
+        ipc.is_shared_owner.return_value = True
+        ipc.hosted_snapshot_refresh = True
+        ipc.request.side_effect = IPCError('transient read failure')
+        bridge = SimpleNamespace(ipc=ipc, native_host='local')
+        with self.assertRaises(IPCError):
+            Bridge._request_desktop_snapshot(bridge, 'thread', 'owner')
+        ipc.request.assert_called_once_with('thread-follower-refresh-snapshot', {'conversationId': 'thread'},
+                                           target='owner', host='local', timeout=2, deadline=ANY)
+        ipc.follow.assert_not_called()
+        ipc.reset_mock()
+        ipc.hosted_snapshot_refresh = False
+        self.assertFalse(Bridge._request_desktop_snapshot(bridge, 'thread', 'owner'))
+        ipc.request.assert_not_called()
+        ipc.follow.assert_not_called()
+
+    def test_recent_terminal_anchors_next_turn_without_the_prior_start(self):
+        turns = {'turns': [{'turnId': 'previous', 'status': 'completed', 'items': []}]}
+        evidence = {'previous': {'status': 'completed'}, 'new': {'started': True}}
+        self.assertEqual(Bridge._desktop_snapshot_behind(turns, evidence), ('new-turn', 'new', None, None))
+        self.assertEqual(Bridge._desktop_snapshot_behind(turns, {'new': {'status': 'completed'}}),
+                         ('unanchored', 'new', 'completed', None))
+
+    def test_rollout_evidence_requires_item_identity_and_ignores_metadata(self):
+        def record(kind, **fields):
+            return json.dumps({'type': 'event_msg', 'payload': {'type': kind, **fields}}).encode()
+
+        message = {'type': 'AgentMessage', 'id': 'answer'}
+        raw = b'\n'.join([
+            record('task_complete', turn_id='previous'),
+            record('task_started', turn_id='new'),
+            record('item_completed', thread_id='other', turn_id='new', item=message),
+            record('item_completed', thread_id='thread', item=message),
+            record('item_completed', turn_id='new', item=message),
+            record('token_count', thread_id='thread', turn_id='new'),
+        ])
+        expected = {'previous': {'status': 'completed'}, 'new': {'started': True}}
+        self.assertEqual(_live_rollout_activity(raw, 'thread'), expected)
+        raw += b'\n' + record('item_completed', thread_id='thread', turn_id='new', item=message)
+        self.assertEqual(_live_rollout_activity(raw, 'thread')['new'], {'started': True, 'message': 'answer'})
 
 
 class TimelineSyncTests(unittest.TestCase):
@@ -397,6 +444,70 @@ class WslProviderSyncTests(unittest.TestCase):
 class CodexProviderSyncTests(unittest.TestCase):
     setUp = test_bridge.IntegrationTests.setUp
     tearDown = test_bridge.IntegrationTests.tearDown
+
+    def test_changed_rollout_recovers_missing_desktop_snapshot_without_reopening(self):
+        thread = test_bridge.THREAD
+        rollout = self.root / 'sessions/fixture.jsonl'
+        turn_id = 'active-turn'
+        question = {'id': 'question', 'type': 'userMessage',
+                    'content': [{'type': 'text', 'text': 'Question from desktop'}]}
+        answer = {'id': 'answer', 'type': 'agentMessage', 'text': 'Answer from the original owner'}
+
+        def write(*records):
+            with rollout.open('a', encoding='utf-8') as stream:
+                for kind, fields in records:
+                    stream.write(json.dumps({'type': 'event_msg',
+                                             'payload': {'type': kind, 'thread_id': thread, **fields}}) + '\n')
+
+        self.fixture.state.update(threadRuntimeStatus={'type': 'active'}, turns=[
+            {'turnId': turn_id, 'status': 'inProgress', 'items': [question]}])
+        write(('task_started', {'turn_id': turn_id}))
+        session = self.bridge.session(thread)
+        self.assertTrue(session.connected)
+        owner, epoch = session.owner, session.connection_epoch
+        read = lambda mode, **options: self.bridge.timeline_read(thread, 'sync', sync_mode=mode, **options)
+        original = read('recent')
+        self.assertIn(question['content'][0]['text'], [row['text'] for row in original['rows']])
+
+        def wait_for_check():
+            revision = self.bridge.store.history_revision(thread)
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline:
+                read('watch', ifVersion=original['sourceVersion'])
+                with session.condition:
+                    if (not session.desktop_snapshot_pending
+                            and session.desktop_snapshot_check == ((owner, epoch), revision)):
+                        return
+                    session.condition.wait(.03)
+            self.fail('The latest persisted revision was not checked')
+
+        wait_for_check()
+        with patch.object(self.bridge.ipc, 'follow', wraps=self.bridge.ipc.follow) as follow:
+            write(('token_count', {'info': {'last_token_usage': {'total_tokens': 20}, 'model_context_window': 100}}))
+            wait_for_check()
+            follow.assert_not_called()
+
+            # 원본 앱 안에는 최신 상태가 있지만 자발적으로 보내는 IPC 갱신만 생략한다.
+            self.fixture.state.update(threadRuntimeStatus={'type': 'idle'}, turns=[
+                {'turnId': turn_id, 'status': 'completed', 'items': [question, answer]}])
+            self.fixture.revision += 1
+            write(('task_complete', {'turn_id': turn_id}))
+            # A watch may have acknowledged the file revision before its scan is due.
+            with session.condition:
+                session.desktop_snapshot_scan = ((owner, epoch), time.monotonic())
+                stale = read('recent')
+            self.assertNotIn(answer['text'], [row['text'] for row in stale['rows']])
+            updated = sync.wait_for_watch(lambda: read('watch', ifVersion=stale['sourceVersion']), 3000,
+                                          self.bridge.sync_watch_source(thread))
+            self.assertFalse(updated['notModified'])
+            wait_for_check()
+            self.assertEqual(session.state['threadRuntimeStatus']['type'], 'idle')
+            latest = read('recent')
+            follow.assert_called_once_with(thread, owner, host=self.bridge.native_host)
+            self.assertIn(answer['text'], [row['text'] for row in latest['rows']])
+            self.assertEqual((session.owner, session.connection_epoch), (owner, epoch))
+            self.assertTrue(read('watch', ifVersion=latest['sourceVersion'])['notModified'])
+            self.opened_desktop.assert_not_called()
 
     def test_live_snapshot_queue_latest_page_and_process_do_not_wait_for_old_projection(self):
         thread = test_bridge.THREAD

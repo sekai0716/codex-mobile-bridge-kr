@@ -16,6 +16,7 @@ from contextlib import closing, contextmanager, ExitStack
 from pathlib import Path
 
 ROLLOUT_TIME_BYTES = 2 * 1024 * 1024
+LIVE_ROLLOUT_BYTES = 64 * 1024
 
 
 def _rollout_revision(stat):
@@ -257,6 +258,43 @@ def _last_recorded_usage(raw, thread_id):
             if usage is not None:
                 return usage
     return None
+
+
+def _live_rollout_activity(raw, thread_id):
+    """채팅 기록 끝에서 원본 상태가 뒤처졌는지 확인할 사건만 추린다."""
+    markers = (b'"task_started"', b'"task_complete"', b'"turn_aborted"', b'"item_completed"')
+    activity, started = {}, None
+    for record in _records(line for line in raw.splitlines() if any(marker in line for marker in markers)):
+        payload = record.get('payload')
+        if record.get('type') != 'event_msg' or not isinstance(payload, dict):
+            continue
+        kind = payload.get('type')
+        if payload.get('thread_id', thread_id) != thread_id:
+            if kind == 'task_started':
+                started = None
+            continue
+        if kind == 'task_started':
+            turn = payload.get('turn_id')
+            if isinstance(turn, str) and turn:
+                started = turn
+                activity.pop(turn, None)
+                activity[turn] = {'started': True}
+            continue
+        turn = payload.get('turn_id') or started
+        if not isinstance(turn, str) or not turn:
+            continue
+        if kind in ('task_complete', 'turn_aborted'):
+            evidence = activity.pop(turn, {})
+            evidence['status'] = 'completed' if kind == 'task_complete' else 'interrupted'
+            activity[turn] = evidence
+        elif kind == 'item_completed' and payload.get('thread_id') == thread_id and payload.get('turn_id') == turn:
+            item = payload.get('item')
+            if (isinstance(item, dict) and item.get('type') in ('AgentMessage', 'agentMessage', 'UserMessage', 'userMessage')
+                    and isinstance(item.get('id'), str) and item['id']):
+                evidence = activity.pop(turn, {})
+                evidence['message'] = item['id']
+                activity[turn] = evidence
+    return activity
 
 
 class _RolloutClocks:
@@ -1139,6 +1177,28 @@ class SessionStore:
         if include_usage and revision != known_revision:
             result['tokenUsage'] = _last_recorded_usage(_rollout_metadata_tail(rollout, stat.st_size), thread_id)
         return result
+
+    def live_rollout_activity(self, thread_id, revision):
+        """확인한 로컬 파일 버전의 끝만 읽으며 다른 기록에 접근하지 않는다."""
+        rollout = Path(self.get(thread_id)['rollout_path']).resolve()
+        if not self._rollout_in_home(rollout):
+            raise ValueError('会话记录路径不在 Codex 数据目录中')
+        with rollout.open('rb') as stream:
+            stat = os.fstat(stream.fileno())
+            if list(_rollout_revision(stat)) != revision:
+                return None
+            offset = max(0, stat.st_size - LIVE_ROLLOUT_BYTES)
+            start = max(0, offset - 1)
+            stream.seek(start)
+            raw = stream.read(stat.st_size - start)
+            if list(_rollout_revision(rollout.stat())) != revision:
+                return None
+        # 끝에서 잘린 줄에는 아직 완전히 게시되지 않은 레코드가 들어 있을 수 있다.
+        if not raw.endswith(b'\n'):
+            raw = raw.rpartition(b'\n')[0]
+        if offset:
+            raw = raw.partition(b'\n')[2]
+        return _live_rollout_activity(raw, thread_id)
 
     def transfer_snapshot(self, thread_id):
         """Pin the existing rollout prefix. A later append cannot enter this read."""

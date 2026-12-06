@@ -216,7 +216,7 @@ async function runChatActivityGroupChecks(){
     renderMeta(){},renderText:(node,text)=>node.textContent=text,status(){},request:async(url,body)=>{
       if(body!==undefined)throw Error('Unexpected write');const path=new URL(url,location.origin);if(!path.pathname.endsWith('/detail'))throw Error('Unexpected read');
       const key=path.searchParams.get('key').slice('groups.'.length),row=rows.find(row=>row.key===key);reads.push(key);
-      return {version:row.version,offset:0,text:row.text+'\n\n'+Array.from({length:200},(_,i)=>'Output line '+i).join('\n'),next:null,files:[]};
+      return {key,version:row.version,offset:0,text:row.text+'\n\n'+Array.from({length:200},(_,i)=>'Output line '+i).join('\n'),next:null,files:[]};
     }});
   const apply=(items=rows,reset=false,history=false)=>timeline.apply({epoch:'groups',sequence:++sequence,rows:items,meta:{requests:[{id:'pending'}]},files:[],hasMore:false},reset,history);
   const groups=()=>[...container.querySelectorAll(':scope > .activity-group')],node=key=>timeline.nodes.get(key).node;
@@ -281,4 +281,54 @@ async function runChatActivityGroupChecks(){
     groups()[0].firstElementChild.click();await frame();viewport.scrollTop=0;
     return {width:innerWidth,passed:checks.length,checks};
   }finally{BridgeI18n.setLanguage(language);timeline.dispose();}
+}
+
+// 명령 기록을 닫은 뒤 겹치지 않는 최신 페이지가 도착하거나 이미 보류된 상황을 검사한다.
+async function runActivityLiveFollowChecks(){
+  await BridgeFeatures.load('chat');
+  const checks=[],frame=()=>new Promise(requestAnimationFrame);
+  const settle=async()=>{await frame();await frame();await frame();};
+  const check=(value,label)=>{if(!value)throw Error(label);checks.push(label);};
+  const viewport=document.createElement('div'),container=document.createElement('div');
+  const elements={viewport,container,older:document.createElement('button'),newer:document.createElement('button')};
+  viewport.style.cssText='position:fixed;inset:1rem 1rem auto;height:220px;overflow:auto;overflow-anchor:none';
+  viewport.append(container);document.body.append(viewport);
+  const request=async()=>{throw Error('Unexpected network request');};
+  const timeline=new ChatTimeline({elements,url:action=>'/synthetic/'+action+'?',request,
+    syncTarget:{url:'/synthetic/sync?',request},renderMeta(){},renderText:(node,text)=>node.textContent=text,status(){}});
+  const answer=(key,text)=>({key,turnId:key,order:0,kind:'agentMessage',role:'assistant',text,version:'1'});
+  const command=(key,order,text)=>({key,order,turnId:'old',kind:'commandExecution',role:'activity',text,version:'1'});
+  const old=answer('old','Existing answer\n'.repeat(30)),tool=command('command',1,'Tool output\n'.repeat(30));
+  const page=(sourceVersion,rows)=>({sourceVersion,index:rows,rows,before:sourceVersion+'-cursor',hasMore:true,meta:{requests:[]}});
+  const merge=(version,rows)=>timeline.sync.mergeRecent(page(version,rows));
+  const gap=()=>viewport.scrollHeight-viewport.scrollTop-viewport.clientHeight;
+  try{
+    merge('v1',[old,tool]);await settle();
+    let activity=timeline.nodes.get(tool.key).node;
+    activity.firstElementChild.click();await settle();
+    timeline.jumpBottom();await settle();
+    const expandedTop=viewport.scrollTop;
+    activity.firstElementChild.click();await settle();
+    check(!activity.open&&gap()<=1&&viewport.scrollTop<expandedTop,'closing a command clamps its open scroll position to the actual bottom');
+    check(timeline.following,'a layout clamp keeps following the latest chat');
+    merge('v2',[answer('new','New visible answer')]);await settle();
+    check(container.textContent.includes('New visible answer')&&!timeline.sync.deferred,'the next disjoint page renders without a reload');
+
+    merge('v3',[old,tool,command('second-command',2,'Another command')]);await settle();
+    const group=container.querySelector('.activity-group');
+    group.firstElementChild.click();await settle();
+    activity=timeline.nodes.get(tool.key).node;
+    activity.firstElementChild.click();await settle();
+    timeline.jumpBottom();await settle();
+    viewport.scrollTop-=35;await settle();
+    check(gap()>1&&gap()<110&&!timeline.following,'a short manual scroll up leaves latest-follow even near the bottom');
+    activity.firstElementChild.click();await settle();
+    merge('v4',[answer('deferred','Previously deferred answer')]);await settle();
+    check(!timeline.following&&timeline.sync.deferred?.sourceVersion==='v4'&&!container.textContent.includes('Previously deferred answer'),'closing while reading keeps the old window and holds a disjoint page');
+    timeline.jumpBottom();await settle();
+    check(group.open&&gap()<=1&&!elements.newer.hidden,'a held page is available when returning to the bottom');
+    group.firstElementChild.click();await settle();
+    check(timeline.following&&!timeline.sync.deferred&&elements.newer.hidden&&container.textContent.includes('Previously deferred answer'),'closing the activity group at bottom applies the ready page without another watch event');
+    return {width:innerWidth,passed:checks.length,checks};
+  }finally{timeline.dispose();viewport.remove();}
 }

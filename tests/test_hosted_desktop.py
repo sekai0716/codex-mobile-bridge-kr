@@ -604,6 +604,8 @@ class HostedSessionTests(unittest.TestCase):
                          [{'id': 41, 'result': {'decision': 'decline'}}])
 
     def test_production_ipc_handshake_follow_and_owner_use_the_same_runtime(self):
+        from bridge.app.service import Bridge
+
         left, right = socket.socketpair()
         self.addCleanup(left.close); self.addCleanup(right.close)
         token, generation, owner = 'a' * 64, 'fixture-generation', 'desktop-runtime:fixture-generation'
@@ -624,6 +626,39 @@ class HostedSessionTests(unittest.TestCase):
             ipc.follow('t', owner)
             self.assertTrue(delivered.wait(2))
             self.assertEqual(snapshots[-1]['params']['change']['conversationState']['id'], 't')
+            bridge = SimpleNamespace(ipc=ipc, native_host='local')
+            entered, release, normal_read = threading.Event(), threading.Event(), threading.Event()
+            native_request = self.sessions.client.request
+
+            def slow_snapshot(method, params=None, timeout=30, **options):
+                if method == 'thread/read' and params.get('includeTurns'):
+                    if timeout == 2:
+                        entered.set()
+                        release.wait(3)
+                        raise AppServerUnavailable('temporary read failure')
+                    normal_read.set()
+                return native_request(method, params, timeout=timeout, **options)
+
+            with (patch.object(self.sessions.client, 'request', side_effect=slow_snapshot),
+                  ThreadPoolExecutor(1) as user_read):
+                try:
+                    self.assertTrue(Bridge._request_desktop_snapshot(bridge, 't', owner))
+                    self.assertTrue(entered.wait(2))
+                    self.assertFalse(Bridge._request_desktop_snapshot(bridge, 't', owner))
+                    self.assertEqual(ipc.owner('t'), owner)
+                    ordinary = user_read.submit(self.sessions.refresh, 't')
+                    self.assertFalse(normal_read.wait(.1))
+                    self.items[0]['item']['text'] = 'latest recorded native response'
+                    delivered.clear()
+                finally:
+                    release.set()
+                ordinary.result(2)
+            self.assertEqual(follower.following, {'t'})
+            self.assertEqual(self.sessions.subscribers['t'], {follower.client_id})
+            self.assertTrue(delivered.wait(2))
+            self.assertEqual(snapshots[-1]['sourceClientId'], owner)
+            latest = snapshots[-1]['params']['change']['conversationState']['turns'][-1]
+            self.assertEqual(latest['items'][0]['text'], 'latest recorded native response')
             ipc.follow('t', owner, False)
             with patch.object(ipc, '_legacy_connection') as old:
                 with self.assertRaisesRegex(IPCError, 'no-client-found'):

@@ -207,7 +207,7 @@ class ChatTimeline {
     this.newer=elements.newer||document.getElementById('newer');
     this.abort=new AbortController();this.rows=new Map();this.nodes=new Map();this.details=new Map();
     this.agentNames=new Map();
-    this.activityGroups=new ChatActivityGroups(summary=>this.holdDisclosure(summary));
+    this.activityGroups=new ChatActivityGroups(summary=>this.holdDisclosure(summary,summary.parentElement.open));
     this.mermaidScope=window.BridgeMermaidCards?.createScope();
     this.files=new Map();this.sequence=-1;this.epoch='';this.before=null;this.hasMore=false;
     this.busy=false;this.generation=0;this.windowRevision=0;this.following=true;this.lastTop=0;this.retryCount=0;
@@ -216,10 +216,14 @@ class ChatTimeline {
     this.showProcess=document.documentElement.dataset.showProcess!=='false';
     this.showToolImages=document.documentElement.dataset.showToolImages!=='false';
     this.lastViewportHeight=this.viewport.clientHeight;
+    this.disclosureHeight=null;
     this.onScroll=()=>{
       this.sendRender?.schedule();
       if(this.suppress||!this.viewport.clientHeight)return;
-      const upward=this.viewport.scrollTop<this.lastTop;
+      // 활동 기록을 닫아 내용이 짧아지면 브라우저가 하단의 scrollTop을 줄일 수 있다.
+      const clamped=this.following&&this.disclosureHeight!==null&&this.viewport.scrollHeight<this.disclosureHeight&&this.atPhysicalBottom();
+      this.disclosureHeight=null;
+      const upward=!clamped&&this.viewport.scrollTop<this.lastTop;
       // A viewport resize can clamp scrollTop upward while it remains at bottom.
       const resized=this.viewport.clientHeight!==this.lastViewportHeight;this.lastViewportHeight=this.viewport.clientHeight;
       this.lastTop=this.viewport.scrollTop;this.following=resized&&this.following&&this.atBottom()||!upward&&this.atBottom();
@@ -232,12 +236,13 @@ class ChatTimeline {
     this.viewport.addEventListener('scroll',this.onScroll,{passive:true});
     this.onActivityClick=event=>{
       const control=event.target?.closest?.('.chat-turn-completion:not(:disabled)');
-      const activity=event.target?.closest?.('summary')?.closest?.('.activity');
+      const summary=event.target?.closest?.('summary');
+      const activity=summary?.closest('.activity');
       const row=control||activity?.closest?.('[data-key]');
       if(!row||this.findNode(row.dataset.key)!==row)return;
-      this.following=false;
-      this.anchor={key:row.dataset.key,offset:row.getBoundingClientRect().top-this.viewport.getBoundingClientRect().top};
-      if(control)this.syncNotice();
+      const closing=control?control.getAttribute('aria-expanded')==='true':summary.parentElement.open===true;
+      this.holdDisclosure(row,closing);
+      if(control&&!this.following)this.syncNotice();
     };
     this.viewport.addEventListener('click',this.onActivityClick,true);
     // At the scroll boundary wheel/touch intent produces no scroll event.
@@ -264,9 +269,25 @@ class ChatTimeline {
   beginSendRender(options){this.sendRender??=new ChatSendRender(this);return this.sendRender.begin(options);}
   confirmQueueRow(requestId,node){this.sendRender?.queueRow(requestId,node);}
   atBottom(){return chatFollowsLatest(this.viewport);}
+  atPhysicalBottom(){const {clientHeight,scrollTop,scrollHeight}=this.viewport;return clientHeight>0&&scrollHeight-scrollTop-clientHeight<=1;}
   nearTop(){return this.viewport.scrollTop<=160;}
   capture(accept){return this.viewport.clientHeight?captureChatScrollAnchor(this.viewport,this.container,accept):this.anchor;}
   findNode(key){return this.nodes.get(key)?.node||this.activityGroups?.anchorNode(key)||[...this.container.children].find(node=>node.dataset.key===key);}
+  holdDisclosure(row,closing){
+    this.disclosureHeight=null;
+    if(closing&&this.atPhysicalBottom()){
+      this.following=true;
+      this.disclosureHeight=this.viewport.scrollHeight;
+      // 이미 받은 최신 페이지는 닫기 동작이 끝난 뒤에도 하단일 때만 표시한다.
+      if(this.sync?.deferred)requestAnimationFrame(()=>{
+        if(this.abort.signal.aborted||!this.following||!this.atPhysicalBottom()||!this.sync?.deferred)return;
+        this.sync.latest();this.jumpBottom();
+      });
+      return;
+    }
+    this.following=false;
+    this.anchor={key:row.dataset.key,offset:row.getBoundingClientRect().top-this.viewport.getBoundingClientRect().top};
+  }
   turnRetained(){return [...this.container.children].findLast(node=>node.__chatRetained);}
   rowVisible(row){
     if(row.kind==='syncProcessPage')return row.pageVisible&&this.showProcess;
@@ -574,17 +595,13 @@ class ChatTimeline {
       node.classList.add('activity','computer-use');
       const summary=document.createElement('summary');node.append(summary);
       labelComputerUse(node,row);
-      summary.addEventListener('click',()=>this.holdDisclosure(summary));
     }
     const content=toolImages?document.createElement('details'):node;
     if(toolImages){content.className='activity';node.append(content);}
     const heading=document.createElement(activity?'summary':'span');heading.className=activity?'':'who';
     heading.textContent=activity?timelineActivityHeading(row,this.agentNames):chatMessageHeading(row,'CODEX');content.append(heading);
     if(computerUse)heading.textContent=row.title;
-    else if(row.computerUse){
-      labelComputerUse(node,row);
-      heading.addEventListener('click',()=>this.holdDisclosure(heading));
-    }
+    else if(row.computerUse)labelComputerUse(node,row);
     else if(activity&&!row.fileSummary)decorateChatActivity(content,row,heading);
     if(row.fileSummary){
       node.classList.add('edited-files-card');

@@ -11,7 +11,7 @@ async function runTurnFoldBrowserChecks(){
       if(url.pathname!=='/synthetic/detail'||url.searchParams.get('key')!=='fold-fixture.command-status')
         throw Error('Unexpected history/detail request');
       detailReads.push(version);
-      return {version,offset:0,text:'git status --short\nFull output '+version,next:null,files:[]};
+      return {key:'command-status',version,offset:0,text:'git status --short\nFull output '+version,next:null,files:[]};
     }});
   let sequence=0;
   const start=1700000000000,rows=[

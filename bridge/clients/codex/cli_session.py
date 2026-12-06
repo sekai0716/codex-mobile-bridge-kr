@@ -599,7 +599,7 @@ class CliSessions:
         except AppServerError:
             pass
 
-    def refresh(self, thread_id):
+    def refresh(self, thread_id, *, timeout=None):
         with self.lock:
             process = self.client.process
             if process is None or self.joined.get(thread_id) is not process:
@@ -610,8 +610,9 @@ class CliSessions:
             starting_turn_status = {turn.get('turnId'): turn.get('status')
                                     for turn in starting.get('turns', [])}
             starting_revisions = dict(self.turn_revisions.get(thread_id, {}))
+        options = {'timeout': timeout} if timeout is not None else {}
         result = self.client.request('thread/read', {'threadId': thread_id, 'includeTurns': True},
-                                     replay_safe=True)
+                                     replay_safe=True, **options)
         thread = result.get('thread') or {}
         with self.lock:
             if self.client.process is not process or self.joined.get(thread_id) is not process:

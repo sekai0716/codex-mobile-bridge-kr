@@ -100,6 +100,7 @@ class DesktopIPC:
         "thread-follower-edit-last-user-turn": 2,
         "thread-follower-update-thread-settings": 2,
         "thread-follower-load-complete-history": 1,
+        "thread-follower-refresh-snapshot": 1,
         "thread-follower-compact-thread": 1,
         "thread-follower-steer-turn": 1,
         "thread-follower-interrupt-turn": 4,
@@ -118,6 +119,7 @@ class DesktopIPC:
         self.codex_home = codex_home
         self.hosted = False
         self.hosted_generation = None
+        self.hosted_snapshot_refresh = False
         self.legacy = None
         self.legacy_owners = set()
         self.on_event = on_event or (lambda event: None)
@@ -240,6 +242,7 @@ class DesktopIPC:
                         deadline is not None and time.monotonic() >= deadline):
                     raise IPCError("桌面读取超时；尚未取得实时会话状态。")
                 self.client_id = result["result"]["clientId"]
+                self.hosted_snapshot_refresh = hosted is not None and result['result'].get('snapshotRefresh') is True
         except Exception:
             self._disconnect(sock)
             raise
@@ -296,7 +299,8 @@ class DesktopIPC:
                 raise error
             return response
         except TimeoutError as exc:
-            if method in ("initialize", "thread-owner-discovery", "thread-follower-load-complete-history"):
+            if method in ("initialize", "thread-owner-discovery", "thread-follower-load-complete-history",
+                          "thread-follower-refresh-snapshot"):
                 raise IPCError("桌面读取超时；尚未取得实时会话状态。") from exc
             raise IPCError("桌面响应超时；操作可能已提交，请查看会话后再决定是否重发。") from exc
         finally:
@@ -421,6 +425,7 @@ class DesktopIPC:
                 if disconnected:
                     self.socket = None
                     self.client_id = None
+                    self.hosted_snapshot_refresh = False
                     self.endpoint_identity = None
                     for future in self.pending.values():
                         if not future.done():
