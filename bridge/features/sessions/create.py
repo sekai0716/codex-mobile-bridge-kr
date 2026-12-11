@@ -291,13 +291,16 @@ def _native_project_support(executable, required):
 
 def _native_project(request, cwd, project):
     canonical = lambda value: os.path.normcase(os.path.realpath(value))
+    expected_id = project.get('id')
+    selected_directory = canonical(cwd)
     matches = []
     cursor = None
     seen = set()
     while True:
         page = request('project/list', {'cursor': cursor, 'limit': 100})
-        matches.extend(row for row in page['data'] if any(
-            canonical(root['path']) == canonical(cwd) for root in row.get('roots', [])))
+        # 확인한 프로젝트 ID와 선택한 폴더가 모두 일치할 때만 연결한다.
+        matches.extend(row for row in page['data'] if (expected_id is None or row.get('id') == expected_id) and any(
+            canonical(root['path']) == selected_directory for root in row.get('roots', [])))
         cursor = page.get('nextCursor')
         if cursor is None:
             break

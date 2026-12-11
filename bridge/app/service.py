@@ -1160,6 +1160,15 @@ class Bridge:
             return next((row for row in self.hosts.projects() if row['host'] == host and
                          row['cwd'].rstrip('/') == cwd.rstrip('/')), None)
         canonical = os.path.normcase(os.path.realpath(cwd))
+        try:
+            native = self.store.native_projects_at(cwd)
+        except StoreUnavailable:
+            native = []
+        if len(native) > 1:
+            raise CreationUnavailable('此目录对应多个原生项目，请在电脑 App 确认项目归属后重试')
+        if native:
+            return native[0]
+        # 이전 Codex에서는 로컬 프로젝트가 앱의 저장 목록에만 있다.
         return next((row for row in self.hosts.projects() if row['host'] == 'local' and
                      os.path.normcase(os.path.realpath(row['cwd'])) == canonical), None)
 
@@ -1198,9 +1207,15 @@ class Bridge:
                 native = self._saved_desktop_project(cwd, host)
             if native is None:
                 raise CreationError("데스크톱 앱에서 프로젝트 폴더를 확인한 후 이 요청을 다시 시도하세요. 채팅이 생성되지 않았습니다. 등록은 반복되지 않습니다.")
+        native_id = native.get('id')
+        if entry.get('nativeProjectId') and entry['nativeProjectId'] != native_id:
+            raise CreationUnavailable('프로젝트 등록이 변경되었습니다. 데스크톱 앱에서 프로젝트를 확인한 뒤 다시 선택하세요.')
+        if native_id:
+            entry['nativeProjectId'] = native_id
         entry['phase'] = 'project-ready'
         self._save_creations()
-        return dict(project, nativeProject=True, name=native.get('name') or project.get('name'))
+        return dict(project, nativeProject=True, nativeProjectId=native_id,
+                    name=native.get('name') or project.get('name'))
 
     def creation_models(self, project_key=None, kind='desktop', refresh=False, host=None, path=None):
         if self.host.startswith('codex:'):
@@ -1272,6 +1287,9 @@ class Bridge:
                     raise ValueError('同一创建请求不能用于不同内容')
                 if not entry.get('id') and entry.get('phase') not in ('registering-project', 'project-ready'):
                     raise CreationError('上次创建结果尚不确定，请先刷新聊天列表并检查电脑 App，避免重复创建')
+                if (not entry.get('id') and kind == 'desktop' and entry.get('directoryIdentity') is not None and
+                        entry['directoryIdentity'] != project.get('directoryIdentity')):
+                    raise CreationUnavailable('선택한 프로젝트 폴더가 바뀌었습니다. 폴더를 다시 선택해 새 채팅을 만들어 주세요.')
             else:
                 if model_options:
                     from bridge.features.sessions.creation_models import validate
@@ -1295,7 +1313,14 @@ class Bridge:
             if not entry.get('id'):
                 if (kind == 'desktop' and project.get('directoryIdentity') and
                         (not project.get('nativeProject') or entry.get('phase') in ('registering-project', 'project-ready'))):
-                    project = self._confirm_desktop_project(project, entry)
+                    try:
+                        project = self._confirm_desktop_project(project, entry)
+                    except CreationUnavailable:
+                        # 최초 등록을 시도하기 전에 거절된 요청은 같은 ID로 다시 시도할 수 있다.
+                        if not entry.get('phase'):
+                            del self.creations[request_id]
+                            self._save_creations()
+                        raise
                 if kind == 'cli':
                     def mark_started():
                         entry['started'] = True
@@ -1333,6 +1358,8 @@ class Bridge:
                                if project.get('directoryIdentity') else project['cwd']) or independent_directory(self.data_dir, request_id)
                         native_project = ({'name': project.get('name'),
                             'required': bool(project.get('directoryIdentity') and not project.get('nativeProject'))} if project['cwd'] else None)
+                        if project.get('nativeProjectId'):
+                            native_project.update(id=project['nativeProjectId'], required=True)
                         if entry.get('phase') == 'project-ready':
                             entry['phase'] = 'creating-thread'
                             self._save_creations()

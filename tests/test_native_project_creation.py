@@ -1,8 +1,11 @@
 """Native membership is separate from cwd; no fixture starts a model."""
+import json
+import sqlite3
 import tempfile
 import time
 import unittest
 import uuid
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -61,6 +64,18 @@ class NativeCodexProjects(unittest.TestCase):
         with self.assertRaisesRegex(CreationError, '多个原生项目'):
             self.create({'name': 'Unmatched', 'required': True})
         self.assertEqual([method for method, _ in self.calls], ['project/list'])
+
+    def test_sqlite_project_id_and_root_must_still_match_before_thread_start(self):
+        selected = {'id': 'native-project', 'name': 'autobot', 'required': True}
+        replacement = {'id': 'replacement', 'name': 'autobot', 'roots': [{'path': self.cwd}]}
+        moved = {**selected, 'roots': [{'path': str(Path(self.cwd)/'other')}]}
+        for current_projects in ([], [replacement], [moved, replacement]):
+            with self.subTest(current_projects=current_projects):
+                self.calls.clear()
+                self.pages = [{'data': current_projects}]
+                with self.assertRaises(CreationError):
+                    self.create(selected)
+                self.assertEqual([method for method, _ in self.calls], ['project/list'])
 
     def test_unconfirmed_assignment_keeps_uncertain_outcome_without_retry(self):
         self.confirmed = None
@@ -127,6 +142,114 @@ class NativeSidebarRegistration(unittest.TestCase):
 
     def register_native(self, cwd):
         self.native.append({'key': 'local|native-ui', 'host': 'local', 'name': 'Native UI', 'cwd': cwd})
+
+    def register_sqlite_project(self, project_id, *roots):
+        """Simulate desktop registration in the native database with no legacy sidebar row."""
+        with closing(sqlite3.connect(self.root/'state_5.sqlite')) as db, db:
+            db.execute('CREATE TABLE IF NOT EXISTS projects(id TEXT PRIMARY KEY, name TEXT)')
+            db.execute('CREATE TABLE IF NOT EXISTS project_roots(project_id TEXT, position INTEGER, path TEXT)')
+            db.execute('INSERT INTO projects VALUES (?, ?)', (project_id, 'autobot'))
+            db.executemany('INSERT INTO project_roots VALUES (?, ?, ?)',
+                           [(project_id, index, str(root)) for index, root in enumerate(roots)])
+
+    def test_new_sidebar_registration_uses_matching_sqlite_project_before_thread_creation(self):
+        alias = self.root/'alias'
+        alias.symlink_to(self.root, target_is_directory=True)
+        project_id = str(uuid.uuid4())
+        def register(cwd):
+            self.assertEqual(cwd, str(self.root))
+            self.register_sqlite_project(project_id, self.root/'other', alias, self.root)
+
+        clock = Mock(wraps=time)
+        clock.monotonic.side_effect = [0, 1, 13]
+        with patch('bridge.app.service.time', clock), \
+             patch('bridge.app.service.open_project_in_desktop', side_effect=register) as launch, \
+             patch('bridge.app.service.create_empty', return_value=self.tid) as create, \
+             patch('bridge.app.service.open_in_desktop'):
+            self.bridge.create_chat(self.project['key'], 'Chat', self.rid)
+            launch.assert_called_once_with(str(self.root))
+            create.assert_called_once()
+            self.assertEqual(create.call_args.kwargs['project'], {'name': 'autobot', 'id': project_id, 'required': True})
+            self.assertEqual(self.bridge.creations[self.rid]['id'], self.tid)
+
+    def test_pending_sqlite_registration_resumes_without_relaunch_or_duplicate_thread(self):
+        clock = Mock(wraps=time)
+        clock.monotonic.side_effect = [0, 13]
+        with patch('bridge.app.service.open_project_in_desktop') as launch, \
+             patch('bridge.app.service.create_empty', return_value=self.tid) as create, \
+             patch('bridge.app.service.open_in_desktop'):
+            with patch('bridge.app.service.time', clock), self.assertRaises(CreationError):
+                self.bridge.create_chat(self.project['key'], 'Chat', self.rid)
+            self.assertEqual(self.bridge.creations[self.rid]['phase'], 'registering-project')
+            create.assert_not_called()
+            project_id = str(uuid.uuid4())
+            self.register_sqlite_project(project_id, self.root)
+            for _ in range(2):
+                self.bridge.create_chat(self.project['key'], 'Chat', self.rid)
+            launch.assert_called_once_with(str(self.root))
+            create.assert_called_once()
+            self.assertEqual(create.call_args.kwargs['project'], {'name': 'autobot', 'id': project_id, 'required': True})
+            self.assertEqual(self.bridge.creations[self.rid]['id'], self.tid)
+
+    def test_ambiguous_sqlite_project_blocks_creation_until_same_request_can_resolve_it(self):
+        project_id, duplicate_id = str(uuid.uuid4()), str(uuid.uuid4())
+        self.register_sqlite_project(project_id, self.root)
+        self.register_sqlite_project(duplicate_id, self.root)
+        with patch('bridge.app.service.open_project_in_desktop') as launch, \
+             patch('bridge.app.service.create_empty', return_value=self.tid) as create, \
+             patch('bridge.app.service.open_in_desktop'):
+            with self.assertRaises(CreationUnavailable):
+                self.bridge.create_chat(self.project['key'], 'Chat', self.rid)
+            create.assert_not_called()
+            with closing(sqlite3.connect(self.root/'state_5.sqlite')) as db, db:
+                db.execute('DELETE FROM project_roots WHERE project_id = ?', (duplicate_id,))
+                db.execute('DELETE FROM projects WHERE id = ?', (duplicate_id,))
+            self.bridge.create_chat(self.project['key'], 'Chat', self.rid)
+            launch.assert_not_called()
+            create.assert_called_once()
+            self.assertEqual(create.call_args.kwargs['project']['id'], project_id)
+
+    def test_pending_request_cannot_create_chat_in_replaced_directory(self):
+        cwd = self.root/'project'
+        cwd.mkdir()
+        project = self.bridge.register_project(str(cwd))
+        clock = Mock(wraps=time)
+        clock.monotonic.side_effect = [0, 13]
+        with patch('bridge.app.service.open_project_in_desktop') as launch, \
+             patch('bridge.app.service.create_empty') as create:
+            with patch('bridge.app.service.time', clock), self.assertRaises(CreationError):
+                self.bridge.create_chat(project['key'], 'Chat', self.rid)
+            self.assertEqual(self.bridge.creations[self.rid]['phase'], 'registering-project')
+            cwd.rename(self.root/'original')
+            cwd.mkdir()
+            replacement = self.bridge.register_project(str(cwd))
+            self.assertEqual(replacement['key'], project['key'])
+            self.register_sqlite_project(str(uuid.uuid4()), cwd)
+            with self.assertRaises(CreationUnavailable):
+                self.bridge.create_chat(project['key'], 'Chat', self.rid)
+            launch.assert_called_once_with(str(cwd))
+            create.assert_not_called()
+
+    def test_retry_rejects_replacement_for_previously_confirmed_sqlite_project(self):
+        project_id = str(uuid.uuid4())
+        self.register_sqlite_project(project_id, self.root)
+        with patch('bridge.app.service.open_project_in_desktop') as launch, \
+             patch('bridge.app.service.create_empty', side_effect=CreationUnavailable('runtime unavailable')) as create:
+            with self.assertRaisesRegex(CreationUnavailable, 'runtime unavailable'):
+                self.bridge.create_chat(self.project['key'], 'Chat', self.rid)
+            recorded = json.loads(self.bridge.creations_path.read_text(encoding='utf-8'))[self.rid]
+            self.assertEqual((recorded['phase'], recorded['nativeProjectId']), ('project-ready', project_id))
+            create.assert_called_once()
+            create.reset_mock()
+            with closing(sqlite3.connect(self.root/'state_5.sqlite')) as db, db:
+                db.execute('DELETE FROM project_roots WHERE project_id = ?', (project_id,))
+                db.execute('DELETE FROM projects WHERE id = ?', (project_id,))
+            self.register_sqlite_project(str(uuid.uuid4()), self.root)
+            with self.assertRaises(CreationUnavailable):
+                self.bridge.create_chat(self.project['key'], 'Chat', self.rid)
+            self.assertEqual(self.bridge.creations[self.rid]['nativeProjectId'], project_id)
+            launch.assert_not_called()
+            create.assert_not_called()
 
     def test_explicit_create_confirms_sidebar_registration_before_thread_creation(self):
         with patch('bridge.app.service.open_project_in_desktop', side_effect=self.register_native) as launch, \

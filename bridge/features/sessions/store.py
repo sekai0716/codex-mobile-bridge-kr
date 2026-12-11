@@ -620,6 +620,31 @@ class SessionStore:
                 bool(database and Path(str(database) + '-shm').exists()), exc)
             raise StoreUnavailable("지금은 Codex 채팅 데이터베이스를 읽을 수 없습니다. 잠시 다시 시도하거나 데스크톱 Codex를 다시 열어보세요.") from exc
 
+    def native_projects_at(self, cwd):
+        """읽기 전용으로 현재 Codex DB의 프로젝트 등록 경로를 확인한다."""
+        canonical = os.path.normcase(os.path.realpath(cwd))
+        with self._connect() as conn:
+            tables = {row[0] for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('projects', 'project_roots')")}
+            if tables != {'projects', 'project_roots'}:
+                return []
+            projects = {}
+            for row in conn.execute('SELECT p.id, p.name, roots.path FROM project_roots AS roots '
+                                    'JOIN projects AS p ON p.id = roots.project_id'):
+                path = row['path']
+                if not isinstance(path, str) or not os.path.isabs(path):
+                    continue
+                # Windows의 로컬 폴더 확인이 관련 없는 네트워크 경로에 접근하면 안 된다.
+                if os.name == 'nt':
+                    windows_path = path.replace('\\', '/')
+                    if re.match(r'^//\?/[A-Za-z]:/', windows_path):
+                        path = path[4:]
+                    elif windows_path.startswith('//'):
+                        continue
+                if os.path.normcase(os.path.realpath(path)) == canonical:
+                    projects[row['id']] = {'id': row['id'], 'name': row['name']}
+            return list(projects.values())
+
     def list(self, query="", limit=100, offset=0, archived=False, source='all', pinned_ids=(), exclude_sources=(),
              transfer=False, project_roots=False, project_scope=False):
         if source not in ('all', 'desktop', 'cli', 'ide'):
