@@ -962,10 +962,18 @@ class Accounts:
             for identifier, session in sessions:
                 view = session.view()
                 # Saved/disconnected snapshots are history, not evidence of a live task.
-                if view.get('connected') and (view.get('requests') or view.get('status') in ('active', 'running', 'waiting', 'busy')):
+                if not view.get('connected'):
+                    continue
+                # 비동기 질문 카드는 완료 후에도 보존되므로 실제 승인 대기와 구분한다.
+                requests = view.get('requests') or []
+                approval = any(request.get('method') != 'bridge/requestUserInputAsync' for request in requests)
+                latest_turn = (view.get('turns') or [{}])[-1]
+                running = (view.get('status') in ('active', 'running', 'waiting', 'busy') or
+                           bool(requests and latest_turn.get('status') == 'inProgress'))
+                if approval or running:
                     result.append({'id': identifier, 'host': getattr(bridge, 'host', 'local'),
                                    'title': view.get('title') or identifier,
-                                   'reason': 'approval' if view.get('requests') else 'running'})
+                                   'reason': 'approval' if approval else 'running'})
             for key, row in list(bridge.submissions.items()):
                 if row.get('status') in ('queued', 'unknown'):
                     result.append({'id': key.split(':')[0], 'host': getattr(bridge, 'host', 'local'),

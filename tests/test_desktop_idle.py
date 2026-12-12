@@ -11,8 +11,8 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from bridge.clients.codex.ipc import IPCError
-from bridge.clients.errors import TaskStateUnavailable, TaskAuditIncomplete
-from bridge.app.service import Bridge
+from bridge.clients.errors import DesktopTaskBusy, TaskStateUnavailable, TaskAuditIncomplete
+from bridge.app.service import Bridge, LiveSession
 from bridge.features.sessions.store import SessionStore, StoreUnavailable
 from bridge.features.accounts.accounts import Accounts
 
@@ -424,10 +424,63 @@ class DesktopIdle(unittest.TestCase):
             self.states[('local', 'desktop-only')] = {'id': 'desktop-only', 'threadRuntimeStatus': {'type': 'idle'}, **update}
             with self.assertRaisesRegex(ValueError, '任务运行'): self.bridge.assert_desktop_idle()
 
+    def async_question_state(self, sid):
+        return {'id': sid, 'threadRuntimeStatus': {'type': 'idle'}, 'requests': [], 'turns': [
+            {'turnId': 'finished', 'status': 'completed', 'items': [
+                {'id': 'question', 'type': 'agentMessage', 'text': 'Continue?', 'delivery': 'async',
+                 'questions': [{'title': 'Continue?', 'options': ['Yes', 'No']}]},
+            ]},
+        ]}
+
+    def test_completed_async_question_stays_answerable_without_blocking_shutdown(self):
+        sid = 'desktop-only'
+        state = self.async_question_state(sid)
+        self.states[('local', sid)] = state
+        session = LiveSession(sid)
+        session.connected, session.state = True, state
+        displayed_requests = session.view()['requests']
+        self.assertEqual([request['method'] for request in displayed_requests], ['bridge/requestUserInputAsync'])
+        self.bridge.assert_desktop_idle()
+        self.assertEqual(session.view()['requests'], displayed_requests)
+        self.bridge.activate.assert_not_called()
+
+        state['requests'] = [{'id': 1, 'method': 'item/commandExecution/requestApproval', 'params': {}}]
+        with self.assertRaises(DesktopTaskBusy) as blocked:
+            self.bridge.assert_desktop_idle()
+        self.assertEqual(blocked.exception.reason, 'approval')
+
+    def test_account_blockers_keep_native_tasks_and_uncertain_writes_with_async_question(self):
+        sid = 'desktop-only'
+        state = self.async_question_state(sid)
+        session = LiveSession(sid)
+        session.connected, session.state = True, state
+        self.bridge.live[sid] = session
+        self.bridge.submissions = {'queued:one': {'status': 'queued'}, 'unknown:two': {'status': 'unknown'}}
+        accounts = Accounts.__new__(Accounts)
+        accounts.bridge = self.bridge
+
+        retained = {'queued': 'queued', 'unknown': 'unknown'}
+        self.assertEqual({row['id']: row['reason'] for row in accounts.blockers()}, retained)
+
+        state['turns'][-1]['status'] = 'inProgress'
+        self.assertEqual({row['id']: row['reason'] for row in accounts.blockers()}, {**retained, sid: 'running'})
+
+        state['turns'][-1]['status'] = 'completed'
+        state['requests'] = [{'id': 1, 'method': 'item/commandExecution/requestApproval', 'params': {}}]
+        self.assertEqual({row['id']: row['reason'] for row in accounts.blockers()}, {**retained, sid: 'approval'})
+
     def test_missing_runtime_or_snapshot_is_unknown(self):
         for state in ({'id': 'desktop-only', 'turns': [], 'requests': []}, None):
             self.states[('local', 'desktop-only')] = state
             with self.assertRaises(ValueError): self.bridge.assert_desktop_idle(timeout=.02)
+
+    def test_invalid_native_request_collection_cannot_establish_idle(self):
+        for requests in (None, False, 0, '', {}, [None]):
+            with self.subTest(requests=requests):
+                self.states[('local', 'desktop-only')] = {'id': 'desktop-only',
+                    'threadRuntimeStatus': {'type': 'idle'}, 'turns': [], 'requests': requests}
+                with self.assertRaises(TaskStateUnavailable):
+                    self.bridge.assert_desktop_idle()
 
     def test_metadata_failure_and_unresolved_submission_block_before_following(self):
         self.bridge.store.lifecycle_threads.side_effect = StoreUnavailable('fixture')

@@ -1824,7 +1824,11 @@ class Bridge:
             state = record['state']
             try:
                 runtime = state.get('threadRuntimeStatus', {}).get('type')
-                if pending_requests(state):
+                # 완료된 응답의 비동기 질문은 채팅에 남지만 네이티브 요청이 아니다.
+                requests = state.get('requests', [])
+                if not isinstance(requests, list) or not all(isinstance(request, dict) for request in requests):
+                    raise TaskStateUnavailable(unknown)
+                if requests:
                     raise DesktopTaskBusy(busy, 'approval')
                 if (runtime in ('active', 'running', 'waiting', 'busy')
                         or any(turn.get('status') == 'inProgress' for turn in ordered_turns(state))):
