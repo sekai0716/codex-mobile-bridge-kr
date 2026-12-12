@@ -24,7 +24,7 @@ from bridge.features.sessions.offline_delivery import (
     DeliveryBlocked, admit as admit_delivery, fingerprint as delivery_fingerprint, proof as delivery_proof, require_intent)
 from bridge.clients.claude.accounts import ClaudeLoginDatabaseUnavailable
 from bridge.clients.deepseek.adapter import DeepSeek, BRIDGE_REVISION, LIFECYCLE_REVISIONS, UPDATE_REASON
-from bridge.clients.errors import BridgeUnavailable, TaskStateUnavailable, ResumePreflightBlocked
+from bridge.clients.errors import BridgeUnavailable, DesktopTaskBusy, TaskStateUnavailable, ResumePreflightBlocked
 from bridge.clients.codex.catalog import ModelStore, MODEL_REFRESH_SECONDS
 from bridge.clients.codex.desktop_runtime import SUPPORTED_PLATFORMS
 from bridge.features.accounts.draft_identity import draft_identity
@@ -50,6 +50,14 @@ WRITES = {'send', 'stop', 'settings', 'respond', 'create', 'access', 'resume', '
 CLAUDE_HISTORY_NOTICE = '客户端尚未提供当前可选模型，历史模型仅供查看'
 
 LIFECYCLE_GATE_WAIT = 2
+
+
+CODEX_QUIT_BLOCKERS = {
+    'approval': 'Codex 有请求等待确认。请处理后再退出。',
+    'queued': 'Codex 有消息正在排队。请处理后再退出。',
+    'unknown': 'Codex 有消息的发送结果尚未确认。请核对后再退出。',
+    'running': 'Codex 正在执行任务。请等任务完成后再退出。',
+}
 
 
 CLIENT_SETTINGS_UNREADABLE = '网关客户端设置无法读取。请恢复当前用户对 {path} 的读取权限，然后重启网关。'
@@ -2827,8 +2835,21 @@ class DesktopSessions:
         if state.get('unknown') or len(state.get('mainPids', [])) > 1:
             raise ValueError(unknown)
         if provider == 'codex':
-            self.bridge.accounts.idle()
-            self.bridge.assert_desktop_idle()
+            if sys.platform == 'linux':
+                reasons = {row['reason'] for row in self.bridge.accounts.blockers()}
+                for reason, message in CODEX_QUIT_BLOCKERS.items():
+                    if reason in reasons:
+                        raise ValueError(message)
+                if reasons:
+                    raise ValueError('Codex 有任务或待确认操作，请先处理后再关闭')
+            else:
+                self.bridge.accounts.idle()
+            try:
+                self.bridge.assert_desktop_idle()
+            except DesktopTaskBusy as exc:
+                if sys.platform == 'linux':
+                    raise ValueError(CODEX_QUIT_BLOCKERS.get(exc.reason, str(exc))) from exc
+                raise
             return
         adapter = self.adapters[provider]
         if provider == 'claude' and self._claude_native_cli_busy():
@@ -2890,7 +2911,10 @@ class DesktopSessions:
             self.adapters[provider].cancel(persist=False)
         try:
             with _lifecycle_phase(provider, 'native-stop'):
-                if force:
+                if force and provider == 'codex' and sys.platform == 'linux':
+                    from bridge.clients.linux_codex_quit import force_stop_codex
+                    force_stop_codex(descriptor, state=state)
+                elif force:
                     from bridge.clients.lifecycle import force_stop_client
                     force_stop_client(descriptor, state=state)
                 elif provider == 'zcode' and sys.platform == 'win32' and getattr(self.adapters['zcode'], 'pipe', None):

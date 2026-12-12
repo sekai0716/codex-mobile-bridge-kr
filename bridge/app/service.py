@@ -32,7 +32,7 @@ from bridge.features.sessions import linux_permissions
 from bridge.clients.codex.ipc import (DesktopIPC, IPCError, StreamCompatibilityError,
                                      KNOWN_STREAM_VERSIONS, SHARED_DESKTOP_UNAVAILABLE,
                                      validate_stream_version, validate_stream_state)
-from bridge.clients.errors import TaskStateUnavailable, TaskAuditIncomplete
+from bridge.clients.errors import DesktopTaskBusy, TaskStateUnavailable, TaskAuditIncomplete
 from bridge.clients.codex.app_server import AppServerError, AppServerUnavailable
 from bridge.clients.codex.desktop_runtime import SUPPORTED_PLATFORMS
 from bridge.clients.codex.cli_session import CliSessions
@@ -1704,7 +1704,7 @@ class Bridge:
             else:
                 blocked = blockers
             if blocked:
-                raise ValueError('Codex 有任务或待确认操作，请先处理后再关闭')
+                raise DesktopTaskBusy('Codex 有任务或待确认操作，请先处理后再关闭', blocked[0]['reason'])
 
         check_submissions()
         try:
@@ -1824,9 +1824,11 @@ class Bridge:
             state = record['state']
             try:
                 runtime = state.get('threadRuntimeStatus', {}).get('type')
-                if (runtime in ('active', 'running', 'waiting', 'busy') or pending_requests(state)
+                if pending_requests(state):
+                    raise DesktopTaskBusy(busy, 'approval')
+                if (runtime in ('active', 'running', 'waiting', 'busy')
                         or any(turn.get('status') == 'inProgress' for turn in ordered_turns(state))):
-                    raise ValueError(busy)
+                    raise DesktopTaskBusy(busy, 'running')
                 if runtime != 'idle':
                     # Quota failures are native systemError states, not idle.
                     # Only the quota continuation preflight may admit this exact

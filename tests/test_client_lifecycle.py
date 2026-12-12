@@ -160,7 +160,8 @@ class ClientLifecycleTests(unittest.TestCase):
         self.dsh.call.side_effect = lambda action, *args: ({'connected': True, 'configured': True, 'bridgeRevision': 3}
             if action == 'status' else {'connected': True, 'complete': True, 'bridgeRevision': 3, 'sessions': []})
         self.accounts = SimpleNamespace(gate=threading.RLock(), lock=threading.RLock(),
-            assert_editable=Mock(), idle=Mock(), prepare_desktop_runtime=Mock(return_value=False), index={}, runtime=None,
+            assert_editable=Mock(), idle=Mock(), blockers=Mock(return_value=[]),
+            prepare_desktop_runtime=Mock(return_value=False), index={}, runtime=None,
             info=SimpleNamespace(current=lambda: {'status': 'ready', 'kind': 'chatgpt'}), home=self.root)
         self.bridge = SimpleNamespace(accounts=self.accounts, assert_desktop_idle=Mock(), suspend_observation=Mock())
         self.bridge.for_host = lambda _: self.bridge
@@ -1495,6 +1496,26 @@ class ClientLifecycleTests(unittest.TestCase):
         self.bridge.assert_desktop_idle.side_effect = ValueError('有任务运行或等待确认')
         with self.assertRaises(ValueError): self.toggle('codex', False)
         self.stop.assert_not_called(); self.assertTrue(self.manager.enabled('codex'))
+
+    def test_linux_codex_normal_quit_explains_blockers_without_stopping(self):
+        from bridge.clients.errors import DesktopTaskBusy, TaskStateUnavailable
+        value = {'provider': 'codex', 'enabled': False, 'quitDesktop': True}
+        with patch('bridge.clients.manager.sys.platform', 'linux'):
+            for reason, message in [('running', '正在执行任务'), ('approval', '请求等待确认'),
+                                    ('queued', '消息正在排队'), ('unknown', '发送结果尚未确认')]:
+                self.accounts.blockers.return_value = [{'reason': reason}]
+                with self.subTest(reason=reason), self.assertRaisesRegex(ValueError, message):
+                    self.manager.toggle_client(value)
+            self.bridge.assert_desktop_idle.assert_not_called()
+            self.accounts.blockers.return_value = []
+            self.bridge.assert_desktop_idle.side_effect = DesktopTaskBusy('native busy', 'approval')
+            with self.assertRaisesRegex(ValueError, '请求等待确认'):
+                self.manager.toggle_client(value)
+            self.bridge.assert_desktop_idle.side_effect = TaskStateUnavailable('native status unavailable')
+            with self.assertRaisesRegex(TaskStateUnavailable, 'native status unavailable'):
+                self.manager.toggle_client(value)
+        self.stop.assert_not_called()
+        self.assertTrue(self.manager.enabled('codex'))
 
 
     def test_failed_claude_stop_keeps_enabled_and_autoconnect_preference(self):

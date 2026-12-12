@@ -10,15 +10,17 @@ CHANGED = '客户端进程已变化或无法核对，已停止强制结束；请
 PROTECTED = '所选应用与网关或其启动进程重叠，不能强制结束'
 
 
-def force_stop(executable, commands):
-    if sys.platform == 'darwin':
-        from bridge.platforms.macos.force_exit import Native
-    elif sys.platform == 'linux':
-        from bridge.platforms.linux.force_exit import Native
-    else:
-        raise ValueError('此系统不支持客户端强制结束')
+def force_stop(executable, commands, *, native=None, expected_identities=None, first_pid=None, verify_owner=None):
+    if native is None:
+        if sys.platform == 'darwin':
+            from bridge.platforms.macos.force_exit import Native
+        elif sys.platform == 'linux':
+            from bridge.platforms.linux.force_exit import Native
+        else:
+            raise ValueError('此系统不支持客户端强制结束')
+        native = Native()
     executable = str(Path(executable).resolve())
-    native, held = Native(), {}
+    held = {}
     deadline = time.monotonic() + 20
     try:
         protected, images, pid = set(), {str(Path(sys.executable).resolve())}, os.getpid()
@@ -40,7 +42,7 @@ def force_stop(executable, commands):
                 raise ValueError(CHANGED)
             return identity
 
-        def current():
+        def current(*, before_first_signal=False):
             rows = desktop(sys.platform).processes(lambda image: str(Path(image).resolve()) == executable)
             if set(rows) - set(commands):
                 raise ValueError(CHANGED)
@@ -61,6 +63,8 @@ def force_stop(executable, commands):
                     identity = verify(target, held[target][1] if target in held else None)
                 except ProcessLookupError:
                     continue
+                if before_first_signal and expected_identities is not None and identity != expected_identities[target]:
+                    raise ValueError(CHANGED)
                 if not identity['zombie']:
                     active.append(target)
             return active
@@ -71,10 +75,24 @@ def force_stop(executable, commands):
         for pid in commands:
             try:
                 identity = verify(pid)
+                if expected_identities is not None and identity != expected_identities[pid]:
+                    raise ValueError(CHANGED)
                 held[pid] = (native.open(identity), identity)
             except ProcessLookupError:
                 pass  # An independently verified natural exit is harmless.
-        for index, pid in enumerate(current()):
+        if verify_owner is not None and held:
+            verify_owner()
+        targets = current(before_first_signal=True)
+        if not set(targets) <= held.keys():
+            raise ValueError(CHANGED)
+        if first_pid is not None and targets:
+            if first_pid not in targets:
+                raise ValueError(CHANGED)
+            # 먼저 앱을 종료하면 새 렌더러가 생기지 않는다. 이미 확인한 자식의
+            # pidfd와 실행 파일 세대는 부모가 종료되어도 그대로 유지된다.
+            targets.remove(first_pid)
+            targets.insert(0, first_pid)
+        for index, pid in enumerate(targets):
             if index and pid not in current():
                 continue
             if pid not in held:

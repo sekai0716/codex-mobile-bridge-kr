@@ -52,13 +52,16 @@ class Native:
         root = Path('/proc')/str(pid)
         before = (root/'stat').read_text().rsplit(')', 1)[1].split()
         try:
-            image = _read_proc_image(root/'exe')
+            image = self._ancestor_image(root)
         except PermissionError:
             image = ''
         after = (root/'stat').read_text().rsplit(')', 1)[1].split()
         if before[19] != after[19]:
             raise ProcessLookupError('process changed')
         return {'parent': int(after[1]), 'image': image}
+
+    def _ancestor_image(self, root):
+        return _read_proc_image(root/'exe')
 
     def open(self, identity, *, allow_deleted=False):
         handle = os.pidfd_open(identity['pid'])
@@ -77,3 +80,34 @@ class Native:
 
     def close(self, handle):
         os.close(handle)
+
+
+class CodexNative(Native):
+    """공유 연결과 대조할 Codex 실행 파일 및 프로세스 세대를 읽는다."""
+
+    def _ancestor_image(self, root):
+        from bridge.platforms.linux.codex_daemon_env import process_executable
+
+        # 교체된 Codex가 게이트웨이의 조상이라면 보호 경로에서 계속 차단한다.
+        return str(process_executable(root))
+
+    def identity(self, pid):
+        from bridge.platforms.linux.codex_daemon_env import desktop_process_identity
+
+        identity = desktop_process_identity(pid)
+        if identity['zombie']:
+            raise ProcessLookupError('Codex process exited')
+        exe = Path('/proc') / str(pid) / 'exe'
+        try:
+            image = exe.stat()
+            current = desktop_process_identity(pid)
+            latest = exe.stat()
+        except FileNotFoundError:
+            if not exe.parent.exists():
+                raise ProcessLookupError('Codex process exited') from None
+            raise
+        if current != identity or (image.st_dev, image.st_ino) != (latest.st_dev, latest.st_ino):
+            raise OSError('Codex process changed')
+        # 교체 이전에 열린 파일도 /proc의 링크와 inode로 확인할 수 있다.
+        return {key: identity[key] for key in ('pid', 'parent', 'uid', 'ruid', 'image', 'zombie')} | {
+            'birth': (identity['bootId'], identity['startTicks'], image.st_dev, image.st_ino)}
