@@ -8,7 +8,8 @@ const sourceFilterCode=extract('function renderSourceFilter(){','function sessio
 const capabilitiesCode=extract('function applyEntryCapabilities(view){','function renderState(view){');
 const listCode=extract('function renderList(){','async function loadList(');
 const stateCode=extract('function renderCodexWorkModes(', 'function jsonPretty(');
-const reconnectCode=extract("$('reconnect').onclick=", "document.querySelectorAll('[data-close]')");
+const reconnectCode=extract('function refreshCodexSubmissionState(', 'function startCodexSendRender(')+
+  extract("$('reconnect').onclick=", "document.querySelectorAll('[data-close]')");
 const permissionCode=extract("$('permissions-button').onclick=",'const fileTransferSettings=');
 const newChatTypeCode=extract("let newChatRequest=0,", "$('new-chat-project').onchange=");
 test('CLI creation picker offers existing and custom folders with an accurate action',async()=>{
@@ -202,6 +203,7 @@ test('a failed rebuild keeps retry and app management independently available',a
   const view={host:'local',connected:false,status:'idle',requests:[],submissions:[],historyComplete:true,desktopRestartRecommended:true,rebuildRecommended:false,access:{source:'desktop',canReconnect:true}};
   $('message').value='unsent draft';ctx.renderState(view);
   ctx.clientNavigation={managementClients:()=>[],openManager(){calls.push('manager');}};
+  ctx.chatTimeline.active=()=>true;ctx.chatTimeline.sync={refreshLatest(){}};
   ctx.sessionUrl=(id,action,host)=>`${host}/${id}/${action}`;
   ctx.api=async(url,body)=>{calls.push({url,body});return {connected:true};};
   vm.runInContext(reconnectCode,ctx);
@@ -211,4 +213,31 @@ test('a failed rebuild keeps retry and app management independently available',a
   $('reconnect-manager').onclick();assert.equal(calls[1],'manager');assert.equal($('message').value,'unsent draft');
   ctx.renderState({...view,connected:true,desktopRestartRecommended:false});
   assert.equal($('notice').hidden,true);assert.equal($('reconnect-manager').hidden,true);
+});
+
+test('reconnect refreshes the current transcript only after confirming the connection',async()=>{
+  for(const scenario of ['connected','disconnected','failed','new-timeline','hidden','closed']){
+    const {ctx,$}=fixture(),timeline=ctx.chatTimeline,calls=[];
+    let active=true,finish,fail;
+    timeline.active=()=>active;
+    timeline.sync={refreshLatest({preserveRecent}){calls.push({refresh:true,preserveRecent});}};
+    ctx.sessionUrl=(id,action,host)=>`${host}/${id}/${action}`;
+    ctx.api=(url,body)=>{
+      calls.push({url,body});
+      return new Promise((resolve,reject)=>{finish=resolve;fail=reject;});
+    };
+    vm.runInContext(reconnectCode,ctx);
+    const reconnect=$('reconnect').onclick();
+    assert.equal($('reconnect').disabled,true,scenario);
+    if(scenario==='new-timeline')ctx.chatTimeline={};
+    if(scenario==='hidden')active=false;
+    if(scenario==='closed')timeline.abort.signal.aborted=true;
+    if(scenario==='failed')fail(Error('Connection unavailable'));
+    else finish({ok:true,connected:scenario!=='disconnected'});
+    await reconnect;
+
+    const expected=[{url:'local/a/reconnect',body:{activate:true}}];
+    if(scenario==='connected')expected.push({refresh:true,preserveRecent:true});
+    assert.equal(JSON.stringify(calls),JSON.stringify(expected),scenario);
+  }
 });

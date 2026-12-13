@@ -928,6 +928,141 @@ class CodexProviderSyncTests(unittest.TestCase):
             self.assertEqual(history.call_count, 2)
             self.assertEqual(attach.call_count, 2)
 
+    def test_recent_displays_persisted_turn_while_complete_owner_snapshot_lags(self):
+        import sqlite3
+        from contextlib import closing
+
+        thread = test_bridge.THREAD
+        request_id = str(uuid.uuid4())
+        rollout = self.root / 'sessions/fixture.jsonl'
+
+        def turn(identifier, question, answer, client_id=None):
+            user = {'id': identifier + '-q', 'type': 'userMessage',
+                    'content': [{'type': 'text', 'text': question}]}
+            if client_id:
+                user['clientId'] = client_id
+            return {'turnId': identifier, 'status': 'completed', 'items': [user,
+                    {'id': identifier + '-a', 'type': 'agentMessage', 'text': answer}]}
+
+        previous = turn('previous', 'Earlier question', 'Earlier answer')
+        sent = turn('sent', 'Just submitted', 'Persisted answer', request_id)
+        previous['turnStartedAtMs'] = 1797120000000
+        sent['turnStartedAtMs'] = 1797120004000
+        self.fixture.state.update(turns=[previous], turnsPagination={'hasLoadedOldest': True},
+                                  requests=[{'id': 7, 'method': 'item/commandExecution/requestApproval',
+                                             'params': {'command': 'pwd'}}])
+        read = lambda mode, **options: self.bridge.timeline_read(thread, 'sync', sync_mode=mode, **options)
+
+        with closing(sqlite3.connect(self.root / 'thread_history_1.sqlite')) as db:
+            db.executescript('''
+                CREATE TABLE thread_items(thread_id,turn_id,rollout_ordinal,item_json);
+                CREATE TABLE thread_turns(thread_id,turn_id,status,error_json,started_at,first_user_item_id);
+                CREATE TABLE thread_history_projection_state(thread_id PRIMARY KEY,next_rollout_byte_offset);
+            ''')
+
+            def persist(row, ordinal):
+                identifier = row['turnId']
+                first, final = row['items']
+                records = ({'type': 'task_started'},
+                           {'type': 'item_completed', 'item': {**first, 'type': 'UserMessage'}},
+                           {'type': 'item_completed', 'item': {**final, 'type': 'AgentMessage'}},
+                           {'type': 'task_complete'})
+                with rollout.open('a', encoding='utf-8') as stream:
+                    for i, payload in enumerate(records):
+                        stream.write(json.dumps({'type': 'event_msg', 'timestamp': f'2026-12-13T00:00:{ordinal + i:02}Z',
+                            'payload': {**payload, 'thread_id': thread, 'turn_id': identifier}}) + '\n')
+                with db:
+                    db.execute('INSERT INTO thread_turns VALUES(?,?,?,?,?,?)',
+                               (thread, identifier, 'completed', None, 1797120000 + ordinal, first['id']))
+                    db.executemany('INSERT INTO thread_items VALUES(?,?,?,?)',
+                                   [(thread, identifier, ordinal + i, json.dumps(item))
+                                    for i, item in enumerate(row['items'])])
+                    db.execute('INSERT OR REPLACE INTO thread_history_projection_state VALUES(?,?)',
+                               (thread, rollout.stat().st_size))
+
+            persist(previous, 0)
+            session = self.bridge.session(thread)
+            owner, epoch, stale = session.owner, session.connection_epoch, session.state
+            self.assertTrue(session.connected)
+            with (patch.object(self.bridge, '_request_desktop_snapshot', return_value=False),
+                  patch.object(self.bridge, '_call', side_effect=AssertionError('recent read issued a native write'))):
+                before = read('recent')
+                self.assertEqual([row['text'] for row in before['rows'] if sync.primary(row)],
+                                 ['Earlier question', 'Earlier answer'])
+                persist(sent, 4)
+                self.assertFalse(read('watch', ifVersion=before['sourceVersion'])['notModified'])
+                latest = read('recent')
+                self.assertEqual([row['text'] for row in latest['rows'] if sync.primary(row)],
+                                 ['Earlier question', 'Earlier answer', 'Just submitted', 'Persisted answer'])
+                question, answer = [row for row in latest['rows'] if row['turnId'] == 'sent']
+                self.assertEqual(question['requestId'], request_id)
+                self.assertFalse(question['editable'])
+                self.assertFalse(answer['forkable'])
+                self.assertTrue(read('watch', ifVersion=latest['sourceVersion'])['notModified'])
+                self.assertEqual(latest['meta']['status'], before['meta']['status'])
+                self.assertEqual([request['id'] for request in latest['meta']['requests']], [7])
+                self.assertEqual(latest['meta']['requests'], before['meta']['requests'])
+                self.assertIs(session.state, stale)
+                self.assertEqual((session.owner, session.connection_epoch), (owner, epoch))
+
+                self.bridge._event({'method': 'thread-stream-state-changed', 'sourceClientId': owner, 'version': 11,
+                    'params': {'hostId': self.bridge.native_host, 'conversationId': thread,
+                               'change': {'type': 'snapshot', 'revision': session.revision + 1,
+                                          'conversationState': {**stale, 'turns': [previous, sent]}}}})
+                confirmed = read('recent')
+                self.assertEqual([row['key'] for row in confirmed['index']],
+                                 [row['key'] for row in latest['index']])
+                self.assertTrue(next(row for row in confirmed['index'] if row['key'] == question['key'])['editable'])
+
+                # The owner can rewind before its file moves. Already confirmed rows stay gone.
+                self.bridge._event({'method': 'thread-stream-state-changed', 'sourceClientId': owner, 'version': 11,
+                    'params': {'hostId': self.bridge.native_host, 'conversationId': thread,
+                               'change': {'type': 'snapshot', 'revision': session.revision + 1,
+                                          'conversationState': {**stale, 'turns': [previous]}}}})
+                self.assertNotIn(question['key'], {row['key'] for row in read('recent')['index']})
+
+                # A short stored item window can be disjoint from the owner snapshot.
+                newest = {**turn('new-window', 'Newest question', 'Newest answer'),
+                          'turnStartedAtMs': 1797120012000}
+                persist(newest, 12)
+                stored = self.bridge.store.history(thread, turn_limit=4, item_limit=40)
+                with patch.object(self.bridge.store, 'history', return_value={**stored, 'turns': [newest],
+                        'savedHistoryPartial': True, 'turnsPagination': {'hasLoadedOldest': False}}):
+                    separated = read('recent')
+                self.assertEqual([row['text'] for row in separated['rows'] if sync.primary(row)],
+                                 ['Newest question', 'Newest answer'])
+                self.assertTrue(separated['hasMore'])
+                self.assertTrue(read('watch', ifVersion=separated['sourceVersion'])['notModified'])
+
+                # After an owner update, the stored item can recover the input without a second row.
+                active = {'turnId': 'new-window', 'status': 'inProgress', 'items': [],
+                          'params': {'input': [{'type': 'text', 'text': 'Newest question'}]}}
+                self.bridge._event({'method': 'thread-stream-state-changed', 'sourceClientId': owner, 'version': 11,
+                    'params': {'hostId': self.bridge.native_host, 'conversationId': thread,
+                               'change': {'type': 'snapshot', 'revision': session.revision + 1,
+                                          'conversationState': {**stale, 'turns': [active],
+                                                                'threadRuntimeStatus': {'type': 'active'}}}}})
+                recovered = read('recent')
+                self.assertEqual([row['text'] for row in recovered['rows'] if row['role'] == 'user'],
+                                 ['Newest question'])
+                self.assertEqual(recovered['meta']['status'], 'active')
+
+                # A file revision can advance between the watch probe and the stored page read.
+                persist(turn('late', 'Late question', 'Late answer'), 20)
+                original_history = self.bridge.store.history
+
+                def extend_then_read(*args, **options):
+                    persist(turn('during-read', 'Racing question', 'Racing answer'), 28)
+                    return original_history(*args, **options)
+
+                with patch.object(self.bridge.store, 'history', side_effect=extend_then_read) as store_read:
+                    latest = read('recent')
+                store_read.assert_called_once()
+                self.assertIn('Racing answer', [row['text'] for row in latest['rows']])
+                self.assertTrue(read('watch', ifVersion=latest['sourceVersion'])['notModified'])
+                self.assertEqual(self.bridge.submissions, {})
+                self.opened_desktop.assert_not_called()
+
     def test_overlapping_recent_and_older_reads_keep_their_rows_and_revision(self):
         from bridge.app.service import LiveSession
 

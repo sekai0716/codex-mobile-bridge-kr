@@ -2103,8 +2103,13 @@ async function reconnectChat(id,host,timeline,rebuild){
   const attempt=timeline.reconnectAttempt={};
   const current=()=>chatTimeline===timeline&&!timeline.abort.signal.aborted&&id===currentId&&host===currentHost;
   $('reconnect').disabled=true;
-  try{await api(sessionUrl(id,'reconnect',host),{activate:true,...(rebuild?{rebuild:true}:{})},timeline.abort.signal,current);}
-  catch(error){
+  try{
+    const result=await api(sessionUrl(id,'reconnect',host),{activate:true,...(rebuild?{rebuild:true}:{})},timeline.abort.signal,current);
+    if(result?.connected===true&&timeline.reconnectAttempt===attempt){
+      // Reconnect confirms the transport. Read the current chat again to catch up on missed updates.
+      refreshCodexSubmissionState(timeline,()=>current()&&timeline.active(),{preserveRecent:true});
+    }
+  }catch(error){
     if(!current()||timeline.reconnectAttempt!==attempt||state?.connected)return;
     timeline.reconnectFailure=error.message;
     if(state)renderState(state);

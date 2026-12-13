@@ -179,6 +179,7 @@ class LiveSession:
         self.desktop_snapshot_pending = False
         self.desktop_snapshot_retry = None
         self.desktop_snapshot_attempt = None
+        self.desktop_saved_tail_probe = None
         self.viewers = 0
         self.watched = False
         self.notification_probe_until = 0
@@ -4600,6 +4601,10 @@ class Bridge:
                     reason = 'owner_identity_mismatch'
                     raise ValueError("CLI owner identity mismatch")
                 newly_connected = not session.connected or session.runtime != 'desktop'
+                probe = session.desktop_saved_tail_probe
+                if probe and probe[1] and not self._desktop_snapshot_behind(state, probe[1]):
+                    # 확인이 끝난 저장 기록은 원본에서 되돌린 뒤 다시 붙이지 않는다.
+                    session.desktop_saved_tail_probe = (probe[0], {})
                 session.state = state
                 if change.get("type") == "snapshot":
                     session.approval_snapshot_sequence += 1
@@ -5530,6 +5535,104 @@ class Bridge:
             or isinstance(turn.get('items'), dict) and turn['items'].get('isComplete') is False
             for turn in ordered_turns(native))
 
+    def _saved_tail_activity(self, session, native, revision, *, probe):
+        """짧은 저장 기록의 끝을 확인하고 최신 원본에 빠진 사건만 찾는다."""
+        if not revision or len(revision) != 5 or type(revision[0]) is not int:
+            return {}
+        with session.condition:
+            key = (session.owner, session.connection_epoch, tuple(revision))
+            current = session.desktop_saved_tail_probe
+            if current and current[0] == key:
+                return current[1]
+        if not probe:
+            return {}
+        try:
+            activity = self.store.live_rollout_activity(session.id, revision)
+        except (OSError, StoreUnavailable):
+            return None
+        if activity is None:
+            return None
+        with session.condition:
+            if session.state is not native or (session.owner, session.connection_epoch) != key[:2]:
+                return None
+            missing = activity if self._desktop_snapshot_behind(native or {}, activity) else {}
+            session.desktop_saved_tail_probe = (key, missing)
+            return missing
+
+    def _project_saved_tail(self, session, view, native, saved):
+        """확정된 저장 메시지를 표시용으로만 합치고 실시간 상태는 유지한다."""
+        if not saved or saved.get('id') != session.id or native.get('id') != session.id:
+            return view
+        native_turns = ordered_turns(native)
+        saved_turns = ordered_turns(saved)
+        if not saved_turns:
+            return view
+        anchor = native_turns[-1].get('turnId') if native_turns else None
+        separated = False
+        if native_turns:
+            start = next((i for i, turn in enumerate(saved_turns) if anchor and turn.get('turnId') == anchor), None)
+            if start is None:
+                # 긴 새 턴은 항목을 제한한 창에서 기준 턴을 밀어낼 수 있다.
+                # 저장 시각으로 새 창임을 확인한 경우 중간 범위를 건너붙이지 않는다.
+                live_time = native_turns[-1].get('turnStartedAtMs')
+                saved_time = saved_turns[0].get('turnStartedAtMs')
+                if not (type(live_time) is int and type(saved_time) is int and 0 < live_time < saved_time):
+                    return view
+                start, separated = 0, True
+        else:
+            start = 0
+        visible = {turn['id']: turn for turn in view['turns']}
+        live = visible.get(anchor)
+        fill_answer = bool(live and view['turns'][-1] is live and not any(
+            row.get('role') == 'assistant' and row.get('phase') != 'commentary' for row in live['messages']))
+        terminal = ('completed', 'interrupted', 'failed', 'cancelled', 'aborted')
+        candidates = []
+        for turn in saved_turns[start:]:
+            identifier = turn.get('turnId')
+            if not identifier or (identifier in visible and identifier != anchor):
+                continue
+            if turn.get('status') in terminal:
+                candidates.append(turn)
+            else:
+                items = [item for item in items_array(turn.get('items'))
+                         if item.get('type') in ('userMessage', 'steeringUserMessage') and item.get('id')]
+                if items:
+                    # 발송 기록은 표시하되 저장본으로 실행 상태를 추정하지 않는다.
+                    candidates.append({**turn, 'items': items, 'status': None, '_itemsComplete': False})
+        if not candidates:
+            return view
+
+        projected = normalize_state({'id': session.id, 'turns': candidates}, False,
+                                    image_cache=session.tool_image_cache, process_bodies=False)['turns']
+        added = []
+        turns = list(view['turns'])
+        for turn in projected:
+            if turn['id'] != anchor:
+                if turn['messages']:
+                    added.append({**turn, 'actionable': False})
+                continue
+            if not live or not turns or turns[-1] is not live:
+                continue
+            # 같은 턴에 먼저 저장된 발송 기록이나 최종 답을 원래 메시지 ID로 합친다.
+            messages = live['messages']
+            known = {row.get('id') for row in messages}
+            requests = {row['requestId'] for row in messages if row.get('requestId')}
+            users = [row for row in turn['messages'] if row.get('id') and row['id'] not in known
+                     and row.get('role') == 'user' and row.get('requestId') not in requests]
+            replies = [row for row in turn['messages'] if row.get('id') and row['id'] not in known
+                       and fill_answer and row.get('role') == 'assistant' and row.get('phase') != 'commentary']
+            if users or replies:
+                opener = f'opening-{anchor}'
+                has_input = any(row.get('role') == 'user' and row.get('id') != opener for row in messages)
+                if users and not has_input:
+                    messages = users + [row for row in messages if row.get('id') != opener]
+                else:
+                    messages = messages + users
+                turns[-1] = {**live, 'messages': messages + replies, 'actionable': False}
+        if separated and added:
+            return {**view, 'turns': added, 'historyComplete': False, 'historyWindowMore': True}
+        return {**view, 'turns': turns + added}
+
     def _detached_history_view(self, session, saved, *, recent):
         # 게시에서 밀린 조회도 현재 롤아웃의 확인된 접두 구간이면 사용할 수
         # 있다. 독립 투영은 이 요청에만 쓰고 세션의 원본과 주소 인덱스는 건드리지 않는다.
@@ -5567,6 +5670,7 @@ class Bridge:
         local_recent = self.local and mode == 'recent'
         with session.condition:
             refresh = not session.connected and (not session.history_state or mode in ('watch', 'recent'))
+            local_desktop = self.local and session.connected and session.runtime == 'desktop'
             if local_recent:
                 # The native index pages by item. If it falls behind, the raw
                 # rollout reader pages by turn and ignores the item limit.
@@ -5576,7 +5680,7 @@ class Bridge:
                 item_limit = max(session.timeline_limit, session.sync_history_item_limit)
             revision = session.sync_history_revision
         unavailable = False
-        if mode in ('watch', 'recent') or refresh:
+        if mode in ('watch', 'recent') or refresh or local_desktop:
             try:
                 revision = self._recent_revision(session) if mode == 'recent' else self.store.history_revision(session.id)
             except FileNotFoundError:
@@ -5586,6 +5690,7 @@ class Bridge:
             except (OSError, RemoteUnavailable, StoreUnavailable):
                 if refresh and not session.history_state and mode != 'watch':
                     raise
+                unavailable = local_desktop
             if mode in ('watch', 'recent'):
                 self._check_desktop_snapshot(session, revision)
             with session.condition:
@@ -5606,8 +5711,13 @@ class Bridge:
                 saved_revision = session.sync_history_revision
                 connected, native = session.connected, session.state
             candidate = expected
+            activity = (self._saved_tail_activity(session, native, revision, probe=mode == 'recent')
+                        if local_desktop and connected and not unavailable else {})
+            unread_revision = saved_revision
             if mode == 'recent' and saved_revision != revision:
                 refresh = refresh or not (connected and self._native_history_complete(native or {}))
+                if local_desktop and connected and not refresh and not unavailable:
+                    refresh = activity is None or bool(activity)
             adopted = True
             unchanged = False
             if refresh and not unavailable:
@@ -5643,6 +5753,10 @@ class Bridge:
                         adopted = session.set_history(saved, accept=adopt_limits, revision=saved_revision)
                         if adopted:
                             expected = saved
+                    if adopted and mode == 'recent' and local_desktop and connected and saved_revision != revision:
+                        # 파일이 자라는 동안 읽은 경우 실제로 읽은 개정판의 근거를 확인한다.
+                        revision = saved_revision
+                        activity = self._saved_tail_activity(session, native, revision, probe=True)
             index_lock = session.recent_lock if mode == 'recent' else session.timeline_lock
             with index_lock:
                 with session.condition:
@@ -5654,15 +5768,25 @@ class Bridge:
                         observation = None
                 if adopted:
                     view = session.recent_view() if mode == 'recent' else session.timeline_view(True, sync_history=True)
+                    use_saved_tail = bool(activity and not unavailable and saved_revision == revision)
+                    if use_saved_tail:
+                        view = self._project_saved_tail(session, view, native or {}, expected)
+                        try:
+                            current_revision = self.store.history_revision(session.id)
+                        except (OSError, StoreUnavailable):
+                            current_revision = None
                     with session.condition:
                         adopted = session.history_state is expected and session.sync_history_revision == saved_revision
                         saved_complete = session.saved_view and session.saved_view['historyComplete']
                         still_connected, current_native = session.connected, session.state
+                        if use_saved_tail:
+                            adopted = (adopted and still_connected and session.runtime == 'desktop'
+                                       and current_native is native and _same_rollout_history(saved_revision, current_revision))
                     if adopted and mode == 'recent' and not refresh and saved_revision != revision:
                         adopted = still_connected and (current_native is native
                                                        or self._native_history_complete(current_native or {}))
                 detached = evidence = None
-                if not adopted and self.local and candidate:
+                if not adopted and self.local and candidate and not activity:
                     detached = self._detached_history_view(session, candidate, recent=mode == 'recent')
                     if detached is not None:
                         view, saved_complete, observation, evidence = detached
@@ -5710,6 +5834,13 @@ class Bridge:
             refresh, expanding = mode != 'recent', False
         if refresh or mode != 'recent' or evidence is not None:
             revision = saved_revision
+        if mode == 'recent' and activity is None:
+            revision = unread_revision if unread_revision != revision else None
+        elif mode == 'recent' and activity and (missing := self._desktop_snapshot_behind(native or {}, activity)):
+            turn = next((turn for turn in view['turns'] if turn['id'] == missing[1]), None)
+            message = missing[2] if missing[0] == 'message' else activity.get(missing[1], {}).get('message')
+            if not turn or message and not any(row.get('id') == message for row in turn['messages']):
+                revision = unread_revision if unread_revision != revision else None
         return revision, view, observation, evidence
 
     def _sync_queue_snapshot(self, thread_id, provider):
