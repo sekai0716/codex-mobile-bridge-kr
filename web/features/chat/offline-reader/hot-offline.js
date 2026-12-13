@@ -144,7 +144,7 @@
       if(sameView()){
         // The handoff owns the first gateway page until its cursor is ready.
         // Stop the existing loop before finished() disables the archive reader.
-        sync.reconnecting=hold;sync.cancelReads();
+        sync.reconnecting=hold;sync.cancelReads({refreshProcessView:true});
       }
       finished();
       if(!ownsView())return false;

@@ -190,6 +190,7 @@ def page(timeline, mode, *, known=None, ifVersion=None, omitTurn=(), indexOnly=F
                     'editMessageId', 'forkMessageId', 'revertMessageId', 'revertStepIndex', 'order',
                     'detailCursor', 'processCursor', 'model', 'effort')
     index = [{**{key: row[key] for key in index_fields if key in row},
+              **({'requestId': row['requestId']} if row['role'] == 'user' and row.get('requestId') else {}),
               **({'model': row.get('model'), 'effort': row.get('effort')} if assistant_output(row) else {})}
              for row in rows]
     turns = {}

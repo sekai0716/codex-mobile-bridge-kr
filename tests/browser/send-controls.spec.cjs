@@ -914,6 +914,66 @@ test('new Codex work appears while the browser still waits for an older process 
   await expect(page.getByText('Superseded history',{exact:true})).toHaveCount(0);
 });
 
+test('foreground recovery clears a cancelled process spinner without needing a fresh chat page',async({page})=>{
+  await prepare(page,[],true);
+  await page.evaluate(()=>{
+    const fixture=sendControlsFixture,fetchBefore=window.fetch,turnId='cancelled-process-turn';
+    const progress=(key,text)=>({key,text,turnId,role:'assistant',kind:'agentMessage',phase:'commentary',order:2,version:key});
+    const input={key:'process-input',turnId,role:'user',kind:'userMessage',order:0,version:'input',text:'Current input'};
+    const process={key:'cancelled-process-group',turnId,role:'activity',kind:'processPage',order:1,version:'p1',processCursor:'cancelled-process-cursor'};
+    const response=value=>new Response(JSON.stringify(value),{headers:{'Content-Type':'application/json'}});
+    fixture.continuations=0;fixture.resumeReads=0;fixture.resumeWatches=0;
+    window.fetch=(url,options={})=>{
+      const path=new URL(url,location.href),query=path.searchParams;
+      if(path.pathname.endsWith('/sync')){
+        if(query.get('mode')==='watch'){
+          if(fixture.cancelledContinuation)fixture.resumeWatches++;
+          return Promise.resolve(response({notModified:true,version:'active-process-v1'}));
+        }
+        if(query.get('mode')==='recent'&&fixture.cancelledContinuation){
+          fixture.resumeReads++;
+          return Promise.resolve(response(null));
+        }
+        if(query.get('mode')==='process'&&query.get('key')===process.processCursor){
+          if(!query.get('before'))return Promise.resolve(response({
+            rows:[progress('current-work','Visible current work')],previous:'previous-work'
+          }));
+          if(++fixture.continuations===1)return new Promise((_,reject)=>{
+            options.signal.addEventListener('abort',()=>{
+              fixture.cancelledContinuation=true;
+              reject(new DOMException('aborted','AbortError'));
+            },{once:true});
+          });
+          return Promise.resolve(response({rows:[progress('restored-work','Retried previous work')]}));
+        }
+      }
+      return fetchBefore(url,options);
+    };
+    const rows=[input,process];
+    chatTimeline.sync.mergeRecent({...fixture.page(),rows,index:rows,meta:{...fixture.meta,status:'active'},
+      turns:[{id:turnId,status:'inProgress',processes:[process]}],sourceVersion:'active-process-v1'});
+  });
+  const spinner=page.locator('#messages span.chat-process-page[role=status]');
+  await expect(spinner).toBeVisible();
+  await page.waitForFunction(()=>sendControlsFixture.continuations===1);
+  await page.evaluate(()=>{
+    window.BridgeChatForeground=false;
+    window.dispatchEvent(new Event('bridge-chat-foreground'));
+  });
+  await page.waitForFunction(()=>sendControlsFixture.cancelledContinuation);
+  await page.evaluate(()=>{
+    window.BridgeChatForeground=true;
+    window.dispatchEvent(new Event('bridge-chat-foreground'));
+  });
+  await page.waitForFunction(()=>sendControlsFixture.resumeReads>0&&sendControlsFixture.resumeWatches>0);
+  await expect(spinner).toHaveCount(0);
+  await page.locator('#messages button.chat-process-page:visible').click();
+  await expect(page.locator('#messages .message-body').filter({hasText:/^(Retried previous work|Visible current work)$/}))
+    .toHaveText(['Retried previous work','Visible current work']);
+  await expect(spinner).toHaveCount(0);
+  expect(await page.evaluate(()=>sendControlsFixture.continuations)).toBe(2);
+});
+
 test('a late history range preserves a revised message after it leaves the recent window',async({page})=>{
   await prepare(page,[],true);
   await page.evaluate(()=>{
@@ -954,6 +1014,65 @@ test('a late history range preserves a revised message after it leaves the recen
   await expect(page.getByText('Additional earlier content',{exact:true})).toHaveCount(1);
   await expect(page.getByText('Revised answer text',{exact:true})).toHaveCount(1);
   await expect(page.getByText('Earlier answer text',{exact:true})).toHaveCount(0);
+});
+
+for(const mode of ['range','older'])test('a delayed '+mode+' response keeps the rendered steering order',async({page})=>{
+  await prepare(page,[],true);
+  await page.waitForFunction(()=>sendControlsFixture.watching&&chatTimeline.sync.watch);
+  await page.evaluate(mode=>{
+    const fixture=sendControlsFixture,fetchBefore=window.fetch,sync=chatTimeline.sync;
+    const turnId='ordering-turn',meta={...fixture.meta,status:'active'};
+    const message=(key,text,role,kind,phase)=>({key:'ordering-'+key,text,role,kind,phase,turnId,version:key});
+    const question=message('input','Original question','user','userMessage');
+    const steering=message('steer','Guide the current task','user','steeringUserMessage');
+    const olderProgress=message('progress','Previous progress','assistant','agentMessage','commentary');
+    const progress={...olderProgress,text:'Latest progress',version:'progress-new'};
+    const answer=message('answer','Final response','assistant','agentMessage','final_answer');
+    const earlier=message('earlier','Earlier history','user','userMessage');
+    const backfill=message('backfill','Additional history','assistant','agentMessage','commentary');
+    const frame=(sourceVersion,input)=>{
+      const rows=input.map((row,order)=>({...row,order}));
+      return {...fixture.page(),sourceVersion,rows,index:rows,meta,before:'ordering-cursor',hasMore:true,
+        turns:[{id:turnId,status:'inProgress',processes:[]}],range:{start:question.key,end:answer.key}};
+    };
+    const response=value=>new Response(JSON.stringify(value),{headers:{'Content-Type':'application/json'}});
+    window.fetch=(url,options)=>{
+      const path=new URL(url,location.href),query=path.searchParams;
+      if(!path.pathname.endsWith('/sync'))return fetchBefore(url,options);
+      if(query.get('mode')===mode){
+        return new Promise(resolve=>{fixture.releaseOrderHistory=()=>{
+          resolve(response(frame('ordering-history',[earlier,question,backfill,olderProgress,steering,answer])));
+        };});
+      }
+      if(query.get('mode')==='recent'&&fixture.advanceOrder){
+        return Promise.resolve(response(frame('ordering-native',[question,steering,progress,answer])));
+      }
+      if(query.get('mode')==='watch'&&fixture.advanceOrder&&query.get('ifVersion')==='ordering-saved'){
+        return Promise.resolve(response({version:'ordering-native'}));
+      }
+      return fetchBefore(url,options);
+    };
+    sync.clearWindow();
+    sync.mergeRecent(frame('ordering-saved',[question,olderProgress,steering,answer]));
+    if(mode==='range'){
+      sync.keepRange({start:question.key,end:answer.key});
+      sync.refreshHistory();
+    }
+  },mode);
+  if(mode==='older')await page.locator('#older').click();
+  const messages=page.locator('#messages [data-key^="ordering-"] .message-body');
+  await expect(messages).toHaveText(['Original question','Previous progress','Guide the current task','Final response']);
+  await page.waitForFunction(()=>typeof sendControlsFixture.releaseOrderHistory==='function');
+  await page.evaluate(()=>{
+    sendControlsFixture.advanceOrder=true;
+    const sync=chatTimeline.sync;
+    sync.cancelWatch();sync.wake?.();
+  });
+  await expect(messages).toHaveText(['Original question','Guide the current task','Latest progress','Final response']);
+  await page.evaluate(()=>sendControlsFixture.releaseOrderHistory());
+  await expect(messages).toHaveText(['Earlier history','Original question','Additional history','Guide the current task',
+    'Latest progress','Final response']);
+  for(const body of await messages.all())await expect(body).toBeVisible();
 });
 
 test('received Codex activity is shown while a newer process version is still loading',async({page})=>{

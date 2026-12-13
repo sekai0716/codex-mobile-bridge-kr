@@ -21,7 +21,7 @@ from bridge.app.lifecycle import private_json
 from bridge.resources import source_text
 from bridge.features.sessions.offline_delivery import (
     DeliveryBlocked, admit as admit_delivery, fingerprint as delivery_fingerprint, proof as delivery_proof,
-    require_intent, waiting_for_turn,
+    delivery_turn_id, outbox_waiting, require_intent,
 )
 from bridge.features.sessions.message_management import snapshot as management_snapshot, mutate as management_mutate, queue_version
 from bridge.features.sessions import history_search
@@ -41,7 +41,7 @@ from bridge.clients.desktop_app import DesktopApp
 from bridge.clients.codex.transport import ipc_endpoint
 from bridge.clients.codex.native_queue import read_native_queue
 from bridge.features.sessions.model import (apply_patches, async_requests, attachment_prompt, computer_use_approval, context_usage, default_chat_title,
-                                           items_array, merge_saved_message_times, native_request_response, normalize_request,
+                                           items_array, merge_saved_message_times, merge_saved_turn_messages, native_request_response, normalize_request,
                                            normalize_state, ordered_turns, pending_requests, prepend_saved_process, request_id, request_snapshot,
                                            user_display_text)
 from bridge.features.sessions.store import SessionStore, StoreUnavailable, chat_title_fields, persisted_submission_ids
@@ -96,6 +96,7 @@ class QueueDispatchDeferred(ValueError):
 
 CHAT_RECONNECT_ERROR = 'Could not reconnect this chat to Codex. Try reconnecting this chat again.'
 DESKTOP_SNAPSHOT_SCAN_INTERVAL = .5
+RECENT_PROCESS_APPEND_ROWS = 20
 
 
 def _same_rollout_history(previous, current):
@@ -143,6 +144,7 @@ class LiveSession:
         self.sync_history_revision = None
         self.sync_history_item_limit, self.sync_history_turn_limit = 40, 2
         self.sync_recent_item_limit = 40
+        self.sync_recent_process_window = None
         self.timeline_limit = 40
         self.timeline_source = None
         self.timeline_source_limit = None
@@ -5415,14 +5417,28 @@ class Bridge:
         event = activity.get(current, {})
         if event.get('status') and latest.get('status') == 'inProgress':
             return (event['status'], current)
-        items = latest.get('items', [])
-        partial = (latest.get('_itemsComplete') is False
-                   or (latest.get('itemsPagination') or {}).get('hasLoadedOldest') is False
+        missing = Bridge._missing_desktop_message_ids(latest, event)
+        return ('message', current, missing[0]) if missing else None
+
+    @staticmethod
+    def _missing_desktop_message_ids(turn, event, displayed=()):
+        ids = dict(event.get('userMessages', {}))
+        if message := event.get('message'):
+            ids.setdefault(message, None)
+        if not ids:
+            return ()
+        items = turn.get('items', [])
+        partial = (turn.get('_itemsComplete') is False
+                   or (turn.get('itemsPagination') or {}).get('hasLoadedOldest') is False
                    or isinstance(items, dict) and items.get('isComplete') is False)
-        message = event.get('message')
-        if message and not partial and all(item.get('id') != message for item in items_array(items)):
-            return ('message', current, message)
-        return None
+        if partial:
+            return ()
+        items = items_array(items)
+        known = {item.get('id') for item in items} | {row.get('id') for row in displayed}
+        requests = {request_id(item) for item in items if item.get('type') in ('userMessage', 'steeringUserMessage')}
+        requests.update(row.get('requestId') for row in displayed if row.get('role') == 'user')
+        return tuple(identifier for identifier, alias in ids.items()
+                     if identifier not in known and (not alias or alias not in requests))
 
     def _check_desktop_snapshot(self, session, revision):
         """읽기 응답을 막지 않고 같은 채팅의 원래 소유자에게만 스냅샷을 다시 요청한다."""
@@ -5529,11 +5545,14 @@ class Bridge:
         # 전체 투영을 만들기 전에 네이티브 원본의 페이지 경계를 확인한다.
         history = native.get('turnHistory', {}).get('history', {})
         complete = history.get('isComplete', native.get('turnsPagination', {}).get('hasLoadedOldest', True))
-        return complete and not any(
-            turn.get('_itemsComplete') is False
-            or (turn.get('itemsPagination') or {}).get('hasLoadedOldest') is False
-            or isinstance(turn.get('items'), dict) and turn['items'].get('isComplete') is False
-            for turn in ordered_turns(native))
+        return complete and all(Bridge._native_turn_items_complete(turn) for turn in ordered_turns(native))
+
+    @staticmethod
+    def _native_turn_items_complete(turn):
+        items = turn.get('items')
+        return (turn.get('_itemsComplete') is not False
+                and (turn.get('itemsPagination') or {}).get('hasLoadedOldest') is not False
+                and (not isinstance(items, dict) or items.get('isComplete') is not False))
 
     def _saved_tail_activity(self, session, native, revision, *, probe):
         """짧은 저장 기록의 끝을 확인하고 최신 원본에 빠진 사건만 찾는다."""
@@ -5591,7 +5610,8 @@ class Bridge:
             identifier = turn.get('turnId')
             if not identifier or (identifier in visible and identifier != anchor):
                 continue
-            if turn.get('status') in terminal:
+            if identifier == anchor or turn.get('status') in terminal:
+                # 같은 턴의 저장 활동도 삽입 위치를 검증하는 기준으로 사용한다.
                 candidates.append(turn)
             else:
                 items = [item for item in items_array(turn.get('items'))
@@ -5613,22 +5633,10 @@ class Bridge:
                 continue
             if not live or not turns or turns[-1] is not live:
                 continue
-            # 같은 턴에 먼저 저장된 발송 기록이나 최종 답을 원래 메시지 ID로 합친다.
-            messages = live['messages']
-            known = {row.get('id') for row in messages}
-            requests = {row['requestId'] for row in messages if row.get('requestId')}
-            users = [row for row in turn['messages'] if row.get('id') and row['id'] not in known
-                     and row.get('role') == 'user' and row.get('requestId') not in requests]
-            replies = [row for row in turn['messages'] if row.get('id') and row['id'] not in known
-                       and fill_answer and row.get('role') == 'assistant' and row.get('phase') != 'commentary']
-            if users or replies:
-                opener = f'opening-{anchor}'
-                has_input = any(row.get('role') == 'user' and row.get('id') != opener for row in messages)
-                if users and not has_input:
-                    messages = users + [row for row in messages if row.get('id') != opener]
-                else:
-                    messages = messages + users
-                turns[-1] = {**live, 'messages': messages + replies, 'actionable': False}
+            messages = merge_saved_turn_messages(live['messages'], turn,
+                                                include_answer=fill_answer and turn.get('status') in terminal)
+            if messages is not live['messages']:
+                turns[-1] = {**live, 'messages': messages, 'actionable': False}
         if separated and added:
             return {**view, 'turns': added, 'historyComplete': False, 'historyWindowMore': True}
         return {**view, 'turns': turns + added}
@@ -5664,6 +5672,40 @@ class Bridge:
             observation = None
         return view, snapshot.saved_view['historyComplete'], observation, (sequence, snapshot.tool_images)
 
+    @staticmethod
+    def _recent_process_owner(session):
+        if not session.connected or session.runtime != 'desktop' or not session.owner:
+            return None
+        return session.owner, session.connection_epoch
+
+    def _recent_process_evidence(self, session, key, revision):
+        with session.recent_lock, session.condition:
+            projection = session.sync_timeline
+            group = projection.process_groups.get(key)
+            source = projection.meta.get('syncProcessSource')
+            owner = self._recent_process_owner(session)
+            if (group and source and owner and source[0] == owner and _same_rollout_history(source[1], revision)
+                    and group[0]['turnId'] in projection.meta.get('syncPartialTurns', ())):
+                return SimpleNamespace(scope=(*owner, group[0]['turnId']), revision=source[1],
+                                       children=tuple(row['key'] for row in group))
+        return None
+
+    @staticmethod
+    def _replacement_process_groups(projection, key, turn_id, children):
+        if key in projection.process_groups:
+            return ()
+        wanted = set(children)
+        matches = tuple(row['key'] for row in projection.rows if row['key'] in wanted)
+        if matches != children:
+            return ()
+        replacements = {}
+        for replacement, group in projection.process_groups.items():
+            if group[0]['turnId'] == turn_id:
+                for row in group:
+                    if row['key'] in wanted:
+                        replacements[row['key']] = replacement
+        return tuple(dict.fromkeys(replacements[child] for child in children)) if wanted == replacements.keys() else ()
+
     def _sync_history_source(self, session, mode, options):
         # 읽은 저장본과 그 저장본으로 만든 화면을 함께 반환한다. 다른 조회가
         # 공용 저장본을 교체해도 이미 확인한 행과 버전은 그대로 응답에 사용한다.
@@ -5680,6 +5722,8 @@ class Bridge:
                 item_limit = max(session.timeline_limit, session.sync_history_item_limit)
             revision = session.sync_history_revision
         unavailable = False
+        process_candidate = None
+        process_window = None
         if mode in ('watch', 'recent') or refresh or local_desktop:
             try:
                 revision = self._recent_revision(session) if mode == 'recent' else self.store.history_revision(session.id)
@@ -5696,6 +5740,20 @@ class Bridge:
             with session.condition:
                 refresh = refresh and (session.history_state is None or session.sync_history_revision != revision)
                 check_live = mode != 'watch' and session.connected and session.sync_history_revision != revision
+                window = session.sync_recent_process_window
+                if (window and window.scope[:2] == self._recent_process_owner(session)
+                        and _same_rollout_history(window.revision, revision)):
+                    if local_recent:
+                        native_turn = next(reversed(ordered_turns(session.state or {})), {})
+                        if native_turn.get('turnId') == window.scope[-1] and not self._native_turn_items_complete(native_turn):
+                            process_window = window
+                            padding = RECENT_PROCESS_APPEND_ROWS if revision != window.revision else 0
+                            item_limit = max(item_limit, window.limit + padding)
+                    elif (mode == 'process' and options['key'] == window.key and revision == window.revision
+                          and session.revision == window.native_revision):
+                        raise history_sync.SyncCursorChanged('The process group has moved')
+            if mode == 'process' and local_desktop:
+                process_candidate = self._recent_process_evidence(session, options['key'], revision)
             if check_live and mode != 'recent':
                 live = session.timeline_view(True)
                 refresh = not live.get('historyComplete') or any(
@@ -5738,7 +5796,18 @@ class Bridge:
                             return False
                         if local_recent:
                             if saved.get('historyReadSource') in ('native-index', 'native-index-retained'):
-                                session.sync_recent_item_limit = item_limit
+                                if process_window is None:
+                                    session.sync_recent_item_limit = item_limit
+                                elif (session.sync_recent_process_window is process_window
+                                      and process_window.scope[:2] == self._recent_process_owner(session)
+                                      and _same_rollout_history(process_window.revision, saved_revision)):
+                                    turn = next(reversed(ordered_turns(saved)), {})
+                                    if turn.get('turnId') == process_window.scope[-1] and self._native_turn_items_complete(turn):
+                                        items = items_array(turn.get('items'))
+                                        if items:
+                                            window = copy.copy(process_window)
+                                            window.limit, window.tail = len(items), items[-1].get('id')
+                                            session.sync_recent_process_window = window
                         else:
                             session.sync_history_turn_limit = max(session.sync_history_turn_limit, saved_limit)
                             session.sync_history_item_limit = max(session.sync_history_item_limit, item_limit)
@@ -5801,8 +5870,35 @@ class Bridge:
                         detached_floor = floor
                 if adopted or detached is not None:
                     partial_head = bool(view['turns'] and view['turns'][0].get('itemsComplete') is False)
-                    if ((view.get('historyComplete') and not partial_head) or unavailable or unchanged and expanding
-                            or (mode == 'recent' and (expected or {}).get('savedHistoryPartial'))):
+                    partial_turns = {turn['id'] for turn in view['turns'] if turn.get('itemsComplete') is False}
+                    expand_recent_process = (adopted and process_window and process_window.scope[-1] in partial_turns
+                                             and expected and expected.get('historyReadSource') == 'native-index')
+                    if adopted and process_candidate and process_candidate.scope[-1] not in partial_turns:
+                        projection = session.history_timeline
+                        projection.update(view, conversation=True)
+                        replacements = self._replacement_process_groups(projection, options['key'],
+                            process_candidate.scope[-1], process_candidate.children)
+                        indexed_turn = next((turn for turn in ordered_turns(expected or {})
+                            if turn.get('turnId') == process_candidate.scope[-1]), None)
+                        if (replacements and indexed_turn and self._native_turn_items_complete(indexed_turn)
+                                and expected.get('historyReadSource') in ('native-index', 'native-index-retained')):
+                            with session.condition:
+                                if (session.state is native and session.history_state is expected
+                                        and process_candidate.scope[:2] == self._recent_process_owner(session)
+                                        and _same_rollout_history(process_candidate.revision, saved_revision)):
+                                    # 확대된 읽기로 그룹의 새 경계를 확인했다. 다음 최근 조회가
+                                    # 같은 턴을 다시 잘라 이전 그룹을 되살리지 않게 한다.
+                                    items = items_array(indexed_turn.get('items'))
+                                    session.sync_recent_process_window = SimpleNamespace(
+                                        scope=process_candidate.scope, revision=saved_revision,
+                                        limit=len(items), tail=items[-1].get('id') if items else None,
+                                        key=options['key'], children=process_candidate.children,
+                                        native_revision=session.revision)
+                            break
+                    seek_process = local_desktop and mode == 'process' and bool(partial_turns)
+                    if ((view.get('historyComplete') and not partial_head and not seek_process and not expand_recent_process)
+                            or unavailable or unchanged and expanding
+                            or (mode == 'recent' and (expected or {}).get('savedHistoryPartial') and not expand_recent_process)):
                         break
                     if detached is not None:
                         projection = Timeline(session.tool_image_cache)
@@ -5810,14 +5906,35 @@ class Bridge:
                         projection = session.sync_timeline if mode == 'recent' else session.history_timeline
                     projection.update(view, conversation=True)
                     projection.meta['syncPartialHead'] = partial_head
-                    if not history_sync.needs_older(projection, mode, options) or (refresh and not partial_head and saved_complete):
+                    group = projection.process_groups.get(options['key']) if seek_process else None
+                    partial_process = bool(group and group[0]['turnId'] in partial_turns)
+                    if adopted and local_desktop and partial_process and process_candidate is None:
+                        with session.condition:
+                            owner = self._recent_process_owner(session)
+                            if (owner and session.state is native
+                                    and expected and expected.get('historyReadSource') in ('native-index', 'native-index-retained')):
+                                process_candidate = SimpleNamespace(scope=(*owner, group[0]['turnId']), revision=saved_revision,
+                                    children=tuple(row['key'] for row in group))
+                    if not partial_process and not expand_recent_process and (not history_sync.needs_older(projection, mode, options)
+                            or (refresh and not partial_head and saved_complete)):
+                        break
+                    if not partial_process and not expand_recent_process and view.get('historyComplete') and not partial_head:
                         break
                     # 턴 전체를 읽는 원본 경로는 확장하지 않는다. 인덱스만 항목 수를 늘린다.
                     if local_recent and expected is not None and expected.get('historyReadSource') not in ('native-index', 'native-index-retained'):
                         break
                     if not local_recent:
                         saved_limit += max(20, saved_limit)
-                    item_limit += max(100, item_limit)
+                    if expand_recent_process and process_window.tail:
+                        items = items_array(ordered_turns(expected)[-1].get('items'))
+                        tail_positions = [i for i, row in enumerate(items) if row.get('id') == process_window.tail]
+                    else:
+                        tail_positions = []
+                    if len(tail_positions) == 1:
+                        # 같은 턴의 마지막 확인 항목이 있으면 추가된 항목 수만큼만 확장한다.
+                        item_limit = max(item_limit + 1, process_window.limit + len(items) - tail_positions[0] - 1)
+                    else:
+                        item_limit += max(100, item_limit)
                     expanding = refresh = True
                     continue
             # 다른 조회가 먼저 저장본을 갱신했다. 잘린 창을 끝으로 보고하거나
@@ -5837,9 +5954,10 @@ class Bridge:
         if mode == 'recent' and activity is None:
             revision = unread_revision if unread_revision != revision else None
         elif mode == 'recent' and activity and (missing := self._desktop_snapshot_behind(native or {}, activity)):
-            turn = next((turn for turn in view['turns'] if turn['id'] == missing[1]), None)
-            message = missing[2] if missing[0] == 'message' else activity.get(missing[1], {}).get('message')
-            if not turn or message and not any(row.get('id') == message for row in turn['messages']):
+            identifier = missing[1]
+            turn = next((turn for turn in view['turns'] if turn['id'] == identifier), None)
+            original = next((turn for turn in ordered_turns(native or {}) if turn.get('turnId') == identifier), {})
+            if not turn or self._missing_desktop_message_ids(original, activity.get(identifier, {}), turn['messages']):
                 revision = unread_revision if unread_revision != revision else None
         return revision, view, observation, evidence
 
@@ -5879,8 +5997,8 @@ class Bridge:
             with session.recent_lock:
                 projection = session.sync_timeline
                 group = projection.process_groups.get(options['key'])
-                partial = bool(group and projection.meta.get('syncPartialHead')
-                               and group[0]['turnId'] == projection.rows[0]['turnId'])
+                partial = group and (group[0]['turnId'] in projection.meta.get('syncPartialTurns', ()) if self.local
+                                    else projection.meta.get('syncPartialHead') and group[0]['turnId'] == projection.rows[0]['turnId'])
                 if group and not partial and group[-1].get('turnStatus') == 'inProgress':
                     try:
                         return self._timeline_projection(session, thread_id, mode, sync_mode, None, False,
@@ -5969,12 +6087,18 @@ class Bridge:
             if sync_mode:
                 projection.meta['syncPartialHead'] = bool(authoritative_view.get('turns') and
                     authoritative_view['turns'][0].get('itemsComplete') is False)
+                projection.meta['syncPartialTurns'] = {turn['id'] for turn in authoritative_view['turns']
+                                                      if turn.get('itemsComplete') is False}
                 projection.meta['syncStaleSource'] = stale_source
                 projection.meta['syncSourceComplete'] = bool(not stale_source and authoritative_view.get('historyComplete')
                     and not authoritative_view.get('loadingHistory')
                     and all(turn.get('itemsComplete', True) for turn in authoritative_view['turns']))
                 if not recent_process:
                     projection.meta['syncSourceRevision'] = history_sync.digest(sync_revision)
+                if sync_mode == 'recent':
+                    with session.condition:
+                        owner = self._recent_process_owner(session) if session.sequence == authoritative_view['sequence'] else None
+                    projection.meta['syncProcessSource'] = (owner, sync_revision) if owner else None
             # Goals/access may change independently of the history revision.
             projection.meta.update(goal=authoritative_view.get('goal'), access=authoritative_view['access'])
             # Annotate the full projection, not only the returned page. Otherwise
@@ -5989,10 +6113,21 @@ class Bridge:
                     if any(options.get(anchor) not in projection.conversation_positions for anchor in anchors):
                         # 추가된 접두 바깥에 있는 커서는 오래된 원본으로 실종을 판정할 수 없다.
                         raise history_sync.SyncCursorChanged('The saved history changed while reading this page')
-                if recent_process and history_sync.needs_older(projection, 'process', options):
+                if recent_process and (history_sync.needs_older(projection, 'process', options)
+                        or self.local and projection.process_groups[options['key']][0]['turnId'] in projection.meta['syncPartialTurns']):
                     raise history_sync.SyncCursorChanged('The latest process needs its full history')
                 queue_meta = self._sync_queue_snapshot(thread_id, observation[0]) if observation else None
                 result = history_sync.read(projection, sync_mode, queue_meta=queue_meta, **options)
+                if sync_mode == 'recent':
+                    with session.condition:
+                        window = session.sync_recent_process_window
+                        if (not window or window.scope[:2] != self._recent_process_owner(session)
+                                or not _same_rollout_history(window.revision, sync_revision)):
+                            window = None
+                    if window and any(row['turnId'] == window.scope[-1] for row in result['index']):
+                        replacements = self._replacement_process_groups(projection, window.key, window.scope[-1], window.children)
+                        if replacements and set(replacements).issubset(row['key'] for row in result['index']):
+                            result['deleted'] = sorted({*result['deleted'], window.key})
                 if observation:
                     result['sourceVersion'] = self._sync_source_version(thread_id, observation, sync_revision, queue_meta)
                 if history_evidence is not None:
@@ -6769,8 +6904,9 @@ class Bridge:
             ready = bool(session.connected and session.owner and access['canSend'] and not access['readOnly']
                          and runtime == 'idle' and not session.pending_requests())
         with self.submit_lock:
-            ready = ready and not any(key.startswith(session.id + ':') and waiting_for_turn(row, turns, identity)
-                                      for key, row in self.submissions.items())
+            entries = ((key.rsplit(':', 1)[1], row) for key, row in self.submissions.items()
+                       if key.startswith(session.id + ':'))
+            ready = ready and not outbox_waiting(entries, turns, identity)
         return identity, not metadata.get('archived') and ready, bool(metadata.get('archived'))
 
     def offline_delivery(self, thread_id, submission_id, account, body=None):
@@ -6782,6 +6918,10 @@ class Bridge:
             if (not archived and current in ('', account) and not session.connected
                     and session.origin in ('desktop', 'ide')):
                 self._refresh_async(session)
+            if current == account and not ready:
+                # 채팅 화면을 열지 않아도 저장된 원본으로 전송 영수증을 확인한다.
+                self._reconcile_submissions(session)
+                self._refresh_saved_async(session, receipts=True)
             status = self._delivery_status(thread_id, submission_id, account) if current == account else 'notFound'
             return delivery_proof(current, account, ready=ready, status=status)
         current, ready, archived = self._delivery_admission(session)
@@ -7100,7 +7240,7 @@ class Bridge:
                 active = (session.state or {}).get("threadRuntimeStatus", {}).get("type") == "active"
                 if _delivery_account is not None:
                     turns = ordered_turns(session.state or {})
-                    before_turn = turns[-1].get('id') if turns else None
+                    before_turn = delivery_turn_id(turns[-1]) if turns else None
                 if active and mode == "send":
                     if _delivery_account is not None:
                         raise DeliveryBlocked('Codex 正在执行，请稍后投递', wait=True)

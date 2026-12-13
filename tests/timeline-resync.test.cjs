@@ -274,7 +274,8 @@ test('transient range failure retries with a stable watch version and stops afte
  let reads=0,recover=true;
  sync.read=async mode=>{
   assert.equal(mode,'range');reads++;
-  if(reads===1||!recover)throw Error('Disconnected range');
+  if(reads===1)throw Object.assign(Error('Saved history changed'),{status:409,code:'sync_cursor_changed'});
+  if(!recover)throw Error('Disconnected range');
   return {rows:[row('older','Updated history')]};
  };
  sync.refreshHistory();await new Promise(setImmediate);
@@ -289,6 +290,13 @@ test('transient range failure retries with a stable watch version and stops afte
  sync.refreshHistory();await new Promise(setImmediate);
  sync.cancelHistory();t.mock.timers.tick(5000);await new Promise(setImmediate);
  assert.equal(reads,6);
+ for(const status of [403,409]){
+  const before=reads;
+  sync.read=async()=>{reads++;throw Object.assign(Error('Blocked range'),{status,code:'unrelated_error'});};
+  sync.refreshHistory();await new Promise(setImmediate);
+  t.mock.timers.tick(5000);await new Promise(setImmediate);
+  assert.equal(reads,before+1,'unrelated client errors do not schedule history retries');
+ }
  sync.dispose();
 });
 
@@ -429,6 +437,118 @@ test('a held range cannot rewind, remove, or resurrect rows as the recent window
  sync.refreshHistory();await new Promise(setImmediate);
  assert.equal(sync.rows.find(item=>item.key==='edited').text,'confirmed');
  assert.equal(sync.rows.some(item=>item.key==='kept'),false);
+});
+
+test('late history restores missing rows without undoing the latest steering position',async t=>{
+ for(const mode of ['range','older'])await t.test(mode,async()=>{
+  const {ChatTimelineSync}=syncProjection(),abort=new AbortController(),frames=[];
+  const sync=new ChatTimelineSync({target:{},host:{abort,active:()=>true,following:true,
+   renderSync:page=>frames.push(Array.from(page.rows,row=>[row.key,row.text]))}});
+  const row=(key,text=key)=>({key,text,role:['input','steer'].includes(key)?'user':'assistant',turnId:'turn'});
+  const page=(version,rows)=>({...liveRecent(version,rows),before:'older-window',hasMore:true,
+   range:{start:'input',end:'answer'}});
+  const [input,steer,commentary,answer]=['input','steer','commentary','answer'].map(key=>row(key));
+  const current=row('commentary','Current progress');
+  sync.mergeRecent(page('saved',[input,commentary,steer,answer]));
+  let finish;
+  sync.read=async action=>{
+   assert.equal(action,mode);
+   return new Promise(resolve=>{finish=resolve;});
+  };
+  let pending;
+  if(mode==='range'){
+   sync.keepRange({start:'input',end:'answer'});
+   sync.refreshHistory();
+  }else pending=sync.readOlder('older-window',20);
+  sync.mergeRecent(page('native',[input,steer,current,answer]));
+  assert.deepEqual(frames.at(-1),[['input','input'],['steer','steer'],['commentary','Current progress'],['answer','answer']]);
+  finish(page('old-history',[row('earlier'),input,row('before-both'),commentary,row('between-crossed-anchors'),
+   steer,row('backfilled'),answer]));
+  await (pending||new Promise(setImmediate));
+  assert.deepEqual(frames.at(-1),[['earlier','earlier'],['input','input'],['before-both','before-both'],['steer','steer'],
+   ['commentary','Current progress'],['between-crossed-anchors','between-crossed-anchors'],
+   ['backfilled','backfilled'],['answer','answer']]);
+  assert.equal(sync.version,'native');
+
+  sync.accept({rows:[row('unanchored')],before:'other-window'},{history:true,range:true});
+  assert.deepEqual(frames.at(-1),frames.at(-2),'a disjoint range has no insertion anchor');
+  sync.dispose();
+ });
+});
+
+test('a single recent anchor keeps delayed history on its original side',()=>{
+ const {ChatTimelineSync}=syncProjection(),abort=new AbortController(),frames=[];
+ const sync=new ChatTimelineSync({target:{},host:{abort,active:()=>true,following:true,
+  renderSync:page=>frames.push(Array.from(page.rows,row=>row.key))}});
+ const row=key=>({key,role:'assistant',turnId:key});
+ sync.mergeRecent(liveRecent('opening',[row('first'),row('second'),row('current')]));
+ sync.mergeRecent(liveRecent('current',[row('current')]));
+ sync.accept({rows:[row('current'),row('second'),row('first'),row('new')]},{history:true,range:true});
+ assert.deepEqual(frames.at(-1),['first','second','current','new']);
+ sync.dispose();
+});
+
+test('a canonical steering key replaces its saved input and anchors a delayed range',async()=>{
+ const {ChatTimelineSync}=syncProjection(),abort=new AbortController(),frames=[];
+ const sync=new ChatTimelineSync({target:{},host:{abort,active:()=>true,following:false,
+  renderSync:page=>frames.push(Array.from(page.rows,row=>[row.key,row.text]))}});
+ const saved={key:'saved-input',turnId:'turn',requestId:'request',role:'user',kind:'userMessage',text:'Saved'},
+  steering={...saved,key:'native-steering',kind:'steeringUserMessage',text:'Native'};
+ const recent=(version,row)=>({...liveRecent(version,[row]),hasMore:true,before:row.key,
+  range:{start:row.key,end:row.key}});
+ sync.mergeRecent(recent('saved',saved));
+ sync.keepRange({start:saved.key,end:saved.key});
+ let finish;
+ sync.read=async (mode,params)=>{
+  assert.equal(mode,'range');
+  assert.equal(params.start,saved.key,'the pending request keeps the original cursor');
+  return new Promise(resolve=>{finish=resolve;});
+ };
+ sync.refreshHistory();
+ sync.mergeRecent(recent('native',steering));
+ assert.equal(sync.deferred,null,'a new key for the same explicit submission overlaps the current window');
+ assert.deepEqual(frames.at(-1),[['native-steering','Native']]);
+ assert.equal(sync.recentRange.start,steering.key,'the current window keeps the native cursor');
+ sync.mergeRecent(liveRecent('next',[{key:'latest',role:'assistant',turnId:'next',text:'Latest'}]));
+ finish({rows:[{key:'older',role:'assistant',turnId:'other',text:'Earlier'},saved],deleted:[steering.key]});
+ await new Promise(setImmediate);
+ assert.deepEqual(frames.at(-1),[['older','Earlier'],['native-steering','Native'],['latest','Latest']]);
+ assert.equal(sync.version,'next');
+ sync.dispose();
+});
+
+test('history keeps an unobserved deletion even when a related user row is present',()=>{
+ const {ChatTimelineSync}=syncProjection(),abort=new AbortController();
+ const sync=new ChatTimelineSync({target:{},host:{abort,active:()=>true,following:true,renderSync(){}}});
+ const native={key:'native-steering',turnId:'turn',requestId:'request',role:'user',kind:'steeringUserMessage'},
+  retained={key:'retained',role:'assistant',turnId:'earlier'},
+  replacement={...native,key:'replaced-input',kind:'userMessage'};
+ sync.mergeRecent(liveRecent('native',[retained,native]));
+ sync.mergeRecent(liveRecent('later',[{key:'latest',role:'assistant',turnId:'next'}]));
+ sync.accept({rows:[retained,replacement],deleted:[native.key]},{history:true,range:true});
+ assert.deepEqual(Array.from(sync.rows,row=>row.key),['retained','replaced-input','latest']);
+ sync.dispose();
+});
+
+test('steering aliases require unique user matches with the same request and turn',()=>{
+ const {ChatTimelineSync}=syncProjection();
+ const user={key:'user',kind:'userMessage',role:'user',turnId:'turn',requestId:'req'};
+ const steering={...user,key:'steer',kind:'steeringUserMessage'};
+ for(const [previous,incoming] of [
+  [[user],[{...user,key:'same-kind'}]],
+  [[user],[{...steering,requestId:undefined}]],
+  [[user],[{...steering,requestId:'other'}]],
+  [[user],[{...steering,turnId:'other'}]],
+  [[user],[{...steering,role:'assistant'}]],
+  [[user,{...user,key:'second-user'}],[steering]],
+  [[user],[steering,{...steering,key:'second-steering'}]],
+ ]){
+  const sync=new ChatTimelineSync({target:{},host:{abort:new AbortController(),active:()=>true,following:true,renderSync(){}}});
+  sync.mergeRecent(liveRecent('previous',previous));
+  sync.mergeRecent(liveRecent('current',incoming));
+  assert.deepEqual(Array.from(sync.rows,row=>row.key),[...previous,...incoming].map(row=>row.key));
+  sync.dispose();
+ }
 });
 
 test('a range reset cannot remove the newer interval registered with the same anchor',async()=>{
@@ -584,6 +704,42 @@ test('closing or disposing a process aborts the request without clearing a new l
  reads[1].resolve({rows:[{key:'obsolete'}]});
  await new Promise(setImmediate);
  assert.equal(group.loading,null);assert.equal(group.rows.length,0);
+});
+
+test('only a recent process replacement preserves expansion on a finished turn',async t=>{
+ for(const [name,open,history] of [
+  ['expanded replacement',true,false],['closed replacement',false,false],['historical deletion',true,true],
+ ])await t.test(name,async()=>{
+  const {ChatTimelineSync}=syncProjection(),abort=new AbortController(),frames=[],reads=[];
+  const sync=new ChatTimelineSync({target:{},host:{abort,active:()=>true,following:true,
+   renderSync:page=>frames.push(Array.from(page.rows,row=>row.key))}});
+  const turnId='completed',oldKey='bounded-process',newKey='full-process';
+  const answer={key:'answer',turnId,role:'assistant',phase:'final_answer'};
+  const page=(version,key)=>{
+   const marker={key,turnId,role:'activity',kind:'processPage',processCursor:key,version};
+   return {...liveRecent(version,[marker,answer]),turns:[{id:turnId,status:'completed',processes:[marker]}]};
+  };
+  sync.mergeRecent(page('bounded',oldKey));
+  const old=sync.processes.get(oldKey);
+  old.loadedVersion=old.version;
+  if(open)sync.disclosure(turnId,true);
+  sync.read=async (mode,params)=>{
+   assert.equal(mode,'process');reads.push(params.key);
+   return {rows:[{key:'recovered-step',turnId,role:'activity'}]};
+  };
+  const replacement={...page('full',newKey),deleted:[oldKey]};
+  if(history){
+   sync.mergeRecent(liveRecent('next',[{key:'next',turnId:'next',role:'user'}]));
+   sync.accept(replacement,{history:true});
+  }else sync.mergeRecent(replacement);
+  await new Promise(setImmediate);
+  assert.equal(sync.processes.has(oldKey),false);
+  const remainsOpen=open&&!history;
+  assert.equal(!!sync.processes.get(newKey).open,remainsOpen);
+  assert.deepEqual(reads,remainsOpen?[newKey]:[]);
+  assert.equal(frames.at(-1).includes('recovered-step'),remainsOpen);
+  sync.dispose();
+ });
 });
 
 test('native range order updates older rows without crossing the current turn',()=>{

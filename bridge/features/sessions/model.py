@@ -14,7 +14,7 @@ from bridge.features.sessions.activity import (automation_result, command_info, 
                                                native_activity, readable, records, visible_items)
 from bridge.features.sessions.tool_images import inspect_tool_images, label_computer_use
 from bridge.features.sessions.store import (items_array, native_diff_file_changes, native_file_changes,
-                                           native_patch_counts, native_turn_file_changes)
+                                           native_patch_counts, native_turn_file_changes, request_id)
 
 
 
@@ -81,11 +81,6 @@ def text_content(content):
                  and x.get("type") in ("text", "input_text", "output_text", "inputText")]
         return join_text([part if isinstance(part, str) else str(part) for part in parts])
     return ""
-
-
-def request_id(item):
-    """Return the bridge submission id attached to a desktop user message."""
-    return item.get("clientId") or item.get("clientUserMessageId") or item.get("client_id")
 
 
 def _desktop_wrapper_bounds(text):
@@ -594,6 +589,84 @@ def prepend_saved_process(live_turns, saved_turns):
         turn['messages'] = prefix + messages
         if saved.get('itemsComplete', True):
             turn.pop('itemsComplete', None)
+
+
+def merge_saved_turn_messages(messages, saved_turn, *, include_answer):
+    """공통 네이티브 항목 사이에서 위치가 확인된 저장 메시지만 복구한다."""
+    saved = saved_turn['messages']
+    opener_id = f"opening-{saved_turn['id']}"
+    user_kinds = ('userMessage', 'steeringUserMessage')
+    ids, requests = {}, {}
+    for position, row in enumerate(messages):
+        if identifier := row.get('id'):
+            ids[identifier] = None if identifier in ids else position
+        if request := row.get('requestId'):
+            requests[request] = None if request in requests else position
+
+    opening = next((row for row in saved if row.get('kind') in user_kinds and row.get('_firstUser')
+                    and not row.get('_syntheticId') and row.get('id')), None)
+    placeholder = ids.get(opener_id)
+    anchors = []
+    for row in saved:
+        identifier, request = row.get('id'), row.get('requestId')
+        position = ids.get(identifier)
+        if position is None and request:
+            position = requests.get(request)
+        if position is None and placeholder is not None and row is opening:
+            position = placeholder
+        anchors.append(position)
+    common = [position for position in anchors if position is not None]
+    if any(a >= b for a, b in zip(common, common[1:])):
+        # 원본끼리 순서가 다르면 살아 있는 화면의 순서를 우선한다.
+        return messages
+
+    inserts, pending = {}, []
+    replacement, previous, unresolved = None, -1, False
+    for row, position in zip(saved, anchors):
+        identifier, request = row.get('id'), row.get('requestId')
+        if position is not None:
+            # 양쪽 기준점 사이에 실시간 전용 행이 있으면 서로의 순서를 알 수 없다.
+            if pending:
+                if position == previous + 1:
+                    inserts[position] = pending
+                else:
+                    unresolved = True
+            previous, pending = position, []
+            if position == placeholder and row is opening and identifier not in ids and request not in requests:
+                replacement = row
+            continue
+        if (not identifier or row.get('_syntheticId') or identifier in ids or request in requests
+                or not (row.get('kind') in user_kinds or include_answer and row['role'] == 'assistant'
+                        and row.get('phase') != 'commentary')):
+            continue
+        pending.append(row)
+    if pending:
+        tail_is_final = (previous >= 0 and not unresolved and len(pending) == 1
+                         and pending[0].get('phase') == 'final_answer')
+        if len(messages) == previous + 1 or tail_is_final:
+            inserts[len(messages)] = pending
+    if not inserts and replacement is None:
+        return messages
+    merged = []
+    emitted, submissions = set(ids), set(requests)
+    if replacement is not None:
+        emitted.add(replacement['id'])
+        if replacement.get('requestId'):
+            submissions.add(replacement['requestId'])
+    for position in range(len(messages) + 1):
+        for recovered in inserts.get(position, ()):
+            identifier, request = recovered['id'], recovered.get('requestId')
+            if identifier not in emitted and request not in submissions:
+                merged.append(recovered)
+                emitted.add(identifier)
+                if request:
+                    submissions.add(request)
+        if position < len(messages):
+            merged.append(replacement if replacement is not None and position == placeholder else messages[position])
+    if any(row is opening for row in merged):
+        # 원래 질문이 빠졌던 스냅샷에서는 첫 추가 입력이 첫 질문으로 표시될 수 있다.
+        return [{**row, '_firstUser': False} if row is not opening and row.get('_firstUser') else row for row in merged]
+    return merged
 
 
 def default_chat_title(state):

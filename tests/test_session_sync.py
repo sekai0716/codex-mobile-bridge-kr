@@ -15,6 +15,7 @@ from bridge.app.service import Bridge
 from bridge.clients.codex.ipc import IPCError
 from bridge.clients.manager import DesktopSessions
 from bridge.features.sessions import sync
+from bridge.features.sessions.model import merge_saved_turn_messages
 from bridge.features.sessions.store import _live_rollout_activity
 from bridge.features.sessions.timeline import Timeline
 from relay.protocol import validate
@@ -79,8 +80,68 @@ class DesktopSnapshotEvidenceTests(unittest.TestCase):
         raw += b'\n' + record('item_completed', thread_id='thread', turn_id='new', item=message)
         self.assertEqual(_live_rollout_activity(raw, 'thread')['new'], {'started': True, 'message': 'answer'})
 
+    def test_later_reply_does_not_hide_missing_saved_user_message(self):
+        def record(kind, **fields):
+            return json.dumps({'type': 'event_msg', 'payload': {
+                'type': kind, 'thread_id': 'thread', 'turn_id': 'turn', **fields}}).encode()
+
+        raw = b'\n'.join([
+            record('task_started'),
+            record('item_completed', item={'type': 'UserMessage', 'id': 'first-user'}),
+            record('item_completed', item={'type': 'SteeringUserMessage', 'id': 'steering'}),
+            record('item_completed', item={'type': 'AgentMessage', 'id': 'final'}),
+            record('task_complete'),
+        ])
+        native = {'turnId': 'turn', 'status': 'completed', 'items': [
+            {'type': 'userMessage', 'id': 'first-user'}, {'type': 'agentMessage', 'id': 'final'},
+        ]}
+
+        def behind(turn):
+            return Bridge._desktop_snapshot_behind({'turns': [turn]}, _live_rollout_activity(raw, 'thread'))
+
+        self.assertEqual(behind(native), ('message', 'turn', 'steering'))
+        self.assertIsNone(behind({**native, '_itemsComplete': False}))
+        self.assertIsNone(behind({**native, 'items': [native['items'][0],
+            {'type': 'steeringUserMessage', 'id': 'steering'}, native['items'][1]]}))
+
+        request = str(uuid.uuid4())
+        raw = b'\n'.join([record('task_started'), record('item_completed', item={
+            'type': 'UserMessage', 'id': 'saved-id', 'clientId': request,
+        })])
+        self.assertIsNone(behind({'turnId': 'turn', 'status': 'inProgress', 'items': [
+            {'type': 'userMessage', 'id': 'native-id', 'clientId': request}]}))
+
 
 class TimelineSyncTests(unittest.TestCase):
+    def test_cached_range_keeps_the_user_request_identity_without_resending_body(self):
+        turn = example_turns()[0]
+        turn['messages'][0]['requestId'] = 'submitted-once'
+        timeline = projection([turn])
+        recent = sync.read(timeline, 'recent')
+        question = recent['index'][0]
+        warm = sync.read(timeline, 'range', start=question['key'], end=question['key'],
+                         known={question['key']: question['version']})
+        self.assertEqual(warm['rows'], [])
+        self.assertEqual(warm['unchanged'], [question['key']])
+        self.assertEqual(warm['index'][0]['requestId'], 'submitted-once')
+
+    def test_saved_final_follows_native_only_progress(self):
+        question = {'id': 'question', 'role': 'user', 'kind': 'userMessage'}
+        progress = {'id': 'progress', 'role': 'assistant', 'kind': 'agentMessage', 'phase': 'commentary'}
+        final = {'id': 'final', 'role': 'assistant', 'kind': 'agentMessage', 'phase': 'final_answer'}
+        saved = {'id': 'turn', 'messages': [question, final]}
+        self.assertEqual(merge_saved_turn_messages([question, progress], saved, include_answer=True),
+                         [question, progress, final])
+
+    def test_restored_opener_is_the_only_original_user_message(self):
+        question = {'id': 'question', 'role': 'user', 'kind': 'userMessage', '_firstUser': True}
+        steering = {'id': 'steering', 'role': 'user', 'kind': 'steeringUserMessage', '_firstUser': True}
+        saved = {'id': 'turn', 'messages': [question, {**steering, '_firstUser': False}]}
+        merged = merge_saved_turn_messages([steering], saved, include_answer=False)
+        timeline = projection([{'id': 'turn', 'messages': merged}])
+        self.assertEqual([row['originalQuestion'] for row in sync.read(timeline, 'recent')['rows']], [True, False])
+        self.assertTrue(steering['_firstUser'], 'the live message metadata must not be mutated')
+
     def test_file_edit_body_uses_selected_file_and_its_current_version(self):
         turn = example_turns()[0]
         patch = '@@ -1 +1 @@\n-before\n+after\n'
@@ -679,6 +740,129 @@ class CodexProviderSyncTests(unittest.TestCase):
                 resume.set()
             self.assertTrue(historical.result(5)['range']['complete'])
 
+    def test_recent_keeps_recovered_process_cursor_when_the_rollout_grows(self):
+        thread = test_bridge.THREAD
+        question = {'id': 'question', 'type': 'userMessage', 'content': [{'type': 'text', 'text': 'Question'}]}
+        tools = [{'id': f'tool-{i}', 'type': 'commandExecution', 'command': f'check item {i}', 'status': 'completed'}
+                 for i in range(75)]
+        turn = {'turnId': 'active', 'status': 'inProgress'}
+        prior = raw_example()[0]
+        self.fixture.state.update(turns=[prior, {**turn, 'itemsPagination': {'hasLoadedOldest': False}, 'items': tools[-15:]}],
+                                  turnsPagination={'hasLoadedOldest': True}, threadRuntimeStatus={'type': 'active'})
+        session = self.bridge.session(thread)
+        self.assertTrue(session.connected)
+        owner, epoch = session.owner, session.connection_epoch
+        revision = [1, 2, 100, 100, 100]
+
+        def saved(sid, *, turn_limit, item_limit):
+            items = [question, *tools]
+            complete = item_limit >= len(items)
+            return {'id': sid, '_historyRevision': revision, 'historyReadSource': 'native-index',
+                    'turnsPagination': {'hasLoadedOldest': item_limit >= len(items) + len(prior['items'])},
+                    'turns': [{**turn, 'itemsPagination': {'hasLoadedOldest': complete}, 'items': items[-item_limit:]}]}
+
+        def read(mode, **options):
+            return self.bridge.timeline_read(thread, 'sync', sync_mode=mode, **options)
+
+        def process_key(page):
+            process, = [row['key'] for row in page['index'] if row['kind'] == 'processPage' and row['turnId'] == 'active']
+            return process
+
+        with (patch.object(self.bridge, '_check_desktop_snapshot'),
+              patch.object(self.bridge.store, 'history_revision', side_effect=lambda _: revision),
+              patch.object(self.bridge.store, 'history_status', side_effect=lambda *a, **k: {'revision': revision}),
+              patch.object(self.bridge.store, 'history', side_effect=saved) as history,
+              patch.object(self.bridge.store, 'live_rollout_activity', return_value={}),
+              patch.object(self.bridge, '_call', side_effect=AssertionError('process expansion issued a native write'))):
+            original = process_key(read('recent'))
+            history.assert_called_once_with(thread, turn_limit=2, item_limit=40)
+            with self.assertRaises(sync.SyncCursorChanged):
+                read('process', key=original, after='latest')
+            history.reset_mock()
+            with self.assertRaises(sync.SyncCursorChanged):
+                read('process', key=original, after='latest')
+            history.assert_not_called()
+
+            for size, appended in ((120, 1), (140, 1), (145, 22)):
+                previous_count = 1 + len(tools)
+                tools.extend({'id': f'tool-{i}', 'type': 'commandExecution', 'command': f'check item {i}', 'status': 'completed'}
+                             for i in range(len(tools), len(tools) + appended))
+                with session.condition:
+                    session.state = {**session.state, 'turns': [prior, {**turn,
+                        'itemsPagination': {'hasLoadedOldest': False}, 'items': tools[-15:]}]}
+                    session.revision += 1
+                    session.changed(watch=True)
+                history.reset_mock()
+                revision = [1, 2, size, size, size]
+                latest = read('recent')
+                key = process_key(latest)
+                self.assertNotEqual(key, original)
+                self.assertIn(original, latest['deleted'])
+                self.assertIn('Question', [row['text'] for row in latest['rows']])
+                page = read('process', key=key, after='latest')
+                commands = [row['text'] for row in page['rows']]
+                while page['previous']:
+                    page = read('process', key=key, before=page['previous'])
+                    commands[0:0] = [row['text'] for row in page['rows']]
+                self.assertEqual(commands, [row['command'] for row in tools])
+                widths = [call.kwargs['item_limit'] for call in history.call_args_list]
+                self.assertEqual(widths, [previous_count + 20, 1 + len(tools)] if appended > 20 else [previous_count + 20])
+            self.assertEqual((session.owner, session.connection_epoch), (owner, epoch))
+
+            full = {**turn, 'items': [question, *tools]}
+            self._receive_fixture_snapshot(session, full)
+            revision = [1, 2, 150, 150, 150]
+            history.reset_mock()
+            self.assertIn(original, read('recent')['deleted'])
+            history.assert_not_called()
+
+            next_turn = {'turnId': 'next', 'status': 'inProgress', 'itemsPagination': {'hasLoadedOldest': False},
+                         'items': [{'id': 'next-tool', 'type': 'commandExecution', 'command': 'next'}]}
+            with session.condition:
+                session.state = {**session.state, 'turns': [full, next_turn]}
+                session.changed(watch=True)
+            revision = [1, 2, 155, 155, 155]
+            self.assertIn(original, read('recent')['deleted'])
+            history.assert_called_once_with(thread, turn_limit=2, item_limit=40)
+
+            with session.condition:
+                session.connection_epoch += 1
+                session.state = {**session.state, 'turns': self.fixture.state['turns']}
+                session.changed(watch=True)
+            revision = [1, 2, 160, 160, 160]
+            latest = read('recent')
+            self.assertEqual(process_key(latest), original)
+            self.assertNotIn(original, latest['deleted'])
+            self.assertEqual(history.call_args.kwargs['item_limit'], 40)
+
+            # An already hydrated range may replace the shared history window between recent and process.
+            session.set_history(saved(thread, turn_limit=22, item_limit=140))
+            history.reset_mock()
+            with self.assertRaises(sync.SyncCursorChanged):
+                read('process', key=original, after='latest')
+            history.assert_not_called()
+            revision = [1, 2, 180, 180, 180]
+            latest = read('recent')
+            self.assertNotEqual(process_key(latest), original)
+            self.assertIn(original, latest['deleted'])
+            history.assert_called_once_with(thread, turn_limit=2, item_limit=1 + len(tools) + 20)
+
+    def test_process_replacement_requires_every_old_activity_in_order(self):
+        turn = {'id': 'turn', 'messages': []}
+        one = {'id': 'first', 'kind': 'commandExecution', 'role': 'activity', 'text': 'first command'}
+        two = {'id': 'second', 'kind': 'commandExecution', 'role': 'activity', 'text': 'second command'}
+        original = {'id': 'original', 'kind': 'userMessage', 'role': 'user', 'text': 'Initial input'}
+        steering = {'id': 'steering', 'kind': 'steeringUserMessage', 'role': 'user', 'text': 'Follow-up input'}
+        before = projection([{**turn, 'messages': [one, two]}])
+        cursor, = before.process_groups
+        children = tuple(row['key'] for row in before.process_groups[cursor])
+        after = projection([{**turn, 'messages': [original, one, steering, two]}])
+        self.assertEqual(Bridge._replacement_process_groups(after, cursor, 'turn', children), tuple(after.process_groups))
+        self.assertFalse(Bridge._replacement_process_groups(after, cursor, 'another-turn', children))
+        self.assertFalse(Bridge._replacement_process_groups(after, cursor, 'turn', children[::-1]))
+        missing = projection([{**turn, 'messages': [original, one, steering]}])
+        self.assertFalse(Bridge._replacement_process_groups(missing, cursor, 'turn', children))
+
     def test_recent_page_keeps_pending_questions_from_earlier_turns(self):
         thread = test_bridge.THREAD
         question = {'type': 'agentMessage', 'id': 'question', 'text': '', 'questions': [
@@ -1062,6 +1246,132 @@ class CodexProviderSyncTests(unittest.TestCase):
                 self.assertTrue(read('watch', ifVersion=latest['sourceVersion'])['notModified'])
                 self.assertEqual(self.bridge.submissions, {})
                 self.opened_desktop.assert_not_called()
+
+    def _receive_fixture_snapshot(self, session, turn):
+        self.bridge._event({'method': 'thread-stream-state-changed', 'sourceClientId': session.owner, 'version': 11,
+            'params': {'hostId': self.bridge.native_host, 'conversationId': session.id,
+                       'change': {'type': 'snapshot', 'revision': session.revision + 1,
+                                  'conversationState': {**session.state, 'turns': [turn],
+                                      'turnsPagination': {'hasLoadedOldest': True},
+                                      'threadRuntimeStatus': {'type': 'active'}}}}})
+
+    def test_recent_preserves_message_order_until_native_snapshot_catches_up(self):
+        thread = test_bridge.THREAD
+        session = self.bridge.session(thread)
+        self.assertTrue(session.connected)
+        owner, epoch = session.owner, session.connection_epoch
+
+        def read():
+            return self.bridge.timeline_read(thread, 'sync', sync_mode='recent')
+
+        for number, status in enumerate(('inProgress', 'completed'), 1):
+            with self.subTest(status=status):
+                turn_id = f'turn-{number}'
+                request_id = str(uuid.uuid4())
+                first = {'id': 'first-user', 'type': 'userMessage',
+                         'content': [{'type': 'text', 'text': 'Initial request'}]}
+                native_before = {'id': 'native-command', 'type': 'commandExecution',
+                                 'status': 'completed', 'command': 'pwd'}
+                before = {'id': 'first-update', 'type': 'agentMessage', 'phase': 'commentary',
+                          'text': 'First progress update'}
+                steering = {'id': 'steering', 'type': 'steeringUserMessage', 'status': 'accepted',
+                            'clientId': request_id, 'input': [{'type': 'text', 'text': 'Follow-up input'}]}
+                after = {'id': 'second-update', 'type': 'agentMessage', 'phase': 'commentary',
+                         'text': 'Second progress update'}
+                native_after = {'id': 'native-tool', 'type': 'mcpToolCall', 'status': 'completed',
+                                'server': 'host', 'tool': 'check'}
+                final = [{'id': 'final', 'type': 'agentMessage', 'phase': 'final_answer',
+                          'text': 'Final answer'}] if status == 'completed' else []
+                turn = {'turnId': turn_id, 'status': status}
+                self._receive_fixture_snapshot(session, {**turn,
+                    'items': [first, native_before, before, after, native_after, *final]})
+                stale = session.state
+                revision = [1, 2, 100 * number, 100 * number, 100 * number]
+                saved = {'id': thread, '_historyRevision': revision,
+                         'turns': [{**turn, 'items': [first, before, steering, after, *final]}]}
+                activity = {turn_id: {'started': True, 'message': steering['id'],
+                                      'userMessages': {first['id']: None, steering['id']: request_id}}}
+                if final:
+                    activity[turn_id].update(message=final[0]['id'], status='completed')
+                with (patch.object(self.bridge.store, 'live_rollout_activity', return_value=activity),
+                      patch.object(self.bridge.store, 'history', return_value=saved),
+                      patch.object(self.bridge.store, 'history_status', return_value={'revision': revision}),
+                      patch.object(self.bridge.store, 'history_revision', return_value=revision),
+                      patch.object(self.bridge, '_request_desktop_snapshot', return_value=False),
+                      patch.object(self.bridge, '_call', side_effect=AssertionError('recent read issued a native write'))):
+                    recovered = read()
+                    primary = [row for row in recovered['rows'] if sync.primary(row)]
+                    self.assertEqual([row['text'] for row in primary], [first['content'][0]['text'],
+                                     'Follow-up input', *[row['text'] for row in final]])
+                    self.assertEqual(primary[1]['requestId'], request_id)
+                    self.assertFalse(primary[1]['originalQuestion'])
+                    self.assertIs(session.state, stale)
+                    self.assertEqual((session.owner, session.connection_epoch), (owner, epoch))
+                    order = [(row['key'], row['kind'], row['text']) for row in session.sync_timeline.rows]
+                    self.assertEqual([(kind, body) for _, kind, body in order[1:6]], [
+                        ('commandExecution', ''), ('agentMessage', 'First progress update'),
+                        ('steeringUserMessage', 'Follow-up input'), ('agentMessage', 'Second progress update'),
+                        ('mcpToolCall', ''),
+                    ])
+
+                    self._receive_fixture_snapshot(session, {**turn,
+                        'items': [first, native_before, before, steering, after, native_after, *final]})
+                    confirmed = read()
+                    self.assertEqual([(row['key'], row['kind'], row['text']) for row in session.sync_timeline.rows], order)
+                    self.assertEqual([row['key'] for row in confirmed['index']],
+                                     [row['key'] for row in recovered['index']])
+
+    def test_recent_waits_for_native_order_before_acknowledging_ambiguous_saved_input(self):
+        thread = test_bridge.THREAD
+        session = self.bridge.session(thread)
+        self.assertTrue(session.connected)
+
+        def read(mode='recent', **options):
+            return self.bridge.timeline_read(thread, 'sync', sync_mode=mode, **options)
+
+        def steering(identifier):
+            return {'id': identifier, 'type': 'steeringUserMessage', 'status': 'accepted',
+                    'input': [{'type': 'text', 'text': identifier}]}
+
+        original = {'id': 'initial', 'type': 'userMessage',
+                    'content': [{'type': 'text', 'text': 'Initial request'}]}
+        before, between, native_only, after = [
+            {'id': identifier, 'type': 'agentMessage', 'phase': 'commentary', 'text': identifier}
+            for identifier in ('before', 'between', 'native-only', 'after')
+        ]
+        clear = steering('clearly ordered steering')
+        ambiguous = steering('steering with unknown position')
+        for number, status in enumerate(('inProgress', 'completed'), 1):
+            with self.subTest(status=status):
+                turn_id = f'turn-{number}'
+                turn = {'turnId': turn_id, 'status': status}
+                final = [{'id': 'final', 'type': 'agentMessage', 'phase': 'final_answer',
+                          'text': 'Final answer'}] if status == 'completed' else []
+                self._receive_fixture_snapshot(session, {**turn,
+                    'items': [original, before, between, native_only, after, *final]})
+                revision = [1, 2, 100 * number, 100 * number, 100 * number]
+                saved = {'id': thread, '_historyRevision': revision,
+                         'turns': [{**turn, 'items': [original, before, clear, between, ambiguous, after, *final]}]}
+                activity = {turn_id: {'started': True, 'message': final[0]['id'] if final else after['id'],
+                                      'userMessages': {row['id']: None for row in (original, clear, ambiguous)}}}
+                with (patch.object(self.bridge.store, 'live_rollout_activity', return_value=activity),
+                      patch.object(self.bridge.store, 'history', return_value=saved),
+                      patch.object(self.bridge.store, 'history_status', return_value={'revision': revision}),
+                      patch.object(self.bridge.store, 'history_revision', return_value=revision),
+                      patch.object(self.bridge, '_request_desktop_snapshot', return_value=False),
+                      patch.object(self.bridge, '_call', side_effect=AssertionError('recent read issued a native write'))):
+                    provisional = read()
+                    expected = ['Initial request', before['text'], clear['id'], between['text']]
+                    remaining = [native_only['text'], after['text'], *[row['text'] for row in final]]
+                    self.assertEqual([row['text'] for row in session.sync_timeline.rows], expected + remaining)
+                    self.assertFalse(read('watch', ifVersion=provisional['sourceVersion'])['notModified'])
+
+                    self._receive_fixture_snapshot(session, {**turn,
+                        'items': [original, before, clear, between, ambiguous, native_only, after, *final]})
+                    confirmed = read()
+                    self.assertEqual([row['text'] for row in session.sync_timeline.rows],
+                                     expected + [ambiguous['id']] + remaining)
+                    self.assertTrue(read('watch', ifVersion=confirmed['sourceVersion'])['notModified'])
 
     def test_overlapping_recent_and_older_reads_keep_their_rows_and_revision(self):
         from bridge.app.service import LiveSession

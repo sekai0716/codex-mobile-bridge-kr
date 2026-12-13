@@ -10,7 +10,7 @@ from contextlib import contextmanager
 from functools import wraps
 from bridge.features.sessions.offline_delivery import (
     DeliveryBlocked, admit as admit_delivery, fingerprint as delivery_fingerprint, proof as delivery_proof,
-    require_intent, waiting_for_turn,
+    delivery_turn_id, outbox_waiting, require_intent,
 )
 from bridge.features.sessions.message_management import snapshot as management_snapshot, mutate as management_mutate, queue_version
 from bridge.features.sessions import history_search
@@ -1188,9 +1188,9 @@ class WslEntry(WslFeatures):
                 current = ''
         else:
             current = self._management_identity(session.id, refresh=not fresh)
-        ready = ready and not any(key.startswith(session.id + ':send:') and waiting_for_turn(
-                                      {**(row.get('entry') or {}), **row['result']}, state.get('turns') or [], current)
-                                  for key, row in self.receipts.items())
+        entries = ((key.rsplit(':', 1)[1], {**(row.get('entry') or {}), **row['result']})
+                   for key, row in self.receipts.items() if key.startswith(session.id + ':send:'))
+        ready = ready and not outbox_waiting(entries, state.get('turns') or [], current)
         return current, not archived and ready, archived
 
     @_entry_write
@@ -1329,7 +1329,7 @@ class WslEntry(WslFeatures):
                 session = self.session(identifier, attach=False)
                 with session.condition:
                     observed = session.state.get('turns') or []
-                    value['deliveryBeforeTurn'] = observed[-1].get('id') if observed else None
+                    value['deliveryBeforeTurn'] = delivery_turn_id(observed[-1]) if observed else None
             result = self._mutation(identifier, key, value, dispatch)
             self.session(identifier, background=True)
             return result

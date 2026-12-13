@@ -24,17 +24,27 @@ function archive() {
 }
 function device(native, cold = false) {
   const win = new EventTarget(), document = new EventTarget(), navigator = {onLine:false};
+  const timers = new Map();
+  let nextTimer = 0;
   win.OfflineChatReader = {cold, enabled:cold, composer:native};
   if (!cold) win.CodexBridgeNativeOffline = {request:fields => native(fields.type, fields)};
   const context = {window:win, document, navigator, CustomEvent, URLSearchParams,
-    crypto:require('node:crypto').webcrypto, setTimeout:() => 0, clearTimeout() {},
+    crypto:require('node:crypto').webcrypto,
+    setTimeout:(fn, delay) => { timers.set(++nextTimer, {fn, delay}); return nextTimer; },
+    clearTimeout:id => timers.delete(id),
     ClientIdentity:{path:(p, a, sid, params) => '/api/desktop-sessions/' + p + '/' + a + '?' + new URLSearchParams({...params, sessionId:sid})}};
   vm.runInNewContext(source, context);
-  return {store:win.BridgeOfflineComposer, navigator};
+  const tick=async delay=>{
+    assert.deepEqual([...timers.values()].map(timer=>timer.delay),[delay]);
+    const [[id,{fn}]]=[...timers]; timers.delete(id); fn();
+    await new Promise(setImmediate);
+  };
+  return {store:win.BridgeOfflineComposer, navigator, win, timers, tick};
 }
 function gateway() {
-  const tracker = {posts:[], reads:[], receipts:new Map(), account:meta.account, ready:true, auth};
-  tracker.request = async (url, data) => {
+  const tracker = {posts:[], reads:[], requests:[], receipts:new Map(), account:meta.account, ready:true, auth};
+  tracker.request = async (url, data, _signal, _current, onlineOnly, options) => {
+    tracker.requests.push({url, onlineOnly, confirmSend:options?.confirmSend});
     if (url === '/api/auth') return tracker.auth;
     const parsed = new URL(url, 'http://gateway'), id = parsed.searchParams.get('id');
     assert.equal(parsed.searchParams.get('gatewayId'), auth.sessionSync.gatewayId);
@@ -89,25 +99,82 @@ test('hot and cold archives preserve queued A and independent draft B, across a 
   assert.equal(finished.outbox.length,0);
   assert.equal(finished.draft.text,'B');
 });
-test('lost or missing receipt survives a restart and only GETs the original ID', async () => {
+test('a send confirmation timeout survives a restart and only GETs the original ID', async () => {
   const native = archive(), api = gateway(), a = device(native);
   a.store.bind(auth,api.request); await a.store.observe(route,meta);
   await a.store.enqueue(route,body('A'));
   await a.store.enqueue(route,body('later'));
-  api.send = () => { throw Error('socket closed'); };
+  api.send = () => { throw Object.assign(Error('Confirmation timed out'),{code:'send_unconfirmed'}); };
   a.navigator.onLine = true; await a.store.flush();
   const id = api.posts[0].id;
   assert.equal((await a.store.get(route)).outbox[0].state,'checking');
+  assert.deepEqual(api.requests.map(({onlineOnly,confirmSend})=>[onlineOnly,confirmSend]),[[true,false],[true,false],[true,true]]);
   await assert.rejects(a.store.edit(route,id,'duplicate'));
   await assert.rejects(a.store.remove(route,id));
   const b = device(native); b.store.bind(auth,api.request); b.navigator.onLine = true;
   await b.store.flush();
   assert.deepEqual(api.posts.map(row => row.text),['A']);
   assert.equal(api.reads.at(-1),id);
+  assert.equal(api.requests.filter(row=>row.confirmSend).length,1,'unconfirmed IDs are verified with GET only');
   api.receipts.set(id,'accepted'); api.send = null;
   await b.store.flush();
   assert.deepEqual(api.posts.map(row => row.text),['A','later']);
   assert.equal((await b.store.get(route)).outbox.length,0);
+});
+
+test('native pending discovery retries twice, then a focus event resumes delivery',async()=>{
+  const records=archive(),api=gateway();
+  let discoveryReads=0,blocked=true;
+  const a=device(async (type, fields)=>{
+    if(type==='composerPending'){
+      discoveryReads++;
+      if(blocked)throw Error('Native archive request timed out');
+    }
+    return records(type,fields);
+  });
+  a.store.bind(auth,api.request);await a.store.observe(route,meta);await a.store.enqueue(route,body('saved'));
+  a.navigator.onLine=true;a.win.dispatchEvent(new Event('online'));
+  await a.tick(0);await a.tick(1000);await a.tick(2000);
+  assert.equal(discoveryReads,3);
+  assert.equal(a.timers.size,0);
+  assert.equal(api.posts.length,0);
+  blocked=false;a.win.dispatchEvent(new Event('focus'));
+  await a.tick(0);
+  assert.equal(discoveryReads,4);
+  assert.deepEqual(api.posts.map(row=>row.text),['saved']);
+  assert.equal((await a.store.get(route)).outbox.length,0);
+});
+
+test('native outage and owner replacement prevent a held readiness proof from sending',async()=>{
+  const native=archive(),api=gateway(),a=device(native);
+  let release,requested;
+  const request=async (...args)=>{
+    const [url,body]=args;
+    if(url!=='/api/auth'&&body===undefined){
+      requested(); await new Promise(resolve=>{release=resolve;});
+    }
+    return api.request(...args);
+  };
+  const hold=()=>new Promise(resolve=>{requested=resolve;});
+  const network=networkAvailable=>a.win.dispatchEvent(new CustomEvent('codexbridge-native-offline-state',{
+    detail:{foreground:true,networkAvailable}
+  }));
+  a.store.bind(auth,request);await a.store.observe(route,meta);await a.store.enqueue(route,body('saved'));
+  a.navigator.onLine=true;
+  const firstRead=hold(),first=a.store.flush();
+  await firstRead;network(false);release();await first;
+  assert.equal(a.timers.size,0);
+  assert.equal(api.posts.length,0);
+  assert.equal((await a.store.get(route)).outbox[0].state,'pending');
+
+  const nextRead=hold();
+  network(true); await a.tick(0); await nextRead;
+  network(true); assert.equal(a.timers.size,0,'repeated native states do not wake delivery again');
+  const second=a.store.flush();
+  a.store.bind({...auth,sessionSync:{...auth.sessionSync,identity:'d'.repeat(64)}},request);
+  release(); await second;
+  assert.equal(api.posts.length,0);
+  assert.equal(await a.store.get(route),null);
 });
 test('device login, provider binding, live account and send capability all gate an unattempted message', async () => {
   const native = archive(), api = gateway(), a = device(native);

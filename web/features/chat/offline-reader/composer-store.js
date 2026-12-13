@@ -4,6 +4,7 @@
   const cold = () => reader()?.cold === true;
   const records = new Map(), writers = new Map(), guards = new Map(), guardVersions = new Map();
   let auth = null, request = null, refreshSession = null, generation = 0, database, running, timer, wakeAgain = false;
+  let nativeNetwork, discoveryFailures = 0;
   const copy = value => value == null ? value : JSON.parse(JSON.stringify(value));
   const key = route => {
     if (!route || !route.provider || !route.session) throw Error('请选择会话');
@@ -245,23 +246,30 @@
     }).then(record => { schedule(0); return record; });
   }
   function live() {
-    return !!auth && !!request && !cold() && !reader()?.enabled && globalThis.navigator?.onLine !== false;
+    return !!auth && !!request && !cold() && !reader()?.enabled && nativeNetwork !== false && globalThis.navigator?.onLine !== false;
+  }
+  function cancelSchedule() {
+    clearTimeout(timer); timer = null;
   }
   function suspend() {
-    generation++; records.clear(); writers.clear(); guards.clear(); guardVersions.clear(); clearTimeout(timer); timer = null;
-    auth = null; request = null; refreshSession = null; running = null; wakeAgain = false;
+    generation++; records.clear(); writers.clear(); guards.clear(); guardVersions.clear(); cancelSchedule();
+    auth = null; request = null; refreshSession = null; running = null; wakeAgain = false; discoveryFailures = 0;
   }
   function bind(verified, api, onVerified) {
     if (cold()) return;
     const sync = verified?.sessionSync;
     if (!verified?.authenticated || sync?.version !== 1 || !/^[a-f0-9]{32}$/.test(sync.gatewayId) || !/^[a-f0-9]{64}$/.test(sync.identity)) { suspend(); return; }
     if (!auth || ownerKey(auth.sessionSync) !== ownerKey(sync)) suspend();
-    auth = verified; request = api; refreshSession = onVerified; schedule(0);
+    auth = verified; request = api; refreshSession = onVerified; wake();
   }
   function schedule(delay) {
     if (!live()) return;
-    clearTimeout(timer);
+    cancelSchedule();
     timer = setTimeout(() => { timer = null; void flush(); }, delay);
+  }
+  function wake() {
+    discoveryFailures = 0;
+    schedule(0);
   }
   function deliveryPath(route, row, account, gatewayId) {
     const params = {id:row.id, account, gatewayId};
@@ -336,27 +344,36 @@
     if (running) { wakeAgain = true; return running; }
     const epoch = generation, api = request, sync = auth.sessionSync;
     const current = () => live() && generation === epoch;
-    const call = (path, body) => api(path, body, undefined, current, true);
+    const call = (path, body) => {
+      if (!current()) throw Error('登录身份已变化');
+      return api(path, body, undefined, current, true, {confirmSend:body !== undefined});
+    };
     const task = (async () => {
-      let retry = false, hasPending = false;
+      let retryAfter = 0, hasPending = false;
       try {
         const {sessions} = await storage('composerPending', {}, epoch);
-        if (!sessions.length || !current()) return;
+        if (!current()) return;
+        discoveryFailures = 0;
+        if (!sessions.length) return;
         hasPending = true;
         const check = await call('/api/auth');
         if (!check?.authenticated || check.sessionSync?.gatewayId !== sync.gatewayId || check.sessionSync?.identity !== sync.identity || !current()) return;
         if ((check.draftIdentity || sync.gatewayId) !== (auth.draftIdentity || sync.gatewayId)) return;
         refreshSession?.(check);
-        if (check.online === false) { retry = true; return; }
+        if (check.online === false) { retryAfter = 10000; return; }
         await Promise.all(sessions.map(async id => {
-          try { if (await drain(parse(id), epoch, call, sync.gatewayId)) retry = true; }
-          catch { retry = true; }
+          try { if (await drain(parse(id), epoch, call, sync.gatewayId)) retryAfter = 10000; }
+          catch { retryAfter = 10000; }
         }));
-      } catch { retry = hasPending; }
+      } catch {
+        // 네이티브 저장소는 앱이 포커스를 되찾기 전 잠시 응답하지 않을 수 있다.
+        if (hasPending) retryAfter = 10000;
+        else if (current() && discoveryFailures < 2) retryAfter = 1000 * ++discoveryFailures;
+      }
       finally {
         if (epoch === generation) {
           if (wakeAgain) { wakeAgain = false; schedule(0); }
-          else if (retry) schedule(10000);
+          else if (retryAfter) schedule(retryAfter);
         }
       }
     })();
@@ -364,10 +381,19 @@
     task.finally(() => { if (running === task) running = null; });
     return task;
   }
-  window.addEventListener('online', () => schedule(0));
-  window.addEventListener('pageshow', () => schedule(0));
-  document.addEventListener('visibilitychange', () => { if (!document.hidden) schedule(0); });
-  document.addEventListener('bridge-hot-offline', event => { if (!event.detail?.active) schedule(0); });
+  window.addEventListener('online', wake);
+  window.addEventListener('offline', cancelSchedule);
+  window.addEventListener('pageshow', wake);
+  window.addEventListener('focus', () => { if (!document.hidden) wake(); });
+  window.addEventListener('codexbridge-native-offline-state', event => {
+    const available = event.detail?.networkAvailable;
+    if (!window.CodexBridgeNativeOffline || typeof available !== 'boolean' || available === nativeNetwork) return;
+    nativeNetwork = available;
+    if (!available) cancelSchedule();
+    else if (!document.hidden) wake();
+  });
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) wake(); });
+  document.addEventListener('bridge-hot-offline', event => { if (!event.detail?.active) wake(); });
   window.BridgeOfflineComposer = {
     bind, suspend, observe, invalidate, flush, get:route => read(key(route)), peek:route => route ? visible(records.get(key(route))) : null,
     saveDraft:(route, draft) => mutateRoute(route, record => ({...record, draft:copy(draft || emptyDraft())})),

@@ -263,6 +263,7 @@ def _last_recorded_usage(raw, thread_id):
 def _live_rollout_activity(raw, thread_id):
     """채팅 기록 끝에서 원본 상태가 뒤처졌는지 확인할 사건만 추린다."""
     markers = (b'"task_started"', b'"task_complete"', b'"turn_aborted"', b'"item_completed"')
+    inputs = ('UserMessage', 'userMessage', 'SteeringUserMessage', 'steeringUserMessage')
     activity, started = {}, None
     for record in _records(line for line in raw.splitlines() if any(marker in line for marker in markers)):
         payload = record.get('payload')
@@ -289,10 +290,13 @@ def _live_rollout_activity(raw, thread_id):
             activity[turn] = evidence
         elif kind == 'item_completed' and payload.get('thread_id') == thread_id and payload.get('turn_id') == turn:
             item = payload.get('item')
-            if (isinstance(item, dict) and item.get('type') in ('AgentMessage', 'agentMessage', 'UserMessage', 'userMessage')
+            if (isinstance(item, dict) and item.get('type') in ('AgentMessage', 'agentMessage', *inputs)
                     and isinstance(item.get('id'), str) and item['id']):
                 evidence = activity.pop(turn, {})
                 evidence['message'] = item['id']
+                if item['type'] in inputs:
+                    # 마지막 답변이 저장된 뒤에도 앞선 발송 기록의 누락을 확인한다.
+                    evidence.setdefault('userMessages', {})[item['id']] = request_id(item)
                 activity[turn] = evidence
     return activity
 
@@ -378,6 +382,11 @@ def apply_rollout_message_times(turns, times):
         if (len(items) == 1 and key in times and
                 (items[0].get('timestamp') is None or items[0].get('_timestampSource') == 'rollout-response-item')):
             items[0]['timestamp'], items[0]['_timestampSource'] = times[key]
+
+
+def request_id(item):
+    """Return the bridge submission id attached to a desktop user message."""
+    return item.get('clientId') or item.get('clientUserMessageId') or item.get('client_id')
 
 
 def items_array(items):

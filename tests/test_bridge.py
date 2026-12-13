@@ -203,6 +203,7 @@ class IntegrationTests(unittest.TestCase):
         account = 'a' * 64
         first, second, legacy = (str(uuid.uuid4()) for _ in range(3))
         body = {'text': 'offline text'}
+        self.fixture.state['turns'] = [{'turnId': 'before-offline', 'status': 'completed', 'items': []}]
         self.assertTrue(self.bridge.view(THREAD)['connected'])
         with patch.object(self.bridge, '_management_identity', return_value=account):
             ready = self.bridge.offline_delivery(THREAD, first, account)
@@ -220,12 +221,51 @@ class IntegrationTests(unittest.TestCase):
             self.assertEqual(self.bridge.offline_delivery(THREAD, legacy, account, body)['status'], 'unknown')
             session = self.bridge.session(THREAD)
             with session.condition:
-                session.state['turns'].append({'id': 'new-turn', 'status': 'completed', 'items': []})
+                session.state['turns'].append({'turnId': 'new-turn', 'status': 'completed', 'items': [
+                    {'type': 'userMessage', 'id': 'offline-input', 'clientId': first}]})
             self.assertEqual(self.bridge.offline_delivery(THREAD, second, account, body)['status'], 'accepted')
+            self.assertEqual(self.bridge.submissions[THREAD + ':' + first]['deliveryBeforeTurn'], 'before-offline')
         calls = [row for row in self.fixture.requests if row['method'] == 'thread-follower-start-turn']
         self.assertEqual(len(calls), 2)
         self.assertEqual([row['params']['turnStart']['request']['clientUserMessageId'] for row in calls], [first, second])
         self.assertTrue(all(row['targetClientId'] == 'owner' for row in calls))
+
+    def test_legacy_offline_receipt_waits_for_the_matching_completed_input(self):
+        from bridge.features.sessions.offline_delivery import waiting_for_turn
+        account, sent = 'a' * 64, str(uuid.uuid4())
+        entry = {'status': 'accepted', 'deliveryAccount': account, 'deliveryBeforeTurn': None}
+        completed = {'turnId': 'new-turn', 'status': 'completed', 'items': []}
+        self.assertTrue(waiting_for_turn(entry, [completed], account, submission_id=sent))
+        message = {'type': 'userMessage', 'id': 'offline-input', 'clientId': sent}
+        self.assertFalse(waiting_for_turn(entry, [{**completed, 'items': [message]}], account, submission_id=sent))
+        self.assertTrue(waiting_for_turn(entry, [{**completed, 'items': [message], 'status': 'inProgress'}],
+                                         account, submission_id=sent))
+        self.assertFalse(waiting_for_turn(entry, [{**completed, 'params': {'clientUserMessageId': sent}}],
+                                         account, submission_id=sent))
+        # A reconnect may first deliver a terminal snapshot from before the send.
+        self.assertTrue(waiting_for_turn({**entry, 'deliveryBeforeTurn': 'later'}, [completed], account,
+                                         submission_id=sent))
+
+    def test_historical_offline_receipts_do_not_block_a_newer_confirmed_delivery(self):
+        from bridge.features.sessions.offline_delivery import outbox_waiting
+        account = 'a' * 64
+        earlier = {'status': 'accepted', 'deliveryAccount': account, 'deliveryBeforeTurn': 'truncated'}
+        latest = {**earlier, 'deliveryBeforeTurn': 'before'}
+        turns = [{'id': 'before', 'status': 'completed'}, {'id': 'next', 'status': 'completed'}]
+        entries = [('older-request', earlier), ('newer-request', latest)]
+        self.assertFalse(outbox_waiting(entries, turns, account))
+        self.assertTrue(outbox_waiting([*entries, ('unknown', {'status': 'unknown'})], turns, account))
+
+    def test_offline_delivery_get_checks_saved_receipt_without_sending(self):
+        account, message = 'a' * 64, str(uuid.uuid4())
+        session = self.bridge.session(THREAD)
+        session.set_history({'id': THREAD, 'persistedUserMessageIds': [message], 'turns': []})
+        self.bridge.submissions[THREAD + ':' + message] = {
+            'status': 'unknown', 'deliveryAccount': account, 'deliveryBeforeTurn': None,
+        }
+        with (patch.object(self.bridge, '_management_identity', return_value=account),
+              patch.object(self.bridge, '_call', side_effect=AssertionError('receipt check must not send'))):
+            self.assertEqual(self.bridge.offline_delivery(THREAD, message, account)['status'], 'accepted')
 
     def test_cold_offline_delivery_discovers_running_native_owner_without_opening_chat(self):
         account, request_id = 'a' * 64, str(uuid.uuid4())

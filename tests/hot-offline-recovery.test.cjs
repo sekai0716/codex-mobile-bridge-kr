@@ -32,6 +32,7 @@ function fixture({native=true}={}){
     CustomEvent,Event,AbortController,URLSearchParams,
     setTimeout:(fn,ms)=>{const id=Symbol();timers.set(id,{fn,ms});return id;},
     clearTimeout:id=>timers.delete(id),timelineText:text=>text,
+    chatTurnStopped:status=>['interrupted','failed'].includes(status),chatFinalAnswer:row=>row.phase==='final_answer',
     browserNavigation:{read:()=>selected},chatTimeline:null,desktopSessions,sessionUrl:()=>'/fixture/codex/sync',
     api:async(path,body,_signal,_current,onlineOnly)=>{
       assert.equal(body,undefined);assert.equal(onlineOnly,true);
@@ -53,7 +54,7 @@ function fixture({native=true}={}){
   const reconnect=()=>window.BridgeHotOffline.reconnect();
   function openChat(provider,id,read,initial){
     selected={provider,id,host:'local'};
-    const route=selected,frames=[],calls=[];
+    const route=selected,frames=[],processFrames=[],calls=[];
     const target={offline:window.OfflineChatReader.enabled,authorized:()=>provider==='codex'?
       window.BridgeChatSyncCache.owner===owner:selected===route,read:(mode,...args)=>{
       calls.push(mode);
@@ -66,6 +67,8 @@ function fixture({native=true}={}){
       status(){},renderSync(page){
         this.before=page.before;this.hasMore=page.hasMore;
         frames.push(Array.from(page.rows,value=>value.text));
+        const footer=page.rows.find(row=>row.kind==='syncProcessPage'&&row.pageDirection==='later');
+        if(footer)processFrames.push({loading:footer.pageLoading,visible:footer.pageVisible});
       },
       syncRead:(...args)=>sync.read(...args),
       mergeSyncRecent(page){sync.before=this.before;sync.hasMore=this.hasMore;return sync.mergeRecent(page);},
@@ -78,7 +81,7 @@ function fixture({native=true}={}){
     if(initial){sync.enabled=true;sync.mergeRecent(initial);}
     if(provider==='codex')context.chatTimeline=view;
     else desktopSessions.syncTimeline=view;
-    return {view,frames,calls};
+    return {view,frames,processFrames,calls};
   }
   function tick(ms){
     for(const [id,timer] of timers)if(timer.ms===ms){timers.delete(id);timer.fn();return true;}
@@ -131,6 +134,51 @@ test('a failed recent read preserves the original gateway history boundary and v
   assert.deepEqual(frames,[['Existing reply'],['Fresh reply']]);
   assert.equal(view.following,false);
   assert.equal(f.flushes,0);
+});
+
+test('a failed offline handoff replaces a canceled process spinner with its continuation button',async()=>{
+  const f=fixture(),requests=[];
+  f.connectivity(false,'disconnected');
+  await settled();
+  const rows=[{key:'process',turnId:'turn',kind:'processPage'},{...row('Saved answer'),phase:'final_answer'}];
+  const initial={...recent('Offline history','archive-cursor'),rows,index:rows,turns:[{id:'turn',status:'completed',
+    processes:[{key:'process',processCursor:'group-cursor',version:'v1'}]}]};
+  let canceled=false;
+  const step=(key,text)=>({key,text,turnId:'turn',role:'activity'});
+  const {view,frames,processFrames}=f.openChat('codex','offline',(mode,params,_source,_active,signal)=>{
+    if(mode==='watch')return {notModified:true};
+    if(mode==='recent')return null;
+    assert.equal(mode,'process');
+    requests.push([params.key,params.after]);
+    if(!params.after)return {rows:[step('first','Saved activity')],next:'continuation'};
+    if(!canceled)return new Promise(resolve=>signal.addEventListener('abort',()=>{
+      canceled=true;resolve(null);
+    },{once:true}));
+    return {rows:[step('second','More activity')]};
+  },initial);
+
+  view.sync.disclosure('turn',true);
+  await settled();
+  assert.deepEqual(processFrames.at(-1),{loading:true,visible:true});
+  assert.deepEqual(requests,[['group-cursor',undefined],['group-cursor','continuation']]);
+
+  f.connectivity(true,'connected');
+  assert.equal(await f.reconnect(),false);
+  await settled();
+  assert.equal(canceled,true);
+  assert.deepEqual(processFrames.at(-1),{loading:false,visible:true});
+  assert.deepEqual(frames.at(-1).filter(Boolean),['Saved activity','Saved answer']);
+  assert.equal(view.sync.processes.get('process').next,'continuation');
+  assert.equal(requests.length,2);
+  assert.equal(f.proofs,1);
+  assert.equal(f.flushes,0);
+
+  view.sync.processAction('process','later');
+  await settled();
+  assert.deepEqual(requests.at(-1),['group-cursor','continuation']);
+  assert.deepEqual(frames.at(-1).filter(Boolean),['Saved activity','More activity','Saved answer']);
+  assert.deepEqual(processFrames.at(-1),{loading:false,visible:false});
+  view.abort.abort();
 });
 
 test('a stalled first recent read honors the reconnect deadline and hands off to live recovery',async()=>{

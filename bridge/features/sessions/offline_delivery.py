@@ -4,6 +4,8 @@ import json
 import re
 import uuid
 
+from bridge.features.sessions.store import items_array, request_id
+
 
 class DeliveryBlocked(ValueError):
     def __init__(self, message, *, wait=False):
@@ -52,7 +54,11 @@ def require_intent(existing, supplied):
         raise ValueError('同一消息标识不能用于不同内容')
 
 
-def waiting_for_turn(entry, turns, account):
+def delivery_turn_id(turn):
+    return turn.get('turnId') or turn.get('id')
+
+
+def waiting_for_turn(entry, turns, account, *, submission_id=None):
     if entry.get('deliveryAccount') not in (None, account):
         return False
     if entry.get('status') in ('unknown', 'queued', 'uncertain'):
@@ -62,8 +68,40 @@ def waiting_for_turn(entry, turns, account):
     if not turns:
         return True
     latest = turns[-1]
-    return latest.get('id') == entry['deliveryBeforeTurn'] or latest.get('status') not in (
-        'completed', 'failed', 'interrupted', 'cancelled')
+    terminal = ('completed', 'failed', 'interrupted', 'cancelled')
+    if latest.get('status') not in terminal or not delivery_turn_id(latest):
+        return True
+    if before := entry['deliveryBeforeTurn']:
+        if delivery_turn_id(latest) == before:
+            return True
+        if any(delivery_turn_id(turn) == before for turn in turns[:-1]):
+            return False
+    # 이전 버전에서 누락된 턴 ID는 다른 턴이 끝났다는 사실만으로 복구할 수 없다.
+    for turn in reversed(turns):
+        if turn.get('status') not in terminal:
+            continue
+        if entry.get('turnId') and delivery_turn_id(turn) == entry['turnId']:
+            return False
+        if submission_id and (turn.get('params') or {}).get('clientUserMessageId') == submission_id:
+            return False
+        if submission_id and any(request_id(item) == submission_id for item in items_array(turn.get('items'))
+                                 if item.get('type') in ('UserMessage', 'userMessage')):
+            return False
+    return True
+
+
+def outbox_waiting(entries, turns, account):
+    latest = None
+    for identifier, entry in entries:
+        if entry.get('deliveryAccount') not in (None, account):
+            continue
+        if entry.get('status') in ('unknown', 'queued', 'uncertain'):
+            return True
+        if entry.get('status') == 'accepted' and 'deliveryBeforeTurn' in entry:
+            latest = (identifier, entry)
+    # 발송 원장은 등록 순서로 저장된다. 이미 지나간 오프라인 발송에 대해
+    # 잘린 기록에서 완료 근거를 다시 찾게 하면 이후 발송이 막힐 수 있다.
+    return bool(latest and waiting_for_turn(latest[1], turns, account, submission_id=latest[0]))
 
 
 def proof(current, expected, *, ready=False, status='notFound'):
