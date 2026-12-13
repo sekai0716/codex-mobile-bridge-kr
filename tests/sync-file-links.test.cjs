@@ -161,13 +161,21 @@ for(const blocked of ['known','write'])test('browser foreground displays a fresh
  assert.equal(requests,1);
 });
 
-test('browser body reads bypass stalled disk and reuse the authorized resident chunk',async()=>{
+test('browser body reads bypass stalled disk and reuse the authorized resident chunk',async t=>{
+ t.mock.timers.enable({apis:['setTimeout']});
  const f=await fixture();f.cache.disk.get=()=>new Promise(()=>{});
  const body={key:f.row.key,version:f.row.version,offset:0,text:f.row.text,next:null,files:f.files};let requests=0;
  const target={scope:f.scope,url:'/fixture/sync',authorized:()=>true,request:async()=>{requests++;return body;}};
  const params={key:body.key,version:body.version,offset:0};
  for(let i=0;i<2;i++){
-  const page=await Promise.race([f.read(target,'body',params,'manual',()=>true),new Promise(resolve=>setTimeout(()=>resolve(null),80))]);
+  let settled=false;
+  const pending=f.read(target,'body',params,'manual',()=>true).then(page=>{settled=true;return page;});
+  t.mock.timers.tick(49);
+  await new Promise(setImmediate);
+  assert.equal(settled,false);
+  assert.equal(requests,i);
+  t.mock.timers.tick(1);
+  const page=await Promise.race([pending,new Promise(resolve=>setImmediate(()=>resolve(null)))]);
   assert.equal(page?.text,body.text);assert.equal(page.files[0].path,f.files[0].path);
  }
  assert.equal(requests,1);
