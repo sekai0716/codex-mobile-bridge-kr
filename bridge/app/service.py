@@ -1617,7 +1617,12 @@ class Bridge:
                 tier = (snapshot.get('latestThreadSettings') or {})
                 if 'serviceTier' in tier:
                     params['serviceTier'] = tier['serviceTier']
-                self._call(target, 'thread-follower-edit-last-user-turn', params, timeout=90)
+                receipt = self._call(target, 'thread-follower-edit-last-user-turn', params, timeout=90)
+                if action == 'edit' and isinstance(receipt, dict):
+                    turn = receipt.get('turn')
+                    replacement = turn.get('id') if isinstance(turn, dict) else receipt.get('turnId')
+                    if isinstance(replacement, str) and replacement:
+                        entry['replacementTurnId'] = replacement
                 entry['status'] = 'accepted'
                 self._save_actions()
                 return self._action_result(entry)
@@ -1625,6 +1630,7 @@ class Bridge:
     def _action_result(self, entry):
         return {'status': entry['status'], 'id': entry.get('id', entry['source']), 'host': self.host,
                 'action': entry['action'], 'draft': entry['text'] if entry['status'] == 'created' and entry['action'] == 'edit-fork' else None,
+                **({'replacementTurnId': entry['replacementTurnId']} if entry.get('replacementTurnId') else {}),
                 'source': {'id': entry['source'], 'title': entry['sourceTitle'], 'turnId': entry['turnId']}}
 
     def for_host(self, host, *, cached=False):

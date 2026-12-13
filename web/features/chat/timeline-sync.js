@@ -187,12 +187,19 @@ class ChatTimelineSync {
     return this.starting;
   }
   mergeRecent(page){
+    const latestTurn=(page.meta||page.session)?.latestUserTurnId;
+    if(this.retiredEditTurns?.has(latestTurn))return;
+    const edit=this.confirmedEdit(page);
+    if(!edit&&this.retiredEditRows?.size&&(page.index||page.rows||[]).some(row=>row.turnId===latestTurn&&row.originalQuestion&&
+      this.retiredEditRows.has(JSON.stringify([row.key,row.version]))))return;
+    if(edit)this.retireEditedRows(edit,page);
+    page=this.filterReplacedEdit(page);
     const index=page.index||[],recent=this.recent||[],keys=new Set(index.map(row=>row.key));
     const aliases=chatSyncUserAliases(this.rows,page.rows||[]);
     const contains=row=>keys.has(row.key)||keys.has(aliases.get(row.key)?.key);
     // 첫 온라인 응답이 기록 준비 중이어도 이후 감시 응답이 같은 미리보기를 막아야 한다.
     if(index.length||!(page.meta||page.session)?.loadingHistory)this.receivedRecent=true;
-    const disjoint=recent.length&&index.length&&page.before&&!recent.some(contains);
+    const disjoint=!edit&&recent.length&&index.length&&page.before&&!recent.some(contains);
     if(disjoint&&!this.host.following&&!this.host.cached){
       // Keep the reading position and its paging cursor; the latest page is
       // available separately, and its control state can be applied right away.
@@ -206,10 +213,81 @@ class ChatTimelineSync {
       if(disjoint||this.host.cached&&index.length)this.clearWindow();
       if(this.recentRange&&recent.some(row=>!contains(row)))this.keepRange(this.recentRange);
       this.recent=index;this.recentRange=page.range;
-      this.accept(page,{aliases});
+      this.accept(page,{aliases,keepEditCursor:!!edit&&!!this.before});
     }
     // 화면에 적용하거나 보류한 페이지의 버전만 감시에 넘긴다.
     this.version=page.sourceVersion||this.version;
+  }
+  refreshAfterEdit(row,text,replacementTurnId,prior){
+    if(this.abort.signal.aborted||!this.host.active()||this.target.authorized?.()===false)return;
+    if(row.turnId&&row.key&&row.version){
+      this.pendingEdit={row,text,replacementTurnId,prior:prior||this.editHistorySnapshot(row.turnId)};
+    }
+    this.deferred=null;
+    this.cancelReads({refreshProcessView:true});
+    this.refreshLatest();
+  }
+  editHistorySnapshot(turnId){
+    return {rows:this.rows.filter(row=>row.turnId===turnId).map(({key,version})=>({key,version})),
+      turns:new Set(this.rows.map(row=>row.turnId))};
+  }
+  confirmedEdit(page){
+    const edit=this.pendingEdit,meta=page.meta||page.session;
+    if(!edit||this.target.offline||page.recordPage===1||meta?.connected!==true||meta.loadingHistory)return null;
+    const turnId=edit.replacementTurnId||meta.latestUserTurnId;
+    if(typeof turnId!=='string'||!turnId)return null;
+    if(!edit.replacementTurnId&&turnId!==edit.row.turnId&&edit.prior.turns.has(turnId))return null;
+    const questions=(page.rows||[]).filter(row=>row.turnId===turnId&&row.role==='user'&&row.kind==='userMessage'&&
+      row.originalQuestion===true&&row.key&&row.version);
+    if(questions.length!==1)return null;
+    const question=questions[0],previous=edit.row;
+    // 새 턴 ID가 확인되지 않으면 원래 질문이 실제 편집 내용으로 바뀐 뒤에만 교체한다.
+    if(!(edit.replacementTurnId&&turnId!==previous.turnId)&&
+      (question.truncated||question.text!==edit.text||question.key===previous.key&&question.version===previous.version))return null;
+    return {edit,sameTurn:turnId===previous.turnId};
+  }
+  retireEditedRows({edit,sameTurn},page){
+    this.pendingEdit=null;
+    this.cancelHistory();
+    const turnId=edit.row.turnId,current=new Map((page.index||page.rows||[]).map(row=>[row.key,row.version]));
+    const replaced=new Set(this.rows.filter(row=>row.turnId===turnId&&!current.has(row.key)).map(row=>row.key));
+    for(const row of edit.prior.rows)if(!current.has(row.key))replaced.add(row.key);
+    this.retiredEditKeys??=new Set();
+    for(const key of replaced)this.retiredEditKeys.add(key);
+    if(sameTurn){
+      this.retiredEditRows??=new Set();
+      // 원래 문구로 다시 편집하면 확인된 최신 행이 예전 버전 값을 재사용할 수 있다.
+      for(const row of page.index||page.rows||[])if(row.turnId===turnId)
+        this.retiredEditRows.delete(JSON.stringify([row.key,row.version]));
+      for(const row of edit.prior.rows)if(current.get(row.key)!==row.version)
+        this.retiredEditRows.add(JSON.stringify([row.key,row.version]));
+    }else{
+      this.retiredEditTurns??=new Set();
+      this.retiredEditTurns.add(turnId);
+    }
+    this.rows=this.rows.filter(row=>row.turnId!==turnId);
+    this.turns.delete(turnId);
+    for(const [key,group] of this.processes)if(group.turnId===turnId){
+      this.cancelProcess(group);this.processes.delete(key);
+    }
+    this.recent=(this.recent||[]).filter(row=>row.turnId!==turnId);
+    if(replaced.has(this.before)){this.before=null;this.hasMore=false;}
+    const stale=range=>range&&(replaced.has(range.start)||replaced.has(range.end));
+    if(stale(this.recentRange))this.recentRange=null;
+    for(const [key,range] of this.ranges)if(stale(range))this.ranges.delete(key);
+  }
+  filterReplacedEdit(page,preserveCursor=false){
+    if(!this.retiredEditTurns?.size&&!this.retiredEditRows?.size)return page;
+    const keep=row=>!this.retiredEditTurns?.has(row.turnId)&&
+      !this.retiredEditRows?.has(JSON.stringify([row.key,row.version]));
+    const rows=page.rows?.filter(keep),index=page.index?.filter(keep);
+    const invalidCursor=preserveCursor&&this.retiredEditKeys?.has(page.before)&&
+      !(index||rows||[]).some(row=>row.key===page.before);
+    // 늦은 과거 조회가 편집 전 턴이나 같은 턴의 이전 항목을 다시 추가하지 않게 한다.
+    return {...page,rows,index,...(invalidCursor?{before:this.before,hasMore:this.hasMore}:{}),
+      turns:page.turns?.filter(turn=>!this.retiredEditTurns?.has(turn.id)).map(turn=>({
+        ...turn,processes:turn.processes?.filter(keep),
+      }))};
   }
   clearWindow(){
     this.cancelHistory();
@@ -300,7 +378,8 @@ class ChatTimelineSync {
     const account=page.draftAccountIdentity,previousAccount=this.value?.draftAccountIdentity;
     this.value={...page,[field]:carryChatSyncContext(meta,account&&previousAccount&&account!==previousAccount?null:context)};
   }
-  accept(page,{cached=false,history=false,range=false,observed,aliases}={}){
+  accept(page,{cached=false,history=false,range=false,observed,aliases,keepEditCursor=false}={}){
+    if(history||cached)page=this.filterReplacedEdit(page,history);
     if(cached&&!history){
       const current=this.value?.session||this.value?.meta;
       if(!current||current.loadingHistory&&!current.contextUsage&&current.contextUsageStatus!=='unsupported'){
@@ -382,7 +461,7 @@ class ChatTimelineSync {
       }
     }
     for(const file of page.files||[])if(!history||!this.files.has(file.id))this.files.set(file.id,file);
-    if(!range&&(history||!this.before||!overlap)){
+    if(!range&&!keepEditCursor&&(history||!this.before||!overlap)){
       this.before=page.before;this.hasMore=!!page.hasMore;
     }
     this.paint({cached,history});

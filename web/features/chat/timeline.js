@@ -342,6 +342,19 @@ class ChatTimeline {
     return this.sync.mergeRecent(...args);
   }
   syncUpdates(){return this.sync?.updates();}
+  editHistorySnapshot(turnId){
+    return this.sync?.editHistorySnapshot(turnId);
+  }
+  refreshAfterEdit(row,text,replacementTurnId,prior){
+    if(this.abort.signal.aborted||!this.active())return;
+    if(this.sync){this.sync.refreshAfterEdit(row,text,replacementTurnId,prior);return;}
+    // 기존 변경 조회의 응답은 무시하고, 원본의 기록 재설정 여부를 바로 확인한다.
+    const revision=++this.windowRevision;
+    void this.read('changes',{after:-1,epoch:this.epoch,start:this.before||'',paged:1}).then(page=>{
+      if(!this.abort.signal.aborted&&this.active()&&this.windowRevision===revision&&page.sequence>=this.sequence)
+        this.apply(page,!!page.reset);
+    }).catch(()=>{});
+  }
   syncUnavailable(){
     this.sync?.dispose();this.sync=null;this.syncTarget=null;this.sequence=-1;
     return this.start();

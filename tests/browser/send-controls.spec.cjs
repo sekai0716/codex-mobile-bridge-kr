@@ -137,6 +137,62 @@ test('reconnect warnings belong to the selected chat and clear as soon as it rec
   expect(result).toEqual({hadWarning:true,hiddenDuringSwitch:true,secondClean:true,returnedClean:true});
 });
 
+test('editing and resending refreshes the same chat and retires the previous reply',async({page})=>{
+  const message=(key,turnId,role,text,order)=>({key,turnId,role,text,order,version:key,turnStatus:'completed',
+    kind:role==='user'?'userMessage':'agentMessage',...(role==='user'?{originalQuestion:true}:{phase:'final_answer'})});
+  const earlier=message('edit-prefix','earlier','assistant','Earlier reply stays visible',3);
+  const oldInput={...message('edit-old-input','old-turn','user','Original input for editing',4),editable:true};
+  const oldAnswer=message('edit-old-answer','old-turn','assistant','Reply before the edit',5);
+  const newInput=message('edit-new-input','new-turn','user','Revised input from the editor',4);
+  const newAnswer=message('edit-new-answer','new-turn','assistant','Reply to the edit',5);
+  await prepare(page,[earlier,oldInput,oldAnswer],true);
+  await page.waitForFunction(()=>chatTimeline.sync.watch&&sendControlsFixture.watching);
+  await page.evaluate(({earlier,oldInput,oldAnswer,newInput,newAnswer})=>{
+    const fixture=sendControlsFixture,fetchBefore=window.fetch,originalWatch=chatTimeline.sync.watch;
+    const access={source:'desktop',runtime:'desktop',canSend:true,canEditMessages:true,readOnly:false};
+    fixture.meta={...fixture.meta,access,latestUserTurnId:'old-turn'};
+    renderState(fixture.meta);chatTimeline.meta={...chatTimeline.meta,latestUserTurnId:'old-turn'};chatTimeline.refreshActions();
+    fixture.editPosts=[];fixture.editedReads=0;fixture.originalEditWatch=originalWatch;
+    const response=value=>new Response(JSON.stringify(value),{headers:{'Content-Type':'application/json'}});
+    const page=(rows,version)=>({...fixture.page(),sourceVersion:version,rows,index:rows,meta:{...fixture.meta,
+      latestUserTurnId:fixture.editPublished?'new-turn':'old-turn'}});
+    window.fetch=(url,options={})=>{
+      const path=new URL(url,location.href),query=path.searchParams;
+      if(path.pathname.endsWith('/message-action')){
+        fixture.editPosts.push(JSON.parse(options.body));
+        return Promise.resolve(response({status:'accepted',action:'edit',id:fixture.meta.id,host:'local',
+          source:{id:fixture.meta.id,turnId:'old-turn'},replacementTurnId:'new-turn'}));
+      }
+      if(!path.pathname.endsWith('/sync')||!fixture.editPosts.length)return fetchBefore(url,options);
+      if(query.get('mode')==='recent'){
+        fixture.editedReads++;
+        return Promise.resolve(response(fixture.editPublished?page([earlier,newInput,newAnswer],'v2'):page([earlier,oldInput,oldAnswer],'v1')));
+      }
+      if(query.get('mode')==='watch'&&query.get('ifVersion')!=='v2'){
+        if(fixture.editPublished)return Promise.resolve(response({version:'v2'}));
+        return new Promise(resolve=>{fixture.publishEditedTurn=()=>resolve(response({version:'v2'}));});
+      }
+      if(query.get('mode')==='older')return Promise.resolve(response(page([earlier,oldInput,oldAnswer],'v1')));
+      return fetchBefore(url,options);
+    };
+  },{earlier,oldInput,oldAnswer,newInput,newAnswer});
+  await page.locator('#message').fill('Unsent draft in the same chat');
+  await page.locator('#messages [data-key="edit-old-input"] .message-edit').click();
+  await page.locator('#message-action-text').fill('Revised input from the editor');
+  await page.locator('#message-action-submit').click();
+  await page.waitForFunction(()=>sendControlsFixture.editedReads>0&&sendControlsFixture.originalEditWatch.signal.aborted);
+  await expect(page.getByText('Reply before the edit',{exact:true})).toBeVisible();
+  await page.evaluate(()=>{sendControlsFixture.editPublished=true;sendControlsFixture.publishEditedTurn?.();});
+  await expect(page.getByText('Reply to the edit',{exact:true})).toBeVisible();
+  await page.evaluate(()=>chatTimeline.sync.readOlder('delayed-before-edit',20));
+  await expect(page.locator('#messages [data-key^="edit-"] .message-body')).toHaveText([
+    'Earlier reply stays visible','Revised input from the editor','Reply to the edit',
+  ]);
+  await expect(page.locator('#message')).toHaveValue('Unsent draft in the same chat');
+  expect(await page.evaluate(()=>({writes:sendControlsFixture.editPosts.length,id:currentId,ordinary:sendControlsFixture.writes.length})))
+    .toEqual({writes:1,id:'11111111-1111-4111-8111-111111111111',ordinary:0});
+});
+
 test('a new chat waits for history and its native owner before sending',async({page})=>{
   await prepare(page);
   await page.evaluate(()=>{

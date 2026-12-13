@@ -551,6 +551,84 @@ test('steering aliases require unique user matches with the same request and tur
  }
 });
 
+test('confirmed edit wakes refresh and replaces only the original turn after the exact new turn arrives',async()=>{
+ const {ChatTimelineSync}=syncProjection(),abort=new AbortController(),frames=[];
+ const sync=new ChatTimelineSync({target:{},host:{abort,active:()=>true,following:false,
+  renderSync:page=>frames.push(Array.from(page.rows,row=>row.key))}});
+ const row=(key,turnId,role)=>({key,turnId,role,version:key,text:key,
+  kind:role==='user'?'userMessage':'agentMessage',originalQuestion:role==='user',phase:role==='assistant'?'final_answer':undefined});
+ const before=row('earlier','earlier-turn','assistant'),input=row('old-question','old','user'),
+  oldAnswer=row('old-reply','old','assistant'),edited={...row('edited-question','new','user'),text:'Changed'},
+  newAnswer=row('new-reply','new','assistant');
+ const recent=(version,rows,latestUserTurnId,cursor='earlier')=>({...liveRecent(version,rows),before:cursor,hasMore:true,
+  meta:{connected:true,latestUserTurnId}});
+ sync.mergeRecent(recent('original',[before,input,oldAnswer],'old'));
+ const watch=sync.watch=new AbortController(),running=sync.historyRead={controller:new AbortController(),observed:new Map()};
+ let woke=0;sync.wake=()=>woke++;
+ sync.refreshAfterEdit(input,'Changed','new');
+ assert.equal(watch.signal.aborted,true);assert.equal(running.controller.signal.aborted,true);
+ assert.equal(sync.needsRefresh,true);assert.equal(woke,1);
+ sync.mergeRecent(recent('stale',[before,input,oldAnswer],'old'));
+ assert.deepEqual(frames.at(-1),['earlier','old-question','old-reply']);
+ assert.equal(sync.confirmedEdit({...recent('archive',[edited],'new'),recordPage:1}),null);
+ assert.equal(sync.confirmedEdit(recent('mismatch',[{...edited,turnId:'other'}],'other')),null);
+ sync.mergeRecent(recent('owner',[edited,newAnswer],'new','edited-question'));
+ assert.deepEqual(frames.at(-1),['earlier','edited-question','new-reply']);
+ assert.equal(sync.before,'earlier');assert.equal(sync.deferred,null);
+ sync.accept({rows:[before,input,oldAnswer],turns:[{id:'old'}],before:input.key,hasMore:false},{history:true});
+ assert.deepEqual(frames.at(-1),['earlier','edited-question','new-reply']);
+ assert.equal(sync.before,'earlier');assert.equal(sync.hasMore,true);
+ assert.equal(sync.turns.has('old'),false);assert.equal(sync.version,'owner');
+ const count=frames.length;
+ sync.mergeRecent(recent('rolled-back-source',[before,input,oldAnswer],'old'));
+ assert.equal(frames.length,count);assert.equal(sync.version,'owner');
+ sync.dispose();
+});
+
+test('same-turn edit without a receipt ID requires a changed matching original and discards old process rows',()=>{
+ const {ChatTimelineSync}=syncProjection(),abort=new AbortController(),frames=[];
+ const sync=new ChatTimelineSync({target:{},host:{abort,active:()=>true,following:true,
+  renderSync:page=>frames.push(Array.from(page.rows,row=>row.key))}});
+ const turnId='original',input={key:'input',version:'before',turnId,kind:'userMessage',role:'user',originalQuestion:true,text:'Before'},
+  oldReply={key:'old-reply',version:'reply',turnId,role:'assistant',phase:'final_answer',text:'Reply'},
+  marker={key:'process',version:'process-before',processCursor:'process',turnId,kind:'processPage',role:'activity'},
+  newMarker={...marker,version:'process-after'},
+  edited={...input,version:'after',text:'Changed'},
+  earlier={...edited,key:'earlier-input',turnId:'earlier',version:'earlier'},
+  answer={...oldReply,key:'new-reply'};
+ const page=(version,rows,descriptor,meta={})=>({...liveRecent(version,rows),
+  meta:{connected:true,latestUserTurnId:turnId,...meta},turns:[{id:turnId,status:'completed',processes:[descriptor]}]});
+ sync.mergeRecent(page('original',[earlier,input,marker,oldReply],marker));
+ const oldGroup=sync.processes.get(marker.key);
+ oldGroup.rows=[{key:'old-tool-result',turnId,role:'activity'}];
+ sync.refreshAfterEdit(input,'Changed');
+ for(const unverified of [
+  page('same-version',[{...edited,version:input.version}],marker),
+  page('wrong-content',[{...edited,text:'Different'}],marker),
+  page('no-identity',[{...edited,turnId:undefined}],marker,{latestUserTurnId:undefined}),
+  page('rewound-to-earlier',[earlier],marker,{latestUserTurnId:'earlier'}),
+  page('ambiguous',[edited,{...edited,key:'duplicate'}],marker),
+  page('offline',[edited],marker,{connected:false}),
+ ])assert.equal(sync.confirmedEdit(unverified),null);
+ sync.mergeRecent(page('owner',[edited,newMarker,answer],newMarker));
+ assert.deepEqual(frames.at(-1),['earlier-input','input','process-earlier:process','process-later:process','new-reply']);
+ assert.notEqual(sync.processes.get(marker.key),oldGroup);
+ sync.accept(page('late',[input,marker,oldReply],marker),{history:true,range:true});
+ assert.deepEqual(frames.at(-1),['earlier-input','input','process-earlier:process','process-later:process','new-reply']);
+ sync.mergeRecent(page('old-source',[input,marker,oldReply],marker));
+ assert.equal(sync.version,'owner');assert.equal(sync.processes.get(marker.key).version,newMarker.version);
+ assert.equal(sync.rows.find(row=>row.key===input.key).version,edited.version);
+
+ sync.refreshAfterEdit(edited,input.text);
+ sync.mergeRecent(page('restored',[input,marker,oldReply],marker));
+ assert.equal(sync.version,'restored');
+ assert.equal(sync.rows.find(row=>row.key===input.key).text,'Before');
+ assert.equal(sync.processes.get(marker.key).version,marker.version);
+ sync.accept(page('late-edit',[edited,newMarker,answer],newMarker),{history:true,range:true});
+ assert.deepEqual(frames.at(-1),['earlier-input','input','process-earlier:process','process-later:process','old-reply']);
+ sync.dispose();
+});
+
 test('a range reset cannot remove the newer interval registered with the same anchor',async()=>{
  const {ChatTimelineSync}=syncProjection(),abort=new AbortController(),requests=[];
  const sync=new ChatTimelineSync({target:{},host:{abort,active:()=>true,following:true,renderSync(){}}});

@@ -45,3 +45,22 @@ test('successful fork opens only returned host/id and unavailable child retains 
  ui.setResponse({status:'created',action:'edit-fork',id:'child',host:'remote',draft:'replacement',source:{id:'source',turnId:'turn'}});
  await ui.control.send();assert.deepEqual(ui.opened,[['child','remote']]);assert.equal(JSON.parse(ui.saved.get('fork-edit:remote|child')).text,'replacement');assert.equal(ui.control.dialog.open,false);
 });
+
+test('an accepted in-place edit refreshes only its captured timeline with the receipt',async()=>{
+ const ui=fixture(),refreshes=[],prior=[{key:'old-answer',version:'old'}];
+ ui.line.editHistorySnapshot=turn=>{
+  assert.equal(turn,ui.row.turnId);return prior;
+ };
+ ui.line.refreshAfterEdit=(...args)=>refreshes.push(args);
+ await ui.control.open('edit',ui.row,ui.line);
+ ui.control.input.value='replacement';ui.control.input.oninput();
+ await ui.control.send();
+ assert.equal(refreshes.length,0,'unknown writes leave history and the edit draft intact');
+ ui.setResponse({status:'accepted',id:'source',replacementTurnId:'new-turn',source:{id:'source',turnId:'turn'}});
+ await ui.control.send();
+ assert.equal(refreshes.length,1);
+ const [row,text,turn,before]=refreshes[0];
+ assert.equal(row.key,ui.row.key);assert.equal(text,'replacement');assert.equal(turn,'new-turn');assert.equal(before,prior);
+ assert.equal(ui.requests[0].body.id,ui.requests[1].body.id);assert.equal(ui.opened.length,0);
+ assert.equal(ui.control.dialog.open,false);
+});

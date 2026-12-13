@@ -60,6 +60,7 @@ class MessageActionTests(unittest.TestCase):
         body = self.body()
         result = self.bridge.message_action(self.source, body)
         self.assertEqual(result['status'], 'accepted')
+        self.assertNotIn('replacementTurnId', result)
         self.assertEqual(self.call.call_args.args[1], 'thread-follower-edit-last-user-turn')
         params = self.call.call_args.args[2]
         self.assertEqual(params, {'turnId': 'last', 'message': 'Edited', 'shouldSendPermissionOverrides': False, 'serviceTier': 'default'})
@@ -71,6 +72,17 @@ class MessageActionTests(unittest.TestCase):
         self.assertEqual(self.bridge.message_action(self.source, body)['status'], 'accepted')
         with self.assertRaises(ValueError):
             self.bridge.message_action(self.source, {**body, 'text': 'Different'})
+
+    def test_confirmed_edit_reports_exact_replacement_turn_without_replaying(self):
+        body = self.body()
+        self.call.return_value = {'turn': {'id': 'native-replacement', 'status': 'inProgress'}}
+        result = self.bridge.message_action(self.source, body)
+        self.assertEqual((result['source']['id'], result['source']['turnId']), (self.source, 'last'))
+        self.assertEqual(result['replacementTurnId'], 'native-replacement')
+        self.bridge.close()
+        self.bridge = Bridge(self.root, self.root / 'data')
+        self.assertEqual(self.bridge.message_action(self.source, body), result)
+        self.call.assert_called_once()
 
     def test_active_stale_and_older_edit_are_rejected_before_mutation(self):
         for mode in ('active', 'stale', 'older'):

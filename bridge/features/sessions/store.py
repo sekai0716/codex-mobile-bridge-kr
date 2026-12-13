@@ -260,11 +260,21 @@ def _last_recorded_usage(raw, thread_id):
     return None
 
 
+def _rollback_turn_count(payload, thread_id):
+    # Native ThreadRolledBackEvent carries only num_turns. A pinned ancestor
+    # segment can therefore replay the same event without the child's ID.
+    if payload.get('type') != 'thread_rolled_back' or payload.get('thread_id', thread_id) != thread_id:
+        return 0
+    count = payload.get('num_turns')
+    return count if type(count) is int and 0 < count <= 0xffffffff else 0
+
+
 def _live_rollout_activity(raw, thread_id):
     """채팅 기록 끝에서 원본 상태가 뒤처졌는지 확인할 사건만 추린다."""
-    markers = (b'"task_started"', b'"task_complete"', b'"turn_aborted"', b'"item_completed"')
+    markers = (b'"task_started"', b'"task_complete"', b'"turn_aborted"', b'"item_completed"', b'"thread_rolled_back"')
     inputs = ('UserMessage', 'userMessage', 'SteeringUserMessage', 'steeringUserMessage')
     activity, started = {}, None
+    turn_starts, starts_after_rollback = [], None
     for record in _records(line for line in raw.splitlines() if any(marker in line for marker in markers)):
         payload = record.get('payload')
         if record.get('type') != 'event_msg' or not isinstance(payload, dict):
@@ -278,11 +288,23 @@ def _live_rollout_activity(raw, thread_id):
             turn = payload.get('turn_id')
             if isinstance(turn, str) and turn:
                 started = turn
+                turn_starts.append(turn)
+                if starts_after_rollback is not None:
+                    starts_after_rollback.add(turn)
                 activity.pop(turn, None)
                 activity[turn] = {'started': True}
             continue
+        if count := _rollback_turn_count(payload, thread_id):
+            # 잘린 꼬리에서 제거 대상의 시작을 모두 확인하지 못하면 이전 단서를 보류한다.
+            removed = turn_starts[-count:] if count <= len(turn_starts) else tuple(activity)
+            for turn in removed:
+                activity.pop(turn, None)
+            del turn_starts[-count:]
+            started, starts_after_rollback = None, set()
+            continue
         turn = payload.get('turn_id') or started
-        if not isinstance(turn, str) or not turn:
+        if (not isinstance(turn, str) or not turn
+                or starts_after_rollback is not None and turn not in starts_after_rollback):
             continue
         if kind in ('task_complete', 'turn_aborted'):
             evidence = activity.pop(turn, {})
@@ -311,6 +333,13 @@ class _RolloutClocks:
         self.times = {}
         self.completed_turns = {}
         self.labels = {}
+
+    def remove_turns(self, removed):
+        self.turn_id = None
+        self.times = {key: value for key, value in self.times.items() if key[0] not in removed}
+        for turn in removed:
+            self.completed_turns.pop(turn, None)
+            self.labels.pop(turn, None)
 
     def observe(self, record):
         payload = record.get('payload') or {}
@@ -1037,6 +1066,11 @@ class SessionStore:
     @staticmethod
     def _recent_range(path, turn_limit, end=None):
         """Pin the byte range covering the requested complete turns."""
+        segment, complete, starts, _ = SessionStore._rollout_range(path, turn_limit, end)
+        return segment, complete, starts
+
+    @staticmethod
+    def _rollout_range(path, turn_limit, end, *, thread_id=None, excluded=0):
         with path.open('rb') as stream:
             stat = os.fstat(stream.fileno())
             position = stat.st_size
@@ -1049,19 +1083,29 @@ class SessionStore:
                         raise ValueError('聊天历史分界点不在记录边界')
                 position = end
             if turn_limit is None:
-                return (path, stat, 0, position), True, 0
+                return (path, stat, 0, position), True, 0, 0
             starts, offset = 0, 0
-            for start, line in _reverse_matching_lines(stream, position, (b'"task_started"',), split_cr=True):
+            markers = (b'"task_started"', b'"thread_rolled_back"')
+            for start, line in _reverse_matching_lines(stream, position, markers, split_cr=True):
                 try:
                     record = json.loads(line)
                 except ValueError:
                     continue
-                if record.get('type') == 'event_msg' and record.get('payload', {}).get('type') == 'task_started':
-                    starts += 1
-                    if starts >= turn_limit:
-                        offset = start
-                        break
-            return (path, stat, offset, position), offset == 0, starts
+                payload = record.get('payload')
+                if record.get('type') != 'event_msg' or not isinstance(payload, dict):
+                    continue
+                if count := _rollback_turn_count(payload, thread_id):
+                    excluded += count
+                elif payload.get('type') == 'task_started':
+                    # 요청한 과거 기록 개수에는 되돌린 턴을 포함하지 않는다.
+                    if excluded:
+                        excluded -= 1
+                    else:
+                        starts += 1
+                        if starts >= turn_limit:
+                            offset = start
+                            break
+            return (path, stat, offset, position), offset == 0, starts, excluded
 
     @staticmethod
     def _segment_header(path):
@@ -1077,9 +1121,10 @@ class SessionStore:
     def _history_tail(self, path, thread_id, limit):
         # An edit starts a new physical segment of the same logical thread.
         # Only the parent's records before the recorded byte boundary survive.
-        parts, seen, end = [], set(), None
+        parts, seen, end, excluded = [], set(), None, 0
         while True:
-            segment, complete, starts = self._recent_range(path, limit, end)
+            segment, complete, starts, excluded = self._rollout_range(
+                path, limit, end, thread_id=thread_id, excluded=excluded)
             parts.append(segment)
             if not complete:
                 break
@@ -1643,6 +1688,18 @@ class SessionStore:
                            "startedAt": record.get("timestamp"), "_recordedReplyLabel": {}}
                 turns.append(current)
                 items = current["items"]
+                positions.clear()
+                completed.clear()
+            elif record.get('type') == 'event_msg' and (count := _rollback_turn_count(payload, thread_id)):
+                # 원본 앱의 기록 투영처럼 마지막 턴들을 제거한다. 같은 ID로
+                # 새 기록이 생겨도 이전 시간·첨부 참조를 섞지 않는다.
+                removed = {turn['turnId'] for turn in turns[-count:]}
+                del turns[-count:]
+                clocks.remove_turns(removed)
+                typed_calls = {key for key in typed_calls if key[0] not in removed}
+                saved_citations = {key: value for key, value in saved_citations.items() if key[0] not in removed}
+                # 원래 입력의 전송 영수증은 되돌린 뒤에도 유지해야 중복 발송을 막을 수 있다.
+                current, items, token_usage = None, [], None
                 positions.clear()
                 completed.clear()
             elif record.get("type") == "event_msg" and payload.get("type") == "token_count":

@@ -140,6 +140,7 @@ class MessageActions {
     const request=handlers.request||this.request,refresh=handlers.refresh||this.refresh,openChat=handlers.openChat||this.openChat;
     if(timeline.abort.signal.aborted){this.error.textContent=actionText('채팅이 바뀌었습니다. 메시지를 다시 선택하세요.');return;}
     const text=action==='fork'?null:this.input.value;
+    const prior=action==='edit'?timeline.editHistorySnapshot?.(row.turnId):null;
     const key='message-action-attempt:'+url+':'+row.key;
     let attempt;try{attempt=JSON.parse(sessionStorage.getItem(key));}catch{}
     const identity={action,key:timeline.epoch+'.'+row.key,version:row.version,text};
@@ -167,7 +168,11 @@ class MessageActions {
           this.notify('분기가 생성되었지만 편집 내용이 전송되지 않았습니다. 계속하려면 마지막 메시지를 연결하고 편집하세요.');
         }else this.notify(action==='fork'?'지점이 생성되었습니다.':'새 지점에서 재전송');
         await openChat(result.id,result.host);
-      }else this.notify('메시지 재전송');
+      }else{
+        if(result.status==='accepted'&&result.source?.id===result.id&&result.source?.turnId===row.turnId)
+          timeline.refreshAfterEdit?.(row,text,result.replacementTurnId,prior);
+        this.notify('메시지 재전송');
+      }
     }catch(error){if(this.dialog.open)this.error.textContent=actionText(error.message);else this.notify(error.message);}
     finally{
       this.pending=false;this.busy(false);this.dialog.querySelectorAll('button,textarea').forEach(n=>n.disabled=false);
