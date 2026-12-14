@@ -232,7 +232,7 @@ test('skill search and refresh reset the list scroll position',async()=>{
 test('a missing selected skill is visibly invalid and blocks submission',async()=>{
   const rows=[{id:'available',name:'available',displayName:'Available',description:'Available'}];
   const ui=await fixture(r=>r(official),'api',{models:[],skills:rows,modelSource:'codex',fastMode:{allowed:false}});
-  ui.run("currentId='11111111-1111-4111-8111-111111111111';currentHost='local';state={connected:true};selectedSkills=new Set(['available','missing']);attachments.ready=()=>true;attachments.ids=()=>[]");
+  ui.run("currentId='11111111-1111-4111-8111-111111111111';currentHost='local';state={connected:true};chatTimeline={active:()=>true,submissionForeground:()=>true};selectedSkills=new Set(['available','missing']);attachments.ready=()=>true;attachments.ids=()=>[]");
   await ui.nodes.get('skills-button').onclick();
   assert.equal(ui.nodes.get('skill-count').textContent,'(2)');
   assert.ok([...ui.nodes.get('skill-pills').children].some(node=>node.textContent==='사용할 수 없는 스킬 ×'));
@@ -434,7 +434,7 @@ test('a notification for the current Codex chat retains its timeline and draft',
  const ui=await fixture(r=>r(official));
  ui.run(`currentId='11111111-1111-4111-8111-111111111111';currentHost='local';state={connected:true};
   window.selections=[];workbench.select=value=>window.selections.push(value);
-  chatTimeline={abort:new AbortController(),dispose(){throw Error('timeline disposed');}};`);
+  chatTimeline={active:()=>true,submissionForeground:()=>true,abort:new AbortController(),dispose(){throw Error('timeline disposed');}};`);
  ui.nodes.get('message').value='unsent draft';
  ui.nodes.get('chat').hidden=true;
  await ui.run(`openChat('11111111-1111-4111-8111-111111111111','local')`);

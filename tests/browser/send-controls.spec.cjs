@@ -1293,14 +1293,160 @@ test('a question receipt survives the card disappearing during a disconnect',asy
   expect(await page.evaluate(()=>sendControlsFixture.asyncAnswer.writes.length)).toBe(1);
 });
 
-test('an Android network change replaces a stalled live watch while staying online',async({page})=>{
-  await prepare(page,[],true);
-  await page.waitForFunction(()=>sendControlsFixture.watching);
+async function installNativeOffline(page){
   await page.route('**/__android-offline-fixture.js',route=>route.fulfill({
     contentType:'text/javascript',
     body:readFileSync(path.join(__dirname,'../../mobile/shared/web/mobile-offline.js'),'utf8')
   }));
   await page.addScriptTag({url:'/__android-offline-fixture.js'});
+}
+
+// A held reply was already produced for this specific chat, as on a slow
+// mobile connection. Releasing it can never read the new chat's fixture data.
+async function holdForegroundReply(page,{status,sync=true,transition='resume'}){
+  await page.waitForFunction(sync=>sync?sendControlsFixture.watching:!!sendControlsFixture.publish,sync);
+  await installNativeOffline(page);
+  await page.evaluate(()=>{
+    sendControlsFixture.nativeState=(foreground,networkAvailable,networkEpoch='fixture-wifi')=>window.CodexBridgeNativeOffline.receive(
+      '__BRIDGE_CLIPBOARD_TOKEN__',{state:{foreground,networkAvailable,networkEpoch}});
+  });
+  if(transition==='networkSwitch'){
+    await page.evaluate(()=>sendControlsFixture.nativeState(true,true));
+    await page.waitForFunction(()=>sendControlsFixture.watching&&chatTimeline.sync.watch&&!chatTimeline.sync.watch.signal.aborted);
+  }
+  await page.evaluate(({status,sync,transition})=>{
+    const fixture=sendControlsFixture,originalFetch=window.fetch,first=currentId;
+    if(transition!=='networkSwitch')fixture.nativeState(false,true);
+    fixture.meta={...fixture.meta,status};
+    fixture.syncVersion=2;
+    fixture.extraRows=[{key:'foreground-update',role:'assistant',kind:'agentMessage',turnId:'foreground-turn',
+      order:3,version:'2',text:'Latest reply after returning to the chat'}];
+    fixture.reply=status==='active'?'queued':'accepted';
+    let release,released=false;
+    const held=new Promise(resolve=>{release=resolve;});
+    fixture.heldForegroundReads=0;
+    window.fetch=async(url,options)=>{
+      const path=new URL(url,location.href);
+      const read=sync?path.pathname.endsWith('/sync')&&path.searchParams.get('mode')==='recent':path.pathname.endsWith('/changes');
+      if(!released&&read&&path.pathname.split('/').at(-2)===first){
+        const response=sync?await originalFetch(url,options):new Response(JSON.stringify({...fixture.page(),sequence:2}),
+          {headers:{'Content-Type':'application/json'}});
+        fixture.heldForegroundReads++;
+        await held;
+        return response;
+      }
+      return originalFetch(url,options);
+    };
+    fixture.releaseForegroundReply=()=>{released=true;release();};
+    if(transition==='networkSwitch')fixture.nativeState(true,true,'fixture-mobile-data');
+    else fixture.nativeState(true,transition!=='offlineResume');
+  },{status,sync,transition});
+  if(transition==='offlineResume'){
+    await expect(page.locator('#message')).toBeEditable();
+    await page.evaluate(()=>sendControlsFixture.nativeState(true,true));
+  }
+  await page.waitForFunction(()=>sendControlsFixture.heldForegroundReads>0);
+}
+
+for(const [status,sync,transition] of [
+  ['active',true,'resume'],['idle',true,'offlineResume'],['active',false,'resume'],['active',true,'networkSwitch']
+]){
+  test(`mobile foreground waits for current send state (${sync?'sync':'legacy'}, ${status}, ${transition})`,async({page})=>{
+    await prepare(page,[],sync);
+    const input=page.locator('#message'),send=page.locator('#send');
+    const draft='Keep this message while the chat refreshes';
+    await input.fill(draft);
+    await expect(send).toBeEnabled();
+    await holdForegroundReply(page,{status,sync,transition});
+    if(transition==='networkSwitch')expect(await page.evaluate(()=>!document.hidden&&navigator.onLine)).toBe(true);
+    // The keyboard shortcut submits the form directly, bypassing the DOM
+    // button. Both entry points have to honor the same pending read.
+    await expect(send).toBeDisabled();
+    await send.evaluate(button=>button.click());
+    await input.press('Control+Enter');
+    await expect(input).toHaveValue(draft);
+    expect(await page.evaluate(()=>sendControlsFixture.writes)).toEqual([]);
+    await page.evaluate(()=>sendControlsFixture.releaseForegroundReply());
+    await expect(page.locator('#messages').getByText('Latest reply after returning to the chat',{exact:true})).toBeVisible();
+    await expect(send).toBeEnabled();
+    await expect(input).toHaveValue(draft);
+    expect(await page.evaluate(()=>sendControlsFixture.writes)).toEqual([]);
+    await send.click();
+    await expect(input).toHaveValue('');
+    expect(await page.evaluate(()=>sendControlsFixture.writes.map(({mode,text})=>({mode,text})))).toEqual([
+      {mode:status==='active'?'queue':'send',text:draft}
+    ]);
+  });
+}
+
+test('mobile foreground invalidates an idle send staged before the latest snapshot',async({page})=>{
+  await prepare(page,[],true);
+  const input=page.locator('#message'),send=page.locator('#send'),draft='Keep the staged draft after resume';
+  await page.evaluate(()=>{
+    const fixture=sendControlsFixture;
+    draftGateway='a'.repeat(32);
+    renderState(fixture.meta);
+    const begin=composerDrafts.beginSend.bind(composerDrafts);
+    composerDrafts.beginSend=async(...args)=>{
+      const record=await begin(...args);
+      // Pause after the real receipt is stored, before the POST can start.
+      composerDrafts.beginSend=begin;
+      fixture.stagedId=record?.id;
+      await new Promise(resolve=>{fixture.releaseStage=resolve;});
+      return record;
+    };
+  });
+  await input.fill(draft);
+  await send.click();
+  await page.waitForFunction(()=>!!sendControlsFixture.stagedId);
+  await holdForegroundReply(page,{status:'active'});
+  await page.evaluate(()=>sendControlsFixture.releaseForegroundReply());
+  await expect(page.locator('#messages').getByText('Latest reply after returning to the chat',{exact:true})).toBeVisible();
+  await page.evaluate(()=>sendControlsFixture.releaseStage());
+  await expect(send).toBeEnabled();
+  await expect(input).toHaveValue(draft);
+  expect(await page.evaluate(()=>({
+    pending:!!composerDrafts.pendingSend(codexDraftScope),text:composerDrafts.load(codexDraftScope)?.text,
+    posts:sendControlsFixture.writes.length
+  }))).toEqual({pending:false,text:draft,posts:0});
+  await send.click();
+  await expect(input).toHaveValue('');
+  const writes=await page.evaluate(()=>sendControlsFixture.writes.map(({mode,text,id})=>
+    ({mode,text,reused:id===sendControlsFixture.stagedId})));
+  expect(writes).toEqual([{mode:'queue',text:draft,reused:false}]);
+});
+
+test('a late mobile foreground reply cannot change the next chat or submit its draft',async({page})=>{
+  await prepare(page,[],true);
+  const input=page.locator('#message'),send=page.locator('#send');
+  await input.fill('First chat draft');
+  await holdForegroundReply(page,{status:'active'});
+  await expect(send).toBeDisabled();
+  await page.evaluate(async()=>{
+    const id='77777777-1111-4111-8111-111111111111',fixture=sendControlsFixture;
+    fixture.meta={...fixture.meta,id,status:'idle',title:'Second foreground chat'};
+    fixture.extraRows=[{key:'other-chat',role:'assistant',kind:'agentMessage',turnId:'second-turn',
+      order:3,version:'1',text:'Second chat reply'}];
+    fixture.reply='accepted';
+    listRows.push({id,host:'local',title:fixture.meta.title});
+    await openChat(id,'local');
+  });
+  await expect(page.locator('#messages').getByText('Second chat reply',{exact:true})).toBeVisible();
+  await input.fill('Second chat draft');
+  await expect(send).toBeEnabled();
+  await page.evaluate(()=>sendControlsFixture.releaseForegroundReply());
+  await send.click();
+  await expect(input).toHaveValue('');
+  expect(await page.evaluate(()=>sendControlsFixture.writes.map(({text,mode})=>({text,mode})))).toEqual([
+    {text:'Second chat draft',mode:'send'}
+  ]);
+  await expect(page.locator('#messages').getByText('Latest reply after returning to the chat',{exact:true})).toHaveCount(0);
+});
+
+test('an Android network change replaces a stalled live watch while staying online',async({page})=>{
+  await prepare(page,[],true);
+  await page.waitForFunction(()=>sendControlsFixture.watching);
+  await installNativeOffline(page);
   await page.evaluate(()=>{
     const fixture=sendControlsFixture;
     fixture.networkState=epoch=>window.CodexBridgeNativeOffline.receive('__BRIDGE_CLIPBOARD_TOKEN__',

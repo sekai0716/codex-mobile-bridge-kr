@@ -177,16 +177,17 @@ class ChatTimelineSync {
         this.needsRefill=false;
       }
       if(result?.error)throw result.error;
+      const revisionAtRead=!this.target.offline&&!window.OfflineChatReader?.enabled?this.host.submissionRevision:undefined;
       const page=result?.page||await this.readRecent(source);
       if(!page||!this.active()||this.reconnecting)return;
       if(!Array.isArray(page.index))throw Object.assign(Error('Session sync is unavailable'),{status:404});
       this.enabled=true;
-      this.mergeRecent(page);
+      this.mergeRecent(page,result?.page?undefined:revisionAtRead);
       return true;
     })().finally(()=>{this.starting=null;window.BridgeSyncPrefetch?.settled(scope,this.target.focusToken);});
     return this.starting;
   }
-  mergeRecent(page){
+  mergeRecent(page,submissionRevision){
     const latestTurn=(page.meta||page.session)?.latestUserTurnId;
     if(this.retiredEditTurns?.has(latestTurn))return;
     const edit=this.confirmedEdit(page);
@@ -217,6 +218,7 @@ class ChatTimelineSync {
     }
     // 화면에 적용하거나 보류한 페이지의 버전만 감시에 넘긴다.
     this.version=page.sourceVersion||this.version;
+    this.host.confirmSubmissionSnapshot?.(page.meta||page.session,submissionRevision);
   }
   refreshAfterEdit(row,text,replacementTurnId,prior){
     if(this.abort.signal.aborted||!this.host.active()||this.target.authorized?.()===false)return;
@@ -725,7 +727,7 @@ class ChatTimelineSync {
     document.addEventListener('visibilitychange',lifecycle);
     try{
       while(!this.abort.signal.aborted){
-        if(!watchActive()||this.needsRefill){await this.pause(350);continue;}
+        if(!watchActive()||this.needsRefill&&!this.host.submissionRefreshPending){await this.pause(350);continue;}
         const meta=this.value?.session||this.value?.meta;
         const live=meta?.status==='active'||meta?.requests?.length;
         let delay=live?500:2400;
@@ -736,8 +738,9 @@ class ChatTimelineSync {
             if(await this.start(this.enabled?'live':'manual'))recoverRecent=false;
             this.refreshHistory();
           }else{
-            const params=this.version?{ifVersion:this.version}:{},start=Date.now();
-            if(!live&&this.version&&this.waitSupported!==false)params.waitMs=8000;
+            const needSubmissionState=this.host.submissionRefreshPending;
+            const params=this.version&&!needSubmissionState?{ifVersion:this.version}:{},start=Date.now();
+            if(!live&&params.ifVersion&&this.waitSupported!==false)params.waitMs=8000;
             const watch=this.watch=new AbortController();
             let update;
             try{update=await this.read('watch',params,'live',watch.signal);}
@@ -747,10 +750,11 @@ class ChatTimelineSync {
               throw error;
             }finally{this.watch=null;}
             if(watch.signal.aborted)continue;
-            if(watchActive()&&update&&!update.notModified&&update.version!==this.version){
+            if(watchActive()&&update&&!update.notModified&&(needSubmissionState||update.version!==this.version)){
+              const revisionAtRead=this.host.submissionRevision;
               const page=await this.readRecent('live');
               if(page&&watchActive()){
-                this.mergeRecent(page);
+                this.mergeRecent(page,revisionAtRead);
                 this.refreshHistory();
               }
             }

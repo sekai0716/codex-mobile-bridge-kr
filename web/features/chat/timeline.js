@@ -198,8 +198,8 @@ class ChatSendRender {
 // History and live changes share stable keys, but never share a request queue.
 class ChatTimeline {
   static clearCache(key){if(key)recentTimelinePages.delete(key);else recentTimelinePages.clear();window.BridgeChatHistoryCache?.forget(key);}
-  constructor({url, request, renderMeta, renderCachedContext, renderText, status, onAction, onFile, onReady, canEdit = () => true, elements = {}, active = () => true, cacheKey = '', syncTarget, initialSync}) {
-    Object.assign(this,{url,request,renderMeta,renderCachedContext,renderText,status,onAction,onFile,onReady,active,cacheKey,syncTarget});
+  constructor({url, request, renderMeta, renderCachedContext, renderText, status, onAction, onFile, onReady, onSubmissionAvailability, canEdit = () => true, elements = {}, active = () => true, cacheKey = '', syncTarget, initialSync}) {
+    Object.assign(this,{url,request,renderMeta,renderCachedContext,renderText,status,onAction,onFile,onReady,active,cacheKey,syncTarget,onSubmissionAvailability});
     this.canEdit=()=>!this.cached&&canEdit();
     this.viewport=elements.viewport||document.getElementById('timeline');
     this.container=elements.container||document.getElementById('messages');
@@ -212,6 +212,7 @@ class ChatTimeline {
     this.files=new Map();this.sequence=-1;this.epoch='';this.before=null;this.hasMore=false;
     this.busy=false;this.generation=0;this.windowRevision=0;this.following=true;this.lastTop=0;this.retryCount=0;
     if(syncTarget)this.sync=new ChatTimelineSync({target:syncTarget,initial:initialSync,host:this});
+    if(onSubmissionAvailability)this.observeSubmissionForeground();
     this.showReasoning=document.documentElement.dataset.showReasoning!=='false';
     this.showProcess=document.documentElement.dataset.showProcess!=='false';
     this.showToolImages=document.documentElement.dataset.showToolImages!=='false';
@@ -265,7 +266,54 @@ class ChatTimeline {
     // The keyboard and composer can resize the viewport without changing message content.
     this.resize.observe(this.viewport);
   }
-  dispose(){this.abort.abort();this.sync?.dispose();this.sendRender?.dispose();window.BridgeMermaidCards?.clearScope(this.mermaidScope);clearTimeout(this.startRetry);clearTimeout(this.agentTimer);this.strictReviewNotice?.remove();this.resize.disconnect();this.viewport.removeEventListener('scroll',this.onScroll);this.viewport.removeEventListener('click',this.onActivityClick,true);this.viewport.removeEventListener('wheel',this.onWheel);this.viewport.removeEventListener('touchstart',this.onTouchStart);this.viewport.removeEventListener('touchmove',this.onTouchMove);this.newer.hidden=true;}
+  dispose(){this.abort.abort();this.legacyWatch?.abort();this.sync?.dispose();this.sendRender?.dispose();window.BridgeMermaidCards?.clearScope(this.mermaidScope);clearTimeout(this.startRetry);clearTimeout(this.agentTimer);this.strictReviewNotice?.remove();this.resize.disconnect();this.viewport.removeEventListener('scroll',this.onScroll);this.viewport.removeEventListener('click',this.onActivityClick,true);this.viewport.removeEventListener('wheel',this.onWheel);this.viewport.removeEventListener('touchstart',this.onTouchStart);this.viewport.removeEventListener('touchmove',this.onTouchMove);this.newer.hidden=true;}
+  static submissionLifecycle(){
+    if(this.submissionPage)return this.submissionPage;
+    // 전송 준비 중 다른 채팅을 열어 이전 타임라인이 정리되어도 이 페이지의 복귀 시점은 계속 추적한다.
+    let pageHidden,networkAvailable,networkEpoch;
+    const page=this.submissionPage={revision:0,changes:new EventTarget(),
+      foreground:()=>!pageHidden&&networkAvailable!==false&&window.BridgeChatSync.foreground()&&!window.OfflineChatReader?.enabled};
+    // Android의 네이티브 이벤트와 visibilitychange가 같은 복귀를 알린다. 양쪽 모두 활성화된 후 재조회한다.
+    let foreground=page.foreground();
+    const changed=event=>{
+      if(event.type==='pagehide')pageHidden=true;
+      if(event.type==='pageshow')pageHidden=false;
+      let routeChanged=event.type==='bridge-channel-changed';
+      if(event.type==='codexbridge-native-offline-state'){
+        const {networkAvailable:available,networkEpoch:epoch}=event.detail||{};
+        if(typeof available==='boolean')networkAvailable=available;
+        if(epoch){routeChanged||=!!networkEpoch&&networkEpoch!==epoch;networkEpoch=epoch;}
+      }
+      const next=page.foreground();
+      if(next===foreground&&!routeChanged)return;
+      foreground=next;
+      page.revision++;
+      page.changes.dispatchEvent(new Event('change'));
+    };
+    for(const event of ['bridge-chat-foreground','codexbridge-native-offline-state','bridge-channel-changed','pagehide','pageshow','online','offline'])
+      window.addEventListener(event,changed);
+    document.addEventListener('visibilitychange',changed);
+    document.addEventListener('bridge-hot-offline',changed);
+    return page;
+  }
+  observeSubmissionForeground(){
+    const page=this.submissionPage=ChatTimeline.submissionLifecycle();
+    page.changes.addEventListener('change',()=>{
+      this.submissionRefreshPending=true;
+      this.legacyWatch?.abort();
+      if(page.foreground())this.sync?.refreshLatest();
+      this.onSubmissionAvailability();
+    },{signal:this.abort.signal});
+  }
+  get submissionRevision(){return this.submissionPage?.revision;}
+  submissionForeground(){return this.submissionPage?.foreground()===true;}
+  confirmSubmissionSnapshot(meta,revision){
+    // 조회를 시작한 뒤 한 번 더 화면을 벗어났다면 해당 응답으로 전송을 허용할 수 없다.
+    if(!this.submissionRefreshPending||revision!==this.submissionRevision||!this.active()||!this.submissionForeground()||
+      this.syncTarget?.offline||this.syncTarget?.authorized?.()===false||meta?.loadingHistory||typeof meta?.status!=='string')return;
+    this.submissionRefreshPending=false;
+    this.onSubmissionAvailability();
+  }
   beginSendRender(options){this.sendRender??=new ChatSendRender(this);return this.sendRender.begin(options);}
   confirmQueueRow(requestId,node){this.sendRender?.queueRow(requestId,node);}
   atBottom(){return chatFollowsLatest(this.viewport);}
@@ -380,7 +428,7 @@ class ChatTimeline {
     this.sendRender?.schedule();
     requestAnimationFrame(()=>this.suppress=false);
   }
-  read(action,params={}){return this.request(this.url(action)+'&'+new URLSearchParams(params),undefined,this.abort.signal);}
+  read(action,params={},signal=this.abort.signal){return this.request(this.url(action)+'&'+new URLSearchParams(params),undefined,signal);}
   async start(){
     if(this.sync){
       const sync=this.sync;this.historyStatus();
@@ -398,9 +446,10 @@ class ChatTimeline {
     });
     this.older.hidden=false;this.older.disabled=true;this.older.textContent=timelineText('正在读取最近内容…');
     try{
+      const revision=this.submissionRevision;
       const page=await this.read('timeline',{limit:20});
       if(this.abort.signal.aborted)return;
-      this.apply(page,true);this.updates();
+      this.apply(page,true);this.confirmSubmissionSnapshot(page.meta,revision);this.updates();
       if(this.hasMore&&page.rows.length&&page.rows.every(row=>chatActivityKind(row)))this.loadOlder(100);
     }catch(e){if(this.abort.signal.aborted)return;this.older.disabled=false;this.older.textContent=timelineText('读取失败，点击重试');this.status(e.message);this.startRetry=setTimeout(()=>this.start(),3000);}
     finally{this.starting=false;}
@@ -831,17 +880,25 @@ class ChatTimeline {
     this.syncRows();
   }
   async updates(){
-    let after=this.sequence,through='',snapshot=null;
+    let after=this.sequence,through='',snapshot=null,revision=this.submissionRevision;
     while(!this.abort.signal.aborted){
-      if(!this.active()){await this.pause(1000);continue;}
+      if(!this.active()||this.submissionRefreshPending&&!this.submissionForeground()){
+        await this.pause(1000);continue;
+      }
+      // 복귀 전 진행하던 페이지 순회는 마지막으로 완료한 변경 번호부터 다시 읽는다.
+      if(revision!==this.submissionRevision){revision=this.submissionRevision;through='';snapshot=null;}
+      const watch=this.legacyWatch=new AbortController();
       try{
         const generation=this.generation,windowRevision=this.windowRevision;
-        const page=await this.read('changes',{after,epoch:this.epoch,start:this.before||'',paged:1,through});
+        const page=await this.read('changes',{after,epoch:this.epoch,start:this.before||'',paged:1,through},watch.signal);
         if(this.abort.signal.aborted)return;
+        if(watch.signal.aborted)continue;
         if(generation!==this.generation||windowRevision!==this.windowRevision){after=-1;through='';snapshot=null;continue;}
         // History may have expanded the window while this poll was in flight.
         // Polls never replace the oldest loaded cursor.
+        const fresh=page.reset||page.sequence>=this.sequence;
         this.apply(page,!!page.reset);
+        if(fresh&&!page.next)this.confirmSubmissionSnapshot(page.meta,revision);
         if(page.reset){after=this.sequence;through='';snapshot=null;}
         else{
           snapshot=snapshot===null?page.sequence:Math.min(snapshot,page.sequence);
@@ -850,7 +907,8 @@ class ChatTimeline {
           if(!through){after=snapshot;snapshot=null;}
         }
         await this.pause(through?0:200);
-      }catch(e){if(this.abort.signal.aborted)return;this.status(timelineText('重新连接中'));await this.pause(3000);}
+      }catch(e){if(this.abort.signal.aborted)return;if(!watch.signal.aborted){this.status(timelineText('重新连接中'));await this.pause(3000);}}
+      finally{this.legacyWatch=null;}
     }
   }
   pause(ms){return new Promise(resolve=>{const done=()=>{clearTimeout(timer);this.abort.signal.removeEventListener('abort',done);resolve();};const timer=setTimeout(done,ms);this.abort.signal.addEventListener('abort',done,{once:true});});}

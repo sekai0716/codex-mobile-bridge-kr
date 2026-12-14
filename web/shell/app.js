@@ -299,7 +299,7 @@ desktopSessions.onListReady=(provider,value)=>{clientNavigation.acknowledgeList(
 }));window.BridgeFeatures?.prefetchChat();};
 async function uploadAttachment(key,id,file){const separator=key.indexOf('|'),host=key.slice(0,separator),thread=key.slice(separator+1);const response=await fetch(sessionUrl(thread,'uploads',host)+'&id='+encodeURIComponent(id)+'&name='+encodeURIComponent(file.name),{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/octet-stream','X-CSRF-Token':csrf},body:file});const result=await response.json();if(!response.ok){if(response.status===401)authLost();const error=Error(result.error||t('附件上传失败，请重试'));error.retryable=response.status>=500||response.status===429;throw error;}return result;}
 async function uploadAttachmentWithRetry(key,id,file){if(window.BridgeSharedRelay)return uploadAttachment(key,id,file);let last;for(let attempt=0;attempt<3;attempt++){try{return await uploadAttachment(key,id,file);}catch(error){last=error;if(error.name==='AbortError'||error.retryable===false||attempt===2)throw error;await new Promise(resolve=>setTimeout(resolve,400*(attempt+1)));}}if(last instanceof TypeError)last.message=t('附件上传中断，请重试');throw last;}
-const attachments=new ChatAttachments({root:$('attachment-list'),button:$('attach-button'),anchor:()=>composerToolbar.anchor('attachments'),menuChoices:()=>composerToolbar.addChoices(),input:$('attachment-input'),chooseReference:()=>window.BridgeFileActions.pickReference(workbench),paste:$('message'),drop:$('composer'),preview:(key,id)=>{const at=key.indexOf('|'),host=key.slice(0,at),thread=key.slice(at+1);return hostUrl(sessionUrl(thread,'uploads/'+encodeURIComponent(id)+'/preview',host));},onDraftChange:()=>composerToolbar?.saveOfflineDraft(),onChange:()=>{if(currentId)$('send').disabled=sending||!attachments.ready()||!state||state.loadingHistory||state.activating||!currentAccess().canSend;composerToolbar?.requestSync();},thumbnail:async(key,id,file)=>{
+const attachments=new ChatAttachments({root:$('attachment-list'),button:$('attach-button'),anchor:()=>composerToolbar.anchor('attachments'),menuChoices:()=>composerToolbar.addChoices(),input:$('attachment-input'),chooseReference:()=>window.BridgeFileActions.pickReference(workbench),paste:$('message'),drop:$('composer'),preview:(key,id)=>{const at=key.indexOf('|'),host=key.slice(0,at),thread=key.slice(at+1);return hostUrl(sessionUrl(thread,'uploads/'+encodeURIComponent(id)+'/preview',host));},onDraftChange:()=>composerToolbar?.saveOfflineDraft(),onChange:()=>{if(currentId)refreshComposerSendControl();else composerToolbar?.requestSync();},thumbnail:async(key,id,file)=>{
   const separator=key.indexOf('|'),host=key.slice(0,separator),thread=key.slice(separator+1);
   const image=await attachments.thumbnailBlob(file);
   const response=await fetch(sessionUrl(thread,'uploads/'+encodeURIComponent(id)+'/thumb',host)+'&width='+image.width+'&height='+image.height,{method:'POST',credentials:'same-origin',headers:{'Content-Type':image.mime,'X-CSRF-Token':csrf},body:image.data});
@@ -1288,7 +1288,7 @@ async function openChat(id,host="local",sideWorkspace=null){
   const staleOfflineView=chatTimeline?.syncTarget?.offline&&!window.OfflineChatReader?.enabled;
   if(currentId===id&&currentHost===host&&chatTimeline&&!chatTimeline.abort.signal.aborted&&!staleOfflineView){
     chatTimeline.openGeneration=openGeneration;
-    workbench.select(workbench.current?.chatId===workbench.current?.id?'chat':'child:'+id);$('app').classList.add('chat-open');renderChatTitle();window.BridgePresentation?.openChat();browserNavigation.sync();reportVisibleChat();return;
+    workbench.select(workbench.current?.chatId===workbench.current?.id?'chat':'child:'+id);$('app').classList.add('chat-open');refreshComposerSendControl();renderChatTitle();window.BridgePresentation?.openChat();browserNavigation.sync();reportVisibleChat();return;
   }
   chatTimeline?.cancelWatch?.();
   let route, routeAccess;
@@ -1339,6 +1339,7 @@ if(offline!==nowOffline){
   initialSync=syncTarget?window.BridgeChatSync.begin(syncTarget,active):null;
 }
 timeline=chatTimeline=new ChatTimeline({cacheKey,active,syncTarget,initialSync,
+  onSubmissionAvailability:()=>{if(active())refreshComposerSendControl();},
   renderCachedContext:usage=>{
     if(active()&&listIdentity===authIdentity&&(!state||state.loadingHistory&&!state.contextUsage)){
       renderCodexContext({...usage,id,draftAccountIdentity:state?.draftAccountIdentity,preview:true,offline});
@@ -1516,7 +1517,7 @@ function renderState(view){
   const nativeClient=clientNavigation?.managementClients().find(client=>client.id==='codex');
   $('initialize-codex').hidden=view.connected||currentHost!=='local'||access.source!=='desktop'||nativeClient?.canInitializeDesktop!==true;
   renderCodexProgress(view);$('stop').hidden=view.status!=='active'||!view.connected||!access.canInterrupt;
-  $('send').disabled=view.loadingHistory||view.activating||sending||!attachments.ready()||!access.canSend;
+  refreshComposerSendControl();
   $('message').disabled=limited&&!access.canSend;
   $('attach-button').disabled=limited&&!access.canSend;
   $('model-button').disabled=!window.BridgeOfflineReads?.active()&&limited&&!access.canChangeModel;
@@ -1961,7 +1962,12 @@ function renderQueue(rows){
   }
 }
 function composerCanSend(){
-  return !!state&&!state.loadingHistory&&!state.activating&&currentAccess().canSend;
+  return !!state&&!state.loadingHistory&&!state.activating&&currentAccess().canSend&&
+    !!chatTimeline?.active()&&!chatTimeline.submissionRefreshPending&&chatTimeline.submissionForeground();
+}
+function refreshComposerSendControl(){
+  $('send').disabled=sending||!composerCanSend()||!attachments.ready();
+  composerToolbar?.requestSync();
 }
 function uuid(){const bytes=crypto.getRandomValues(new Uint8Array(16));bytes[6]=(bytes[6]&15)|64;bytes[8]=(bytes[8]&63)|128;const h=[...bytes].map(x=>x.toString(16).padStart(2,'0')).join('');return h.slice(0,8)+'-'+h.slice(8,12)+'-'+h.slice(12,16)+'-'+h.slice(16,20)+'-'+h.slice(20);}
 $('composer').onsubmit=async event=>{
@@ -2011,9 +2017,10 @@ $('composer').onsubmit=async event=>{
   const sameLegacy=matchingLegacy&&['text','mode','workMode','skills','attachments','references','uiLocale'].every(field=>JSON.stringify(legacy[field])===JSON.stringify(body[field]));
   const attempt=uuid(),target=currentId,targetHost=currentHost;
   const timeline=chatTimeline,gateway=draftGateway,draftAccount=state?.draftAccountIdentity;
+  const submissionRevision=timeline.submissionRevision,accountRevision=codexAccountRevision;
   const current=()=>chatTimeline===timeline&&!timeline?.abort?.signal.aborted&&draftGateway===gateway&&currentId===target&&currentHost===targetHost&&
-    state?.draftAccountIdentity===draftAccount&&scope?.account===codexDraftScope?.account;
-  let pending,trace,usedDurable=false;
+    codexAccountRevision===accountRevision&&state?.draftAccountIdentity===draftAccount&&scope?.account===codexDraftScope?.account;
+  let pending,trace,usedDurable=false,dispatched=false;
   sending=true;
   try{
     if(matchingLegacy&&legacy.text===body.text&&!sameLegacy){$('send-error').textContent=t('이전 전송이 아직 확인되지 않았습니다. 채팅 기록을 확인하거나 확인되지 않은 기록을 먼저 해결하세요.');renderQueue(state?.submissions||[]);messageManagement?.reconcile();return;}
@@ -2021,8 +2028,15 @@ $('composer').onsubmit=async event=>{
     if(pending?.blocked){$('send-error').textContent=t('이전 전송이 아직 확인되지 않았습니다. 채팅 기록을 확인하거나 확인되지 않은 기록을 먼저 해결하세요.');renderQueue(state?.submissions||[]);messageManagement?.reconcile();return;}
     if(!pending){pending=sameLegacy?legacy:{id:uuid(),gateway:draftGateway,target:submittedKey,account:scope?.account||'',...body};
       pending={...pending,attempts:[...(sameLegacy&&Array.isArray(legacy.attempts)?legacy.attempts:[]),attempt],untracked:!!(sameLegacy&&(legacy.untracked||!Array.isArray(legacy.attempts)))};composerDrafts.temporaryPending.set(legacyKey,pending);try{sessionStorage.setItem(legacyKey,JSON.stringify(pending));}catch{} }
+    // 기록을 저장하는 동안 앱이나 계정이 바뀌면 이전 확인은 만료된다. 다른 채팅을
+    // 열었으면 이미 선택한 전송은 원래 대상으로 유지하고, 새 화면의 모드를 사용하지 않는다.
+    const sameChat=currentId===target&&currentHost===targetHost;
+    if(draftGateway!==gateway||codexAccountRevision!==accountRevision||!timeline.submissionForeground()||
+      submissionRevision!==timeline.submissionRevision||sameChat&&(!current()||!composerCanSend()||mode!==composerToolbar.actionMode()))
+      throw Error(t('客户端状态已变化，请重试'));
     attachments.setLocked(true);renderCodexWorkModes(state,mode);$('send').disabled=true;$('send-error').textContent='';
     if(workMode!=='goal')trace=startCodexSendRender(timeline,current,attempt,mode,pending.id,startedAt);
+    dispatched=true;
     const result=await api(sessionUrl(target,'send',targetHost),{...body,id:pending.id,...(trace?{diagnosticAttempt:attempt}:{})},undefined,current,false,{confirmSend:true});
     const outcome=['accepted','queued'].includes(result.status)?result.status:result.status==='ignored'?'rejected':'unknown';
     const nativeTurn=mode==='send'&&outcome==='accepted'?(result.result?.turn?.id||result.result?.turnId):undefined;
@@ -2051,17 +2065,17 @@ $('composer').onsubmit=async event=>{
   }catch(error){
     // Only an explicit pre-submission rejection permits changing this request.
     // Unknown delivery and network failures retain their original pending ID.
-    const rejected=error.status===400&&error.code==='send_not_submitted';
+    const rejected=!dispatched||error.status===400&&error.code==='send_not_submitted';
     trace?.response(rejected?'rejected':'unknown');
-    if(rejected){
-      refreshCodexSubmissionState(timeline,current);
+    if(rejected&&pending){
+      if(dispatched)refreshCodexSubmissionState(timeline,current);
       if(usedDurable)await composerDrafts.settleSend(scope,pending.id,attempt,'reject');
       else {let saved=composerDrafts.temporaryPending.get(legacyKey);try{saved=JSON.parse(sessionStorage.getItem(legacyKey))||saved;}catch{}if(saved?.id===pending.id&&saved.attempts?.includes(attempt)){saved.attempts=saved.attempts.filter(value=>value!==attempt);if(!saved.untracked&&!saved.attempts.length){composerDrafts.temporaryPending.delete(legacyKey);try{sessionStorage.removeItem(legacyKey);}catch{}}else{composerDrafts.temporaryPending.set(legacyKey,saved);try{sessionStorage.setItem(legacyKey,JSON.stringify(saved));}catch{}}}}
     }
     if(current()){$('send-error').textContent=t(error.code==='bridge_route_write_unconfirmed'?'消息可能已送达，请检查聊天记录。再次点击不会重复提交。':error.message);window.BridgePresentation?.showError();}
-    if(error.code!=='send_not_submitted'&&current())await messageManagement?.reconcile();
+    if(!rejected&&current())await messageManagement?.reconcile();
   }
-  finally{sending=false;attachments.setLocked(!!window.OfflineChatReader?.enabled);renderCodexWorkModes();$('send').disabled=!state||state.loadingHistory||state.activating||!attachments.ready()||!currentAccess().canSend;composerToolbar.requestSync?.();}
+  finally{sending=false;attachments.setLocked(!!window.OfflineChatReader?.enabled);renderCodexWorkModes();refreshComposerSendControl();}
 };
 $('message').onkeydown=event=>{if(event.key==='Enter'&&(event.metaKey||event.ctrlKey)){event.preventDefault();$('composer').requestSubmit();}};
 function chatCommandActions(chat,provider,button){
@@ -2069,7 +2083,7 @@ function chatCommandActions(chat,provider,button){
   const context=sessionMenuContext(chat,provider);
   return ComposerCommands.session(context,view=>getSessionMenu().show(context,{element:button},view));
 }
-composerToolbar=new ComposerToolbar({form:$('composer'),tools:$('composer').querySelector('.composer-tools'),bottom:$('composer').querySelector('.compose-bottom'),actions:$('composer').querySelector('.compose-actions'),input:$('message'),body:$('composer-body'),hint:$('mode-hint'),onPreferenceChange:()=>renderCodexWorkModes(),sendState:()=>({running:state?.status==='active',hasDraft:!!$('message').value.trim()||attachments.rows.length>0||!!codexQuotes?.quotes.length,pending:sending,sending}),workMode:$('work-mode'),contextExtras:{before:fastModeToggle.button},controls:{model:$('model-button'),quota:codexQuota.root,skills:$('skills-button'),permissions:$('permissions-button'),context:contextUsageControl.button,attachments:$('attach-button'),sendMode:$('send-mode')}});
+composerToolbar=new ComposerToolbar({form:$('composer'),tools:$('composer').querySelector('.composer-tools'),bottom:$('composer').querySelector('.compose-bottom'),actions:$('composer').querySelector('.compose-actions'),input:$('message'),body:$('composer-body'),hint:$('mode-hint'),onPreferenceChange:()=>renderCodexWorkModes(),sendState:()=>({running:state?.status==='active',hasDraft:!!$('message').value.trim()||attachments.rows.length>0||!!codexQuotes?.quotes.length,pending:sending||chatTimeline?.submissionRefreshPending,checkingState:!!chatTimeline?.submissionRefreshPending,sending}),workMode:$('work-mode'),contextExtras:{before:fastModeToggle.button},controls:{model:$('model-button'),quota:codexQuota.root,skills:$('skills-button'),permissions:$('permissions-button'),context:contextUsageControl.button,attachments:$('attach-button'),sendMode:$('send-mode')}});
 document.addEventListener('bridge-hot-offline',()=>{
   if(isCodexClient(clientNavigation.provider)&&currentId){
     syncCodexOfflineComposer();

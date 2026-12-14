@@ -148,6 +148,7 @@
       }
       finished();
       if(!ownsView())return false;
+      const submissionRevision=view.submissionRevision;
       const fresh=await view.syncRead('recent',{},'manual',signal);
       if(!ownsView()||!sync.active()||signal.aborted||!Array.isArray(fresh?.index))return false;
       target.offline=false;
@@ -156,7 +157,7 @@
       const keep=stayed();
       view.before=keep?original.before:fresh.before;
       view.hasMore=keep?original.hasMore:fresh.hasMore;
-      await view.mergeSyncRecent(fresh,'manual');
+      await view.mergeSyncRecent(fresh,submissionRevision);
       merged=true;
       return true;
     }finally{

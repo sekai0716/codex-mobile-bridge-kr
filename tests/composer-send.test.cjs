@@ -8,19 +8,20 @@ function storage(){const values=new Map();return {getItem:key=>values.get(key)??
 // Model the serialization seam here; the browser fixture exercises real IDB.
 function coordinator(){let tail=Promise.resolve();return update=>{const result=tail.then(()=>update(true));tail=result.catch(()=>{});return result;};}
 let tabSequence=0;
+function visibleTimeline(sync={refreshLatest(){}}){return {active:()=>true,submissionForeground:()=>true,submissionRevision:0,sync};}
 function fixture({durable=true,request,local=storage(),temporary=storage(),coordinate=coordinator()}={}){
   const drafts=new ComposerDrafts(local,{});drafts.coordinate=coordinate;
   const scope={gateway:'gateway',provider:'codex',account:'account',host:'local',session:'fixture'};
   const nodes={composer:{},message:{value:'same text'},'send-mode':{value:'send'},send:{},'send-error':{}};
   const calls=[];let sequence=0;const tab=++tabSequence;
   const context={composerToolbar:{actionMode:()=>nodes['send-mode'].value==='auto'
-      ?deriveComposerAction({running:context.state.status==='active'}).mode:nodes['send-mode'].value},
+      ?deriveComposerAction({running:context.state.status==='active'}).mode:nodes['send-mode'].value,requestSync(){}},
     $:id=>nodes[id],t:value=>value,BridgeI18n:{locale:()=> 'ko-KR'},performance,
-    codexQuotes:null,sending:false,currentId:'fixture',currentHost:'local',state:{},chatTimeline:null,currentAccess:()=>({canSend:true}),
+    codexQuotes:null,sending:false,currentId:'fixture',currentHost:'local',state:{},chatTimeline:visibleTimeline(),currentAccess:()=>({canSend:true}),
     attachments:{ready:()=>true,ids:()=>['attachment'],references:()=>[],rows:[{id:'attachment'}],setLocked(){},clear(){}},
     renderCodexWorkModes(){},workModes:{value:()=> 'default',render(){},submitted(){}},invalidSkills:new Set(),selectedSkills:new Set(['skill']),
     codexProvisionalDrafts:new Map(),composerDrafts:drafts,codexDraftScope:durable?scope:null,messageManagement:null,renderQueue(){},
-    sessionStorage:temporary,draftGateway:'gateway',chatKey:()=> 'local|fixture',uuid:()=> 'submission-'+tab+'-'+(++sequence),
+    sessionStorage:temporary,draftGateway:'gateway',codexAccountRevision:0,chatKey:()=> 'local|fixture',uuid:()=> 'submission-'+tab+'-'+(++sequence),
     saveDraft:()=>drafts.save(scope,{text:nodes.message.value,skills:['skill'],quotes:context.codexQuotes?.quotes||[]}),
     bumpRecency(){},renderSkillPills(){},restoringComposer:false,window:{BridgePresentation:{showError(){}}},sessionUrl:()=> '/synthetic/send',toast(){},
     api:async(url,body)=>{calls.push(body);return request?request(body):{status:'unknown'};}};
@@ -37,15 +38,16 @@ function fixture({durable=true,request,local=storage(),temporary=storage(),coord
 }
 
 test('late acknowledgement refreshes the matching chat and account only',async()=>{
-  for(const change of ['none','account','gateway','view']){
+  for(const change of ['none','account','account revision','gateway','view']){
     let receipt,refreshes=0;
     const ui=fixture({request:()=>new Promise(resolve=>receipt=resolve)});
-    ui.context.chatTimeline={sync:{refreshLatest(){refreshes++;}}};
+    ui.context.chatTimeline=visibleTimeline({refreshLatest(){refreshes++;}});
     const task=ui.submit();
     while(!receipt)await new Promise(setImmediate);
     if(change==='account')ui.context.state={draftAccountIdentity:'other'};
+    if(change==='account revision')ui.context.codexAccountRevision++;
     if(change==='gateway')ui.context.draftGateway='other';
-    if(change==='view')ui.context.chatTimeline={sync:{refreshLatest(){refreshes++;}}};
+    if(change==='view')ui.context.chatTimeline=visibleTimeline({refreshLatest(){refreshes++;}});
     receipt({status:'accepted'});await task;
     assert.equal(ui.calls.length,1);
     assert.equal(refreshes,change==='none'?1:0);
@@ -59,7 +61,7 @@ test('rejected steer refreshes the active state before draft rejection finishes 
   let finish,refreshes=0;
   const settle=ui.drafts.settleSend.bind(ui.drafts);
   ui.drafts.settleSend=(...args)=>new Promise(resolve=>{finish=()=>resolve(settle(...args));});
-  ui.context.chatTimeline={sync:{refreshLatest(){refreshes++;}}};
+  ui.context.chatTimeline=visibleTimeline({refreshLatest(){refreshes++;}});
   const task=ui.submit();
   while(!finish)await new Promise(setImmediate);
   assert.equal(refreshes,1);
@@ -164,6 +166,19 @@ test('waiting registration locks double-clicks and captures original target',asy
   ui.context.sessionUrl=(target,action,host)=>{assert.equal(target,'fixture');assert.equal(host,'local');return '/synthetic/send';};
   const task=ui.submit();await ui.submit();ui.context.currentId='another-chat';ui.context.currentHost='another-host';unlock();await task;
   assert.equal(ui.calls.length,1);
+});
+
+test('a foreground change cancels a staged send even after opening another chat',async()=>{
+  let unlock;const wait=new Promise(resolve=>unlock=resolve);
+  const ui=fixture({coordinate:async update=>{await wait;return update(true);}});
+  const original=ui.context.chatTimeline;
+  const task=ui.submit();
+  ui.context.currentId='another-chat';ui.context.chatTimeline=visibleTimeline();
+  original.submissionRevision++;
+  unlock();await task;
+  assert.equal(ui.calls.length,0);
+  assert.equal(ui.pending(),null);
+  assert.equal(ui.drafts.load(ui.scope).text,'same text');
 });
 
 test('editing while confirmation waits preserves the current composer',async()=>{
