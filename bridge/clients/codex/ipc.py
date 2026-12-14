@@ -111,6 +111,7 @@ class DesktopIPC:
         "thread-follower-submit-mcp-server-elicitation-response": 1,
         "thread-stream-following-changed": 1,
         "native-metadata": 0,
+        "native-browser": 0,
     }
 
     def __init__(self, path, on_event=None, on_disconnect=None, *, codex_home=None):

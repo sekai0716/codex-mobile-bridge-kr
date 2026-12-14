@@ -113,6 +113,14 @@ class DesktopStdio:
                     or params.get('detail') not in (None, 'toolsAndAuthOnly')):
                 raise AppServerRequestNotSent('原生元数据操作不受支持')
             params = {**params, 'detail': 'toolsAndAuthOnly'}
+        return self._request_packet(method, params, timeout)
+
+    def browser(self, thread_id, body, timeout):
+        # 일반 메타데이터 호출에는 MCP 실행 권한을 주지 않는다.
+        from .browser_tabs import browser_call
+        return browser_call(self._request_packet, thread_id, body, timeout)
+
+    def _request_packet(self, method, params, timeout):
         future = Future()
         with self.lock:
             if self.closed or not self.ready:

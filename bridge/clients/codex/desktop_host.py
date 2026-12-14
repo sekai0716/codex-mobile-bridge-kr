@@ -563,6 +563,15 @@ class _Follower:
             return {'clientId': self.client_id, 'snapshotRefresh': True}
         if (message.get('sourceClientId') != self.client_id or message.get('hostId', 'local') != 'local'):
             raise AppServerRequestNotSent('原生桌面接入归属不匹配')
+        if method == 'native-browser':
+            # 게이트웨이에서 확인한 소유자와 같은 세대에서만 처리한다.
+            from .browser_tabs import validate
+            if set(params) != {'threadId', 'body'} or message.get('targetClientId') != self.owner:
+                raise AppServerRequestNotSent('Invalid browser request.')
+            thread_id = params['threadId']
+            validate(thread_id, params['body'])
+            self.sessions.client.request('thread/read', {'threadId': thread_id, 'includeTurns': False}, timeout=4)
+            return self.sessions.router.browser(thread_id, params['body'], timeout=20)
         if method == 'native-metadata':
             native_method = params.get('method')
             if native_method not in METADATA_METHODS:

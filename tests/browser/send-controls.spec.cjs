@@ -261,7 +261,7 @@ test('browser tab uses initial authentication while computer details are still l
   await page.route('**/api/auth',async route=>{
     if(++authReads>1)await refresh;
     const response=await route.fetch();
-    await route.fulfill({response,json:{...await response.json(),browserSharing:true}});
+    await route.fulfill({response,json:{...await response.json(),browserTabs:true}});
   });
   try{
     await prepare(page);
@@ -270,56 +270,182 @@ test('browser tab uses initial authentication while computer details are still l
   }finally{releaseRefresh();}
 });
 
-test('shared browser opens at readable scale and maps scaled input to the selected frame',async({page})=>{
+// PC 창 선택은 폐지됐다. 같은 주소를 쓰는 두 탭도 원본 탭 ID별로 분리해야 한다.
+async function prepareBrowserTabs(page){
   await page.route('**/api/auth',async route=>{
     const response=await route.fetch();
-    await route.fulfill({response,json:{...await response.json(),browserSharing:true}});
+    await route.fulfill({response,json:{...await response.json(),browserTabs:true}});
   });
+  await page.route('**/browser?*',route=>route.fulfill({json:{tabs:[]}}));
   await prepare(page);
   await page.evaluate(()=>{
-    const wb=window.BridgeWorkbench, request=wb.request.bind(wb), canvas=document.createElement('canvas');
-    canvas.width=1440;canvas.height=863;
-    const jpeg=canvas.toDataURL('image/jpeg').split(',')[1];
-    let control=false;
-    const fixture=window.browserShareFixture={ops:[],inputs:[],approved:false,idle:false};
-    wb.request=async(url, body, signal)=>{
-      if(!url.includes('/browser?'))return request(url,body,signal);
-      fixture.ops.push(body.op);
-      if(body.op==='start'||body.op==='status'&&!fixture.approved)return {pending:true};
-      if(body.op==='frame')return {width:1440,height:863,jpeg,frame:'current',control,canControl:fixture.idle};
-      if(body.op==='click'){fixture.inputs.push(body);return {applied:true};}
-      if(body.op==='take')control=true;
-      return {active:body.op!=='end',control,canControl:fixture.idle};
+    const wb=BridgeWorkbench, request=wb.request.bind(wb), canvas=document.createElement('canvas');
+    const fixture=window.attachedTabs={ops:[],tabs:[{id:'a',title:'Same page'},{id:'b',title:'Same page'}]};
+    wb.request=async(url,body,...args)=>{
+      if(!url.includes('/browser?'))return request(url,body,...args);
+      fixture.ops.push({...body,url});
+      if(body.op==='open'){
+        fixture.tabs.push({id:'new',title:'New tab'});
+        if(fixture.lost)throw Error('response lost');
+        return {opened:'new',tabs:structuredClone(fixture.tabs)};
+      }
+      const tabs=structuredClone(fixture.tabs);
+      if(body.op==='list')return {tabs};
+      if(body.op!=='frame')throw Error('unexpected operation');
+      if(!tabs.some(t=>t.id===body.tabId))throw Error('Browser tab closed');
+      canvas.width=body.tabId==='a'?1440:1200;canvas.height=863;
+      const data=canvas.toDataURL('image/jpeg').split(',')[1];
+      if(fixture.hold)await new Promise(resolve=>{fixture.release=resolve;});
+      return {tabs,tabId:body.tabId,mime:'image/jpeg',data};
     };
+    window.dispatchEvent(new Event('bridge-channel-changed'));
   });
+  await expect(page.getByRole('tab',{name:'Same page',exact:true})).toHaveCount(2);
+}
+
+test('attached browser restores existing tabs and shows only the selected frame at readable scale',async({page})=>{
+  await prepareBrowserTabs(page);
+  const tabs=page.getByRole('tab',{name:'Same page',exact:true});
+  expect(await page.evaluate(()=>attachedTabs.ops.every(op=>op.op==='list'))).toBe(true);
+  await tabs.first().click();
+  const panel=page.locator('.wb-browser-share:visible'),picture=panel.locator('img');
+  await expect(picture).toHaveCSS('width','1440px');
+  await expect(panel.getByRole('button',{name:'브라우저 창 공유'})).toHaveCount(0);
+  await panel.getByRole('button',{name:'전체 보기'}).click();
+  await expect.poll(()=>picture.evaluate(el=>el.clientWidth===el.parentNode.clientWidth)).toBe(true);
+  await picture.click();
+  await tabs.last().click();
+  await expect(picture).toHaveCSS('width','1200px');
+  await page.evaluate(()=>{attachedTabs.tabs.pop();window.dispatchEvent(new Event('bridge-channel-changed'));});
+  await expect(tabs).toHaveCount(1);
+  await expect(panel).toHaveCount(0);
+  expect(await page.evaluate(()=>attachedTabs.ops.every(op=>['list','frame'].includes(op.op)))).toBe(true);
+});
+
+for(const lost of [false,true])test('attached browser sends one open and reconciles the actual list, lost='+lost,async({page})=>{
+  await prepareBrowserTabs(page);
+  await page.evaluate(lost=>{attachedTabs.lost=lost;},lost);
   await page.getByRole('button',{name:'새 탭',exact:true}).click();
   await page.getByRole('dialog').getByRole('button',{name:'브라우저',exact:true}).click();
-  const panel=page.locator('.wb-browser-share:visible');
-  const status=panel.getByRole('status');
-  await panel.getByRole('button',{name:'브라우저 창 공유'}).click();
-  await expect(status).toContainText('공유할 창을 선택하세요.');
-  const picture=panel.locator('img');
-  await expect(picture).toBeHidden();
-  await expect.poll(()=>page.evaluate(()=>browserShareFixture.ops.includes('status'))).toBe(true);
-  await page.evaluate(()=>{browserShareFixture.approved=true;});
-  await expect(picture).toHaveCSS('width','1440px');
-  const takeControl=panel.getByRole('button',{name:'제어권 가져오기'});
-  await expect(takeControl).toBeDisabled();
-  await expect(status).toContainText('Codex 작업이 끝나면 조작할 수 있습니다.');
-  await page.evaluate(()=>{browserShareFixture.idle=true;});
-  await expect(takeControl).toBeEnabled();
-  await takeControl.click();
-  await panel.getByRole('button',{name:'전체 보기'}).click();
-  await page.waitForFunction(()=>BridgeWorkbench.activeBrowser?.frame==='current'&&!BridgeWorkbench.activeBrowser.busy);
-  await picture.evaluate(img=>{
-    const r=img.getBoundingClientRect();
-    img.dispatchEvent(new MouseEvent('click',{bubbles:true,clientX:r.left+r.width*.7,clientY:r.top+r.height*.6}));
+  const created=page.getByRole('tab',{name:'New tab',exact:true});
+  await expect(created).toBeVisible();
+  if(!lost)await expect(created).toHaveAttribute('aria-selected','true');
+  await page.evaluate(()=>window.dispatchEvent(new Event('bridge-channel-changed')));
+  expect(await page.evaluate(()=>attachedTabs.ops.filter(op=>op.op==='open').length)).toBe(1);
+});
+
+test('attached browser refreshes after hiding and the close button only hides the Bridge view',async({page})=>{
+  await prepareBrowserTabs(page);
+  const entry=page.locator('[data-tab="browser:a"]'),panel=page.locator('.wb-browser-share:visible');
+  await entry.getByRole('tab').click();
+  await expect(panel.locator('img')).toBeVisible();
+  await page.evaluate(()=>window.dispatchEvent(new Event('pagehide')));
+  await expect(panel.locator('img')).not.toHaveAttribute('src',/.+/);
+  await page.evaluate(()=>{
+    attachedTabs.tabs[0].title='Restored';
+    window.dispatchEvent(new Event('pageshow'));
   });
-  const [click]=await page.evaluate(()=>browserShareFixture.inputs);
-  expect(click.frame).toBe('current');expect(click.x).toBeCloseTo(.7,2);expect(click.y).toBeCloseTo(.6,2);
-  await panel.getByRole('button',{name:'공유 종료'}).click();
-  await expect(picture).toBeHidden();
-  expect(await page.evaluate(()=>browserShareFixture.ops.filter(op=>op==='start').length)).toBe(1);
+  await expect(entry.getByRole('tab')).toHaveText('Restored');
+  await expect(panel.locator('img')).toBeVisible();
+  await entry.getByRole('button',{name:'닫기'}).click();
+  await expect(entry).toHaveCount(0);
+  await page.evaluate(()=>{
+    attachedTabs.tabs[1].title='Refreshed';
+    window.dispatchEvent(new Event('bridge-channel-changed'));
+  });
+  await expect(page.getByRole('tab',{name:'Refreshed'})).toBeVisible();
+  await expect(entry).toHaveCount(0);
+  expect(await page.evaluate(()=>attachedTabs.ops.every(op=>['list','frame'].includes(op.op)))).toBe(true);
+});
+
+test('attached browser rejoins the same detached tab after a temporary gap in the list',async({page})=>{
+  await prepareBrowserTabs(page);
+  const entry=page.locator('[data-tab="browser:a"]'),panel=page.locator('.wb-browser-share:visible');
+  await entry.getByRole('tab').click();
+  await expect(panel.locator('img')).toHaveCSS('width','1440px');
+  await page.evaluate(()=>{
+    attachedTabs.tabs.shift();
+    attachedTabs.ops=[];
+    window.dispatchEvent(new Event('bridge-channel-changed'));
+  });
+  await page.waitForFunction(()=>attachedTabs.ops.some(op=>op.op==='list'));
+  await expect(entry.getByRole('tab')).toHaveAttribute('aria-selected','true',{timeout:1800});
+  await expect(panel.locator('img')).not.toHaveAttribute('src',/.+/);
+  await page.evaluate(()=>attachedTabs.tabs.push({id:'a',title:'Moved'}));
+  await expect(entry.getByRole('tab')).toHaveText('Moved');
+  await expect(panel.locator('img')).toHaveCSS('width','1440px');
+  await expect(panel.locator('img')).toBeVisible();
+  expect(await page.evaluate(()=>attachedTabs.ops.every(op=>op.op==='list'||op.op==='frame'&&op.tabId==='a'))).toBe(true);
+});
+
+test('attached browser manual reconnect reads only the selected tab and drops a closed one',async({page})=>{
+  await prepareBrowserTabs(page);
+  const entry=page.locator('[data-tab="browser:b"]'),panel=page.locator('.wb-browser-share:visible');
+  await entry.getByRole('tab').click();
+  await expect(panel.locator('img')).toBeVisible();
+  await expect(panel.getByText(/마우스 오른쪽|새 창으로 이동/)).toHaveCount(0);
+  const reconnect=panel.getByRole('button',{name:'이 탭에 다시 연결'});
+  await page.evaluate(()=>{attachedTabs.ops=[];attachedTabs.hold=true;});
+  await reconnect.click();
+  await page.waitForFunction(()=>attachedTabs.release);
+  await expect(panel.locator('img')).not.toHaveAttribute('src',/.+/);
+  await page.evaluate(()=>{attachedTabs.hold=false;attachedTabs.release();});
+  await expect(panel.locator('img')).toBeVisible();
+  await expect(panel.locator('img')).toHaveCSS('width','1200px');
+  expect(await page.evaluate(()=>attachedTabs.ops.every(op=>op.op==='frame'&&op.tabId==='b'))).toBe(true);
+  await page.evaluate(()=>{attachedTabs.ops=[];attachedTabs.tabs.pop();});
+  await reconnect.click();
+  await expect(panel.getByRole('status')).toHaveText('기존 Codex 탭에 다시 연결하는 중…');
+  await expect(panel.locator('img')).not.toHaveAttribute('src',/.+/);
+  await expect(entry).toHaveCount(0);
+  await expect(page.locator('[data-tab="browser:a"] [role="tab"]')).toHaveAttribute('aria-selected','false');
+  expect(await page.evaluate(()=>attachedTabs.ops.every(op=>op.op==='list'||op.op==='frame'&&op.tabId==='b'))).toBe(true);
+});
+
+test('attached browser finds an already open tab from the phone without a PC action or duplicate open',async({page})=>{
+  await prepareBrowserTabs(page);
+  const existing=page.locator('[data-tab="browser:a"]');
+  await existing.getByRole('button',{name:'닫기'}).click();
+  await expect(existing).toHaveCount(0);
+  await page.evaluate(()=>{attachedTabs.tabs.pop();attachedTabs.ops=[];});
+  await page.getByRole('button',{name:'새 탭',exact:true}).click();
+  await page.getByRole('dialog').getByRole('button',{name:'열린 브라우저 탭 찾기'}).click();
+  await expect(existing.getByRole('tab')).toHaveAttribute('aria-selected','true');
+  await expect(page.locator('.wb-browser-share:visible img')).toBeVisible();
+  expect(await page.evaluate(()=>attachedTabs.ops.every(op=>op.op==='list'||op.op==='frame'&&op.tabId==='a'))).toBe(true);
+});
+
+test('attached browser never opens or picks another tab when discovery finds multiple or zero tabs',async({page})=>{
+  await prepareBrowserTabs(page);
+  const find=async()=>{
+    await page.getByRole('button',{name:'새 탭',exact:true}).click();
+    await page.getByRole('dialog').getByRole('button',{name:'열린 브라우저 탭 찾기'}).click();
+  };
+  await find();
+  await expect(page.getByText('위쪽 탭 목록에서 브라우저 탭을 선택하세요.',{exact:true})).toBeVisible();
+  await page.evaluate(()=>{attachedTabs.tabs=[];});
+  await find();
+  await expect(page.getByText('이 채팅에 열린 브라우저 탭이 없습니다.',{exact:true})).toBeVisible();
+  expect(await page.evaluate(()=>attachedTabs.ops.every(op=>op.op==='list'))).toBe(true);
+});
+
+test('attached browser discards the previous chat frame and does not close Codex tabs',async({page})=>{
+  await prepareBrowserTabs(page);
+  await page.evaluate(()=>{attachedTabs.hold=true;});
+  await page.getByRole('tab',{name:'Same page'}).first().click();
+  await page.waitForFunction(()=>attachedTabs.release);
+  await page.evaluate(()=>{
+    const wb=BridgeWorkbench;
+    window.oldImage=wb.activeBrowser.picture;
+    attachedTabs.tabs=[{id:'a',title:'Other thread'}];
+    wb.open('22222222-1111-4111-8111-111111111111','local');
+    attachedTabs.release();
+  });
+  await expect(page.getByRole('tab',{name:'Other thread'})).toBeVisible();
+  await expect(page.getByRole('tab',{name:'Same page'})).toHaveCount(0);
+  expect(await page.evaluate(()=>oldImage.getAttribute('src'))).toBeNull();
+  expect(await page.evaluate(()=>attachedTabs.ops.at(-1).url)).toContain('22222222-1111-4111-8111-111111111111/browser');
+  expect(await page.evaluate(()=>attachedTabs.ops.every(op=>['list','frame'].includes(op.op)))).toBe(true);
 });
 
 test('collaboration shows delivery and reported agent state in live updates and reopened history',async({page})=>{

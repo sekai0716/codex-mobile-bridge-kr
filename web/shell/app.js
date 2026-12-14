@@ -106,7 +106,7 @@ function authLost(reason){void window.BridgeChatSyncCache?.suspend(['revoked','e
 async function api(path,body,signal,authCurrent,onlineOnly=false,{confirmSend=false}={}){
   if(!onlineOnly&&globalThis.window?.OfflineChatReader?.enabled)return globalThis.window.OfflineChatReader.request(path,body);
   const route=path.split('?')[0];
-  const observation=route==='/api/activity'||route.endsWith('/browser')&&['status','frame'].includes(body?.op);
+  const observation=route==='/api/activity'||route.endsWith('/browser')&&['list','frame'].includes(body?.op);
   const finiteRead=observation||body===undefined&&!route.endsWith('/sync');
   const navigation=body===undefined||observation?new AbortController():null,upstream=signal;
   const confirmation=confirmSend&&!navigation?new AbortController():null;
@@ -401,7 +401,7 @@ async function enter(authInfo){
   const verified=authInfo?.authenticated?authInfo:await api('/api/auth');
   if(!verified.authenticated)throw Error(t('登录状态暂不可用'));
   // A direct chat link can show the workbench before the computer details refresh.
-  workbench.browserSharing=verified.browserSharing===true;
+  workbench.browserTabsEnabled=verified.browserTabs===true;
   await window.BridgeChatSyncCache?.bind(verified);
   void window.BridgeHistoryTransfer?.connect(api,{open:historyTransferRequested});historyTransferRequested=false;
   $('history-transfer-open').hidden=!window.CodexBridgeNativeOffline;

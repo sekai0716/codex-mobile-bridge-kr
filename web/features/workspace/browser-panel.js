@@ -1,177 +1,239 @@
 'use strict';
 
-const BROWSER_WINDOW_WAIT = 'On the PC, show the detached Codex browser window and select it in the sharing dialog.';
-
-class BrowserPanel {
-  constructor(wb, session, tab) {
-    this.workbench = wb;
-    this.url = wb.endpoint(session, 'browser');
-    this.zoom = 1;
-    this.epoch = 0;
-    const label = key => BridgeI18n.t(key);
-    const button = (name, fn) => wb.button(label(name), fn, label(name));
-    this.start = button('Share a browser window', () => this.action('start'));
-    this.stop = button('End sharing', () => this.end());
-    this.control = button('Take control', () => this.action(this.controlling ? 'release' : 'take'));
-    this.fit = button('Fit to pane', () => { this.zoom = this.zoom === 0 ? 1 : 0; this.resize(); });
-    this.up = wb.button('↑', () => this.scrollPage(-4), label('Scroll the shared page up'));
-    this.down = wb.button('↓', () => this.scrollPage(4), label('Scroll the shared page down'));
-    const smaller = button('Zoom out', () => this.changeZoom(-.25));
-    const larger = button('Zoom in', () => this.changeZoom(.25));
-    const head = wb.node('div', 'wb-browser-actions');
-    head.append(this.start, this.stop, this.control, smaller, larger, this.fit, this.up, this.down);
-    this.status = wb.node('p', 'wb-status', label('Move the Codex browser tab to a new window on the PC first.'));
-    this.status.setAttribute('role','status');
-    this.stage = wb.node('div','wb-browser-stage');
-    this.picture = wb.node('img');
-    this.picture.alt = label('Shared browser page');
-    this.picture.draggable = false;
-    this.picture.addEventListener('click', event => this.point(event, 'click'));
-    this.picture.addEventListener('wheel', event => {
-      if (this.controlling && !event.ctrlKey && !event.shiftKey && event.deltaY) {
-        event.preventDefault();
-        this.point(event, 'scroll', {delta:Math.sign(event.deltaY) * Math.min(6, Math.ceil(Math.abs(event.deltaY)/80))});
-      }
-    }, {passive:false});
-    this.stage.append(this.picture);
-    const distance = touches => Math.hypot(touches[0].clientX-touches[1].clientX, touches[0].clientY-touches[1].clientY);
-    this.stage.addEventListener('touchstart', event => {
-      if (event.touches.length !== 2 || !this.width) return;
-      const rect = this.picture.getBoundingClientRect();
-      const cx = (event.touches[0].clientX+event.touches[1].clientX)/2;
-      const cy = (event.touches[0].clientY+event.touches[1].clientY)/2;
-      this.pinch = {distance:distance(event.touches), zoom:rect.width/this.width,
-        x:(cx-rect.left)/rect.width, y:(cy-rect.top)/rect.height};
-      event.preventDefault();
-    }, {passive:false});
-    this.stage.addEventListener('touchmove', event => {
-      if (!this.pinch || event.touches.length !== 2) return;
-      event.preventDefault();
-      this.zoom = Math.max(.25, Math.min(3, this.pinch.zoom*distance(event.touches)/Math.max(1,this.pinch.distance)));
-      this.resize();
-      const pane = this.stage.getBoundingClientRect(), rect = this.picture.getBoundingClientRect();
-      this.stage.scrollLeft = this.pinch.x*rect.width-(event.touches[0].clientX+event.touches[1].clientX)/2+pane.left;
-      this.stage.scrollTop = this.pinch.y*rect.height-(event.touches[0].clientY+event.touches[1].clientY)/2+pane.top;
-    }, {passive:false});
-    for (const type of ['touchend','touchcancel']) this.stage.addEventListener(type, () => { this.pinch=null; });
-    this.text = wb.node('input');
-    this.text.type = 'text';
-    this.text.maxLength = 4096;
-    this.text.setAttribute('aria-label',label('Text for the focused browser field'));
-    this.text.placeholder = label('Text for the focused browser field');
-    this.form = wb.node('form','wb-browser-actions');
-    const submit = button('Insert text', () => {});
-    submit.type = 'submit';
-    this.form.append(this.text, submit);
-    this.form.onsubmit = event => {
-      event.preventDefault();
-      if (this.text.value && this.frame) this.action('text', {text:this.text.value, frame:this.frame});
+// 같은 채팅의 목록만 보관한다. 창을 바꾸거나 숨길 때 화면 바이트부터 폐기한다.
+class CodexBrowserTabs {
+  constructor(wb) {
+    this.wb=wb;
+    this.revision=0;
+    this.visible=true;
+    this.changed=event=>{
+      if(event.type==='pagehide')this.visible=false;
+      if(event.type==='pageshow')this.visible=true;
+      this.pause();
+      if(this.active())this.schedule(0);
     };
-    tab.body.append(head, this.status, this.stage, this.form);
-    this.visibility = () => { if (document.hidden) this.end(); };
-    document.addEventListener('visibilitychange', this.visibility);
-    this.paint();
-  }
-  paint() {
-    this.start.hidden = Boolean(this.connected || this.pending);
-    this.stop.hidden = !this.start.hidden;
-    this.control.hidden = !this.connected;
-    this.control.disabled = !this.controlling && !this.canControl;
-    this.control.textContent = BridgeI18n.t(this.controlling ? 'Return control to Codex' : 'Take control');
-    this.control.setAttribute('aria-label', this.control.textContent);
-    this.form.hidden = !this.controlling;
-    this.up.hidden = this.down.hidden = !this.controlling;
-    this.stage.hidden = !this.connected;
-  }
-  setStatus(key) {
-    this.status.dataset.i18n = key;
-    this.status.textContent = BridgeI18n.t(key);
-  }
-  resize() {
-    this.picture.style.width = this.zoom ? (this.width || 0) * this.zoom + 'px' : '100%';
-    this.fit.setAttribute('aria-pressed', String(!this.zoom));
-  }
-  changeZoom(delta) {
-    this.zoom = Math.max(.25, Math.min(3, (this.zoom || this.stage.clientWidth / (this.width || 1)) + delta));
-    this.resize();
-  }
-  point(event, op, extra={}) {
-    if (!this.controlling || !this.frame) return;
-    const rect = this.picture.getBoundingClientRect();
-    if (!rect.width || !rect.height) return;
-    this.action(op, {frame:this.frame, x:(event.clientX-rect.left)/rect.width, y:(event.clientY-rect.top)/rect.height, ...extra});
-  }
-  scrollPage(delta) {
-    const pane = this.stage.getBoundingClientRect(), image = this.picture.getBoundingClientRect();
-    this.point({clientX:(Math.max(pane.left,image.left)+Math.min(pane.right,image.right))/2,
-      clientY:(Math.max(pane.top,image.top)+Math.min(pane.bottom,image.bottom))/2}, 'scroll', {delta});
-  }
-  schedule() {
-    clearTimeout(this.timer);
-    if (this.visible && (this.connected || this.pending))
-      this.timer = setTimeout(() => this.action(this.pending ? 'status' : 'frame'), this.pending ? 750 : 900);
-  }
-  async action(op, data={}) {
-    if (this.busy || !this.visible) return;
-    const epoch = this.epoch;
-    const abort = this.abort = new AbortController();
-    this.busy = true;
-    clearTimeout(this.timer);
-    if (op === 'start') {
-      this.pending = true;
-      this.clientId = Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2,'0')).join('');
-      this.setStatus(BROWSER_WINDOW_WAIT);
-      this.paint();
+    for(const name of ['pagehide','pageshow','bridge-channel-changed','bridge-chat-foreground','online','offline'])
+      window.addEventListener(name,this.changed);
+    for(const name of ['visibilitychange','bridge-hot-offline'])document.addEventListener(name,this.changed);
+    // 목록 화면에서는 참조가 남은 채팅을 폴링하지 않는다.
+    const app=wb.chat.closest('#app');
+    if(app){
+      const shown=()=>!app.hidden&&app.classList.contains('chat-open');
+      let previous=shown();
+      new MutationObserver(()=>{
+        if(shown()!==previous){previous=shown();this.changed({});}
+      }).observe(app,{attributes:true,attributeFilter:['class','hidden']});
     }
-    const clientId = this.clientId;
-    try {
-      const result = await this.workbench.request(this.url, {op, clientId, ...data}, op === 'start' ? undefined : abort.signal);
-      if (epoch !== this.epoch) {
-        if (op === 'start') this.workbench.request(this.url,{op:'end',clientId}).catch(()=>{});
+  }
+  active(){
+    const app=this.wb.chat.closest('#app');
+    return this.session&&this.wb.current===this.session&&this.wb.browserTabsEnabled&&
+      this.session.chatId===this.thread&&this.visible&&!document.hidden&&!app?.hidden&&
+      (!app||app.classList.contains('chat-open'))&&navigator.onLine!==false&&
+      window.BridgeChatForeground!==false&&!window.OfflineChatReader?.enabled;
+  }
+  pause(){
+    this.revision++;
+    clearTimeout(this.timer);
+    this.controller?.abort();
+    this.wb.activeBrowser?.clear();
+  }
+  // 1개 작업공간을 공유하는 사이드 채팅도 실제로 선택한 채팅의 ID로 분리한다.
+  bind(session){
+    this.pause();
+    if(this.session)this.removeTabs(this.session,new Set());
+    this.session=null;
+    this.opening=null;
+    this.finding=false;
+    this.listNext=false;
+    this.missingLists=0;
+    this.dismissed=new Set();
+    if(!session||session.host!=='local'||session.provider&&session.provider!=='codex')return;
+    this.session=session;
+    this.thread=session.chatId;
+    this.url=this.wb.endpoint({...session,id:this.thread},'browser');
+    this.schedule(0);
+  }
+  schedule(delay){
+    clearTimeout(this.timer);
+    if(this.active())this.timer=setTimeout(()=>this.poll(),delay);
+  }
+  select(){
+    this.missingLists=0;
+    this.listNext=false;
+    this.finding=false;
+    this.pause();
+    this.schedule(0);
+  }
+  reconnect(panel){
+    if(!this.active()||this.wb.activeBrowser!==panel||this.opening)return;
+    this.select();
+  }
+  // PC에서 활성 채팅을 바꾸거나 탭을 분리할 필요 없이 현재 채팅의 목록만 새로 읽는다.
+  findTabs(){
+    if(!this.active()||this.opening||this.finding)return;
+    this.finding=true;
+    if(this.controller)this.again=true;
+    this.schedule(0);
+  }
+  // Bridge의 닫기 버튼으로 원본 탭을 닫지 않는다. 채팅을 다시 열면 모든 탭을 재조회한다.
+  dismiss(id){this.dismissed.add(id);}
+  removeTabs(session,ids){
+    const stale=session.files.filter(tab=>tab.browser&&!ids.has(tab.browser.id));
+    if(!stale.length)return false;
+    for(const tab of stale){
+      tab.browser.clear();
+      if(session.splitTab===tab.id)session.splitTab=null;
+      if(session.active===tab.id)session.active=this.wb.primaryChatTab(session);
+      if(session.lastToolTab===tab.id)session.lastToolTab=null;
+    }
+    session.files=session.files.filter(tab=>!stale.includes(tab));
+    return true;
+  }
+  reconcile(rows,keepId){
+    const session=this.session,ids=new Set(rows.map(t=>t.id));
+    if(keepId)ids.add(keepId);
+    let changed=this.removeTabs(session,ids);
+    for(const id of this.dismissed)if(!ids.has(id))this.dismissed.delete(id);
+    for(const entry of rows){
+      if(this.dismissed.has(entry.id))continue;
+      const id='browser:'+entry.id;
+      const name=entry.title&&entry.title!=='about:blank'?entry.title:BridgeI18n.t('Browser');
+      let tab=session.files.find(t=>t.id===id);
+      if(!tab){
+        tab={id,name,body:this.wb.node('div','wb-browser-share')};
+        tab.browser=new BrowserPanel(this.wb,entry.id,tab.body);
+        session.files.push(tab);
+        changed=true;
+      }else if(tab.name!==name){tab.name=name;changed=true;}
+    }
+    if(changed)this.wb.paint();
+  }
+  open(){
+    if(!this.active()||this.opening||this.finding)return;
+    // 한 번만 요청한다. 응답이 끊겨도 이후에는 목록만 다시 읽는다.
+    this.opening={sent:false};
+    if(this.controller)this.again=true;
+    this.schedule(0);
+  }
+  async poll(){
+    if(!this.active())return;
+    if(this.controller){this.again=true;return;}
+    const revision=this.revision,controller=this.controller=new AbortController();
+    const current=()=>this.active()&&revision===this.revision&&!controller.signal.aborted;
+    const request=body=>this.wb.request(this.url,body,controller.signal,current,true);
+    const panel=this.wb.activeBrowser, opening=this.opening, finding=this.finding;
+    const frame=panel&&!opening&&!finding&&!this.listNext;
+    let delay=panel?1600:8000;
+    const timer=setTimeout(()=>controller.abort(),30000);
+    try{
+      this.listNext=false;
+      const create=opening&&!opening.sent;
+      if(create)opening.sent=true;
+      const result=await request(create?{op:'open'}:frame?{op:'frame',tabId:panel.id}:{op:'list'});
+      if(!current())return;
+      if(!Array.isArray(result.tabs))throw Error();
+      if(finding){
+        this.finding=false;
+        this.dismissed.clear();
+        this.reconcile(result.tabs);
+        if(!current())return;
+        if(result.tabs.length===1)this.wb.select('browser:'+result.tabs[0].id);
+        else this.wb.notify(BridgeI18n.t(result.tabs.length?'Choose a browser tab above.':'No browser tabs in this chat.'));
+        delay=0;
         return;
       }
-      this.pending = Boolean(result.pending);
-      if ('active' in result) this.connected = result.active;
-      if ('control' in result) this.controlling = result.control;
-      if ('canControl' in result) this.canControl = result.canControl;
-      if (result.jpeg) {
-        // Publish pixels and their input nonce together, after decoding is complete.
-        const next = new Image();
-        next.src = 'data:image/jpeg;base64,'+result.jpeg;
-        await next.decode();
-        if (epoch !== this.epoch) return;
-        this.picture.src = next.src;
-        this.frame = result.frame;
-        this.width = result.width;
-        this.resize();
-      } else this.frame = null;
-      if (op === 'text' && result.applied) this.text.value = '';
-      if (result.inputUnavailable) this.workbench.notify(BridgeI18n.t('Select an editable field in the shared page.'));
-      if (result.inputUnconfirmed) this.workbench.notify(BridgeI18n.t('Check the field before entering the text again.'));
-      this.setStatus(this.pending ? BROWSER_WINDOW_WAIT : result.stale ? 'Page changed. Try again on the new frame.' :
-        this.controlling ? 'You control this page.' : !this.connected ? 'Browser sharing ended.' :
-        this.canControl ? 'Viewing the shared browser page.' : 'Viewing only. Control requires a connected, idle Codex chat.');
-    } catch (error) {
-      if (epoch === this.epoch && !abort.signal.aborted) {
-        this.end();
-        this.setStatus(error.message);
+      // 창 이동 중 목록이 잠시 비면 이전 화면은 즉시 지우고 원래 ID만 기다린다.
+      // 제목이나 주소가 같은 다른 탭을 선택하거나 새 창을 중복 요청하지 않는다.
+      if(panel&&!opening&&panel===this.wb.activeBrowser){
+        const found=result.tabs.some(t=>t.id===panel.id);
+        if(!found&&this.missingLists<2){
+          this.missingLists++;
+          panel.clear('Reconnecting to the same Codex tab…');
+          this.listNext=true;
+          delay=1000;
+          this.reconcile(result.tabs,panel.id);
+          return;
+        }
+        if(found&&this.missingLists)delay=0;
+        this.missingLists=0;
       }
-    } finally {
-      if (epoch === this.epoch) { this.busy = false; this.paint(); this.schedule(); }
+      this.reconcile(result.tabs);
+      if(!current())return;
+      if(opening&&opening===this.opening){
+        this.opening=null;
+        if(create&&result.opened&&result.tabs.some(t=>t.id===result.opened))this.wb.select('browser:'+result.opened);
+        else this.wb.notify(BridgeI18n.t('Check the Codex browser tabs.'));
+      }else if(frame&&panel===this.wb.activeBrowser){
+        await panel.render(result,current);
+      }
+    }catch{
+      if(revision!==this.revision||!this.active())return;
+      if(finding){
+        this.finding=false;
+        this.wb.notify(BridgeI18n.t('Codex browser unavailable.'));
+      }
+      this.listNext=true;
+      delay=panel?(frame?750:3000):12000;
+      panel?.unavailable();
+      if(opening&&opening===this.opening){
+        this.opening=null;
+        this.wb.notify(BridgeI18n.t('Check the Codex browser tabs.'));
+        delay=1500;
+      }
+    }finally{
+      clearTimeout(timer);
+      this.controller=null;
+      this.schedule(this.again||revision!==this.revision?0:delay);
+      this.again=false;
     }
   }
-  end() {
-    this.epoch++;
-    this.abort?.abort();
-    clearTimeout(this.timer);
-    if (this.connected || this.pending) this.workbench.request(this.url, {op:'end', clientId:this.clientId}).catch(()=>{});
-    this.busy = this.connected = this.controlling = this.pending = false;
-    this.frame = null;
-    this.picture.removeAttribute('src');
-    this.text.value = '';
-    this.setStatus('Browser sharing ended.');
-    this.paint();
+}
+
+// 선택된 탭만 원본 해상도로 받는다. 화면에 맞추기는 캡처 크기를 바꾸지 않는다.
+class BrowserPanel {
+  constructor(wb,id,body){
+    this.id=id;
+    this.zoom=1;
+    const head=wb.node('div','wb-browser-actions');
+    head.append(wb.button('Zoom out',()=>this.changeZoom(-.25)),
+      wb.button('Zoom in',()=>this.changeZoom(.25)),
+      wb.button('Fit to pane',()=>{this.zoom=this.zoom?0:1;this.resize();}),
+      wb.button('Reconnect to this tab',()=>wb.browserTabs.reconnect(this)));
+    this.status=wb.node('p','wb-status');
+    this.status.setAttribute('role','status');
+    this.stage=wb.node('div','wb-browser-stage');
+    this.picture=new Image();
+    this.picture.alt=BridgeI18n.t('Shared browser page');
+    this.stage.append(this.picture);
+    body.append(head,this.status,this.stage);
+    this.clear();
   }
-  setVisible(visible) { this.visible = visible; if (!visible) this.end(); }
-  dispose() { this.setVisible(false); document.removeEventListener('visibilitychange', this.visibility); }
+  resize(){this.picture.style.width=this.zoom?this.width*this.zoom+'px':'100%';}
+  changeZoom(delta){
+    this.zoom=Math.max(.25,Math.min(3,(this.zoom||this.stage.clientWidth/(this.width||1))+delta));
+    this.resize();
+  }
+  clear(message='Loading Codex browser…'){
+    this.picture.removeAttribute('src');
+    this.stage.hidden=true;
+    this.status.hidden=false;
+    this.status.dataset.i18n=message;
+    this.status.textContent=BridgeI18n.t(this.status.dataset.i18n);
+  }
+  unavailable(){
+    this.clear('Codex browser unavailable.');
+  }
+  async render(result,current){
+    if(result.tabId!==this.id||!['image/png','image/jpeg'].includes(result.mime)||!result.data)throw Error();
+    const image=new Image();
+    image.src='data:'+result.mime+';base64,'+result.data;
+    await image.decode();
+    if(!current())return;
+    this.picture.src=image.src;
+    this.width=image.naturalWidth;
+    this.resize();
+    this.stage.hidden=false;
+    this.status.hidden=true;
+  }
 }

@@ -22,7 +22,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from bridge.features.workspace.workspace import MAX_TRANSFER, WORKSPACE_UPLOAD_CHUNK, Workspace
 from bridge.features.workspace.preferences import transfer_settings
-from bridge.features.workspace.browser_share import BrowserShare
+from bridge.clients.codex.browser_tabs import BrowserTabs
 from bridge.features.workspace.files import workspace_relative_path, media_type
 from bridge.features.notifications.channels import settings as notification_settings, save_settings as save_notification_settings, save_webhook_endpoint, webhook_config, publish, publish_bark, publish_pushplus, publish_webhook, visible_webhook, WebhookDeliveryError, resolved_webhook_provider
 from socketserver import TCPServer
@@ -133,8 +133,7 @@ class GatewayServer(ThreadingHTTPServer):
         self.mobile_updates_owner = shared is None and data_dir is not None
         self.mobile_updates = MobileUpdates(data_dir) if self.mobile_updates_owner else getattr(shared, 'mobile_updates', None)
         self.local_access = config.get('localAccess', True)
-        self.browser_share = shared.browser_share if shared else BrowserShare()
-        self.browser_share_owner = shared is None
+        self.browser_tabs = shared.browser_tabs if shared else BrowserTabs()
         self.chat_render_budget = shared.chat_render_budget if shared is not None else ChatRenderBudget()
         if shared is None:
             self.bridge = bridge
@@ -180,8 +179,6 @@ class GatewayServer(ThreadingHTTPServer):
 
     def server_close(self):
         try:
-            if self.browser_share_owner:
-                self.browser_share.close()
             if self.auth_owner:
                 self.auth.close()
             if self.mobile_updates_owner and self.cli_connections:
@@ -627,9 +624,8 @@ class Handler(BaseHTTPRequestHandler):
                                          **({'enabledClients': self.server.desktop_sessions.navigation_clients() if self.server.desktop_sessions else ['codex']} if session else {}),
                                          **({'listCacheIdentity': hashlib.sha256((self.server.instance_id + '\0' + session['csrf']).encode()).hexdigest()} if session else {}),
                                          **({"computer": {"name": socket.gethostname(), "platform": platform.system()}} if session else {}),
-                                         "browserSharing": bool(session and platform.system() == 'Linux' and os.environ.get('DISPLAY')
-                                                               and os.environ.get('XDG_SESSION_TYPE') != 'wayland'
-                                                               and self.server.auth.config.get('mode') != 'none'),
+                                         "browserTabs": bool(session and self.server.auth.config.get('mode') != 'none'
+                                                             and BrowserTabs.available(self.server.bridge)),
                                          **({'mobileRoutes': discovery.mobile_routes(self.token())} if session and discovery and self.server.auth.mobile_client(self.headers.get('User-Agent', '')) else {}),
                                          **({'connection': discovery.descriptor(self.token())} if session and discovery else {}),
                                          "notifications": self.server.notifications is not None,
@@ -1415,21 +1411,7 @@ class Handler(BaseHTTPRequestHandler):
                 if (bridge is not self.server.bridge or query.get('host', ['local']) != ['local'] or side is not None
                         or self.server.auth.config.get('mode') == 'none'):
                     raise PermissionError('Browser sharing requires an authenticated local Codex chat.')
-                body = self.read_json()
-                client_id = body.pop('clientId', None)
-                if not isinstance(client_id, str) or not re.fullmatch(r'[a-zA-Z0-9-]{32,64}', client_id):
-                    raise ValueError('Invalid browser tab.')
-                owner = (self.server.auth.key(self.token()), browser_match[1], client_id)
-                can_control = False
-                if body.get('op') != 'end':
-                    live = bridge.session(browser_match[1], attach=False, background=True)
-                    if live.origin != 'desktop':
-                        raise PermissionError('Select a local Codex desktop chat.')
-                    with live.condition:
-                        state = live.state or {}
-                        can_control = (live.connected and (state.get('threadRuntimeStatus') or {}).get('type') == 'idle'
-                                       and not live.pending_requests())
-                return self.output(200, self.server.browser_share.request(owner, body, can_control=can_control))
+                return self.output(200, self.server.browser_tabs.request(bridge, browser_match[1], self.read_json()))
             if side is not None and self.server.auth.config.get('mode') == 'none':
                 raise PermissionError('사이드 채팅에서는 게이트웨이 비밀번호 보호를 활성화해야 합니다.')
             side_match = re.fullmatch(r"/api/sessions/([0-9a-f-]{36})/side-chat", path)

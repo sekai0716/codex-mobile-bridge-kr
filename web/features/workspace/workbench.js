@@ -196,6 +196,13 @@ class Workbench {
     }
     return {rootId,title,cwd};
   }
+  // 지원하는 계정으로 인증한 뒤에만 탭 감시기를 한 번 등록한다.
+  set browserTabsEnabled(enabled) {
+    this._browserTabsEnabled=enabled;
+    if(enabled)this.browserTabs??=new CodexBrowserTabs(this);
+    this.browserTabs?.bind(enabled?this.current:null);
+  }
+  get browserTabsEnabled(){return !!this._browserTabsEnabled;}
   open(id, host, {rootId=id, title, cwd} = {}) {
     this.rememberScroll();
     const key = (this.provider&&this.provider!=='codex'?this.provider+'|':'')+host + '|' + rootId;
@@ -209,6 +216,7 @@ class Workbench {
     this.current.scroll = this.current.chatScroll?.get(id) || 0;
     if (id !== rootId) this.sideChatTab(this.current,{id,title});
     this.current.active = id === rootId ? 'chat' : 'child:'+id;
+    this.browserTabs?.bind(this.current);
     this.paint();
   }
   reset(provider=null) {
@@ -217,9 +225,7 @@ class Workbench {
     if (!provider || this.locateState?.session.provider === provider) this.cancelLocate();
     if (this.previewFullscreen && (!provider || this.previewFullscreen.session.provider === provider)) this.closePreviewFullscreen();
     const visible=!provider||this.current?.provider===provider;
-    for (const session of this.sessions.values()) if (!provider || session.provider === provider)
-      session.files.find(tab => tab.id === 'browser')?.browser?.dispose();
-    if (visible) this.activeBrowser = null;
+    if (visible) { this.browserTabs?.bind(null); this.activeBrowser = null; }
     if(visible){this.stopThumbnails();this.uploadController?.abort();this.activeAgentChat?.setVisible(false);this.activeAgentChat=null;this.activeSideView=null;}
     for(const [key,session] of this.sessions)if(!provider||session.provider===provider){for(const tab of session.files){tab.controller?.abort();tab.pdf?.dispose();tab.html?.dispose();tab.markdown?.dispose();tab.fileFont?.dispose();tab.git?.dispose();tab.terminal?.dispose();tab.agents?.dispose();tab.sideChat?.dispose();tab.childView?.dispose();}this.sessions.delete(key);}
     if(visible){this.current=null;this.chat.classList.remove('workbench-active','wb-split');this.endDrag();this.panel.replaceChildren();this.panel.hidden=true;this.tabs.replaceChildren();}
@@ -257,6 +263,7 @@ class Workbench {
       const group = this.node('div', 'wb-tab');group.dataset.tab=tab.id; group.classList.toggle('selected', this.splitMode ? [this.primaryChatTab(session),session.splitTab].includes(tab.id) : session.active === tab.id);
       const unnamedChat=tab.chatId&&!tab.agent&&!knownChatTitle({name:tab.explicitChatName,title:tab.name,titleIsDefault:tab.titleIsDefault});
       const select = this.button(unnamedChat?'未命名聊天':tab.name, () => this.select(tab.id)); if(tab.id.startsWith('file:')||tab.agent||(tab.chatId&&!unnamedChat))this.raw(select); select.setAttribute('role', 'tab'); select.setAttribute('aria-selected', String(this.splitMode?[this.primaryChatTab(session),session.splitTab].includes(tab.id):session.active===tab.id));
+      if(tab.browser)this.raw(select);
       group.append(select);
       group.draggable=this.splitEligible&&tab.id!=='chat'&&tab.id!==this.primaryChatTab(session);
       group.ondragstart=event=>{if(!group.draggable){event.preventDefault();return;}this.dragTab=tab.id;event.dataTransfer.setData('text/plain',tab.id);event.dataTransfer.effectAllowed='move';this.layout.classList.add('wb-dragging');};
@@ -279,9 +286,9 @@ class Workbench {
     const splitLabel=this.splitMode?'退出分屏':'在右侧分屏';this.splitButton.dataset.i18nTitle=splitLabel;this.splitButton.dataset.i18nAriaLabel=splitLabel;this.splitButton.title=BridgeI18n.t(splitLabel);this.splitButton.setAttribute('aria-label',BridgeI18n.t(splitLabel));this.splitButton.setAttribute('aria-pressed',String(this.splitMode));if(this.splitMode)this.setRatio(session.splitRatio??.5,false);
     const active = session.files.find(t => t.id !== this.primaryChatTab(session) && t.id === (this.splitMode?session.splitTab:session.active));
     if (this.activeBrowser !== active?.browser) {
-      this.activeBrowser?.setVisible(false);
+      this.activeBrowser?.clear();
       this.activeBrowser = active?.browser;
-      this.activeBrowser?.setVisible(true);
+      this.browserTabs?.select();
     }
     // Keep the visible tool mounted across resizing (including its focus and scroll).
     if(this.panel.firstElementChild!==active?.body)this.panel.replaceChildren(...(active?[active.body]:[]));
@@ -332,7 +339,7 @@ class Workbench {
     if (this.previewFullscreen?.tab === session.files[index]) this.closePreviewFullscreen();
     if (!session.files[index] || session.files[index].id !== id) return;
     session.files[index].childView?.dispose();
-    session.files[index].browser?.dispose();
+    if(session.files[index].browser)this.browserTabs.dismiss(session.files[index].browser.id);
     if(session.files[index].agent){
       (session.dismissedAgents??=new Set()).add(id);session.files[index].agentChat?.dispose();
     }
@@ -464,20 +471,19 @@ class Workbench {
       if(unavailable){button.disabled=true;button.lastChild.textContent=BridgeI18n.t('이 클라이언트는 아직 이 기능을 제공하지 않습니다.');}
       choices.append(button);
     }
-    if (this.browserSharing && this.current.host === 'local' && (!this.current.provider || this.current.provider === 'codex')) {
-      const name = BridgeI18n.t('Browser');
-      choices.append(this.button(name, () => { dialog.close(); this.browser(); }, name));
+    if (this.browserTabsEnabled && this.current.host === 'local' && (!this.current.provider || this.current.provider === 'codex')) {
+      const session=this.current, thread=session.chatId, tabs=this.browserTabs;
+      const run=action=>{
+        dialog.close();
+        if(session===this.current&&thread===session.chatId&&tabs.session===session)action();
+      };
+      const find=this.button('Find open browser tabs',()=>run(()=>tabs.findTabs()));
+      const create=this.button('',()=>run(()=>tabs.open()),'Browser');
+      create.append(this.node('strong','','Browser'),this.node('span','','Open a new tab in Codex'));
+      find.disabled=create.disabled=!!(tabs.opening||tabs.finding);
+      choices.append(find,create);
     }
     dialog.append(head, choices); dialog.addEventListener('close', () => dialog.remove()); document.body.append(dialog); dialog.showModal();
-  }
-  browser() {
-    const session = this.current;
-    if (!session.files.some(tab => tab.id === 'browser')) {
-      const tab = {id:'browser', name:BridgeI18n.t('Browser'), body:this.node('div','wb-browser-share')};
-      tab.browser = new BrowserPanel(this, session, tab);
-      session.files.push(tab);
-    }
-    this.select('browser');
   }
   git() {
     const session = this.current; if (!session) return;

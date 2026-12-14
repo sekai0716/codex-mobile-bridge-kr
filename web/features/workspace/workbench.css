@@ -203,7 +203,7 @@
 .host-file-picker[open]{display:flex;flex-direction:column;overflow:hidden;box-sizing:border-box;height:min(680px,85dvh)}.host-file-picker>.picker-head,.host-file-picker>.wb-path,.host-file-picker>.wb-toolbar,.host-file-picker>.wb-search,.host-file-picker>.muted{flex:none}.host-file-picker>.wb-file-list{min-height:0;overflow-y:auto;touch-action:pan-y;-webkit-overflow-scrolling:touch}.host-file-picker>.wb-search{margin:12px 0}.host-file-picker>.wb-path{overflow-wrap:anywhere;max-height:4em;overflow:auto}
 .wb-browser-share{display:flex;flex-direction:column;gap:.6rem;height:100%;min-width:0;min-height:0;padding:12px;box-sizing:border-box}
 .wb-browser-actions{display:flex;flex-wrap:wrap;align-items:center;gap:6px}
-.wb-browser-actions input{flex:1;min-width:8em}
+.wb-tab[data-tab^="browser:"] [role="tab"]{max-width:18rem;text-overflow:ellipsis;overflow:hidden;white-space:nowrap}
 .wb-browser-stage{flex:1;min-height:0;min-width:0;overflow:auto;overscroll-behavior:contain;background:var(--surface)}
 .wb-browser-stage img{display:block;max-width:none;height:auto;user-select:none}
 .wb-browser-share [hidden]{display:none}
