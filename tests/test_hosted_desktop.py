@@ -18,7 +18,7 @@ from bridge.clients.codex.app_server import (AppServerRequestNotSent, AppServerU
                                             AppServerUnsupported)
 from bridge.clients.codex.desktop_host import HostedSessions, CONTROL_METHODS, _Follower, MetadataClient
 from bridge.clients.codex.ipc import DesktopIPC, IPCError, validate_stream_state
-from bridge.features.sessions.model import permission_mode
+from bridge.features.sessions.model import permission_mode, pending_requests
 
 
 class HostedOwnerTests(unittest.TestCase):
@@ -240,6 +240,77 @@ class HostedSessionTests(unittest.TestCase):
         self.assertNotIn('thread/start', methods)
         self.assertNotIn('turn/start', methods)
         with self.assertRaises(AppServerRequestNotSent): self.sessions.attach('saved-only')
+
+    def test_question_from_closed_turn_never_reopens_when_its_answer_leaves_the_page(self):
+        self.items.append({'turnId': 'turn', 'item': {'type': 'agentMessage', 'id': 'old',
+            'questions': [{'title': 'Already answered?'}]}})
+        self.sessions.attach('t')
+        self.turns.append({'id': 'next', 'status': 'completed'})
+        self.items.extend({'turnId': 'next', 'item': {'type': 'reasoning', 'id': str(i)}} for i in range(270))
+        self.items[-270]['item'] = {'type': 'userMessage', 'id': 'reply', 'content': [
+            {'type': 'text', 'text': '<send_user_message_question_reply>' + json.dumps([
+                {'questionItemId': '["request_user_input_async","old",0]', 'answer': 'Yes'}])
+                + '</send_user_message_question_reply>'}]}
+        state = self.sessions.refresh('t')
+        self.assertEqual(len(state['turns'][-1]['items']), 100)
+        self.assertEqual(pending_requests(state), [])
+        state['requests'] = [{'id': 'native', 'method': 'item/commandExecution/requestApproval', 'params': {}}]
+        self.assertEqual([r['id'] for r in pending_requests(state)], ['native'])
+
+    def test_live_question_closes_on_completion_and_never_returns_on_reconnect(self):
+        self.thread['status'] = {'type': 'active'}
+        self.turns[0]['status'] = 'inProgress'
+        item = {'type': 'agentMessage', 'id': 'live', 'questions': [{'title': 'Proceed?'}]}
+        self.sessions.attach('t')
+        self.router.from_native({'method': 'item/started', 'params': {
+            'threadId': 't', 'turnId': 'turn', 'item': item}})
+        self.items.append({'turnId': 'turn', 'item': item})
+        self.assertEqual([r['id'] for r in pending_requests(self.sessions.refresh('t'))], ['async:turn:live'])
+        self.router.from_native({'method': 'turn/completed', 'params': {
+            'threadId': 't', 'turn': {'id': 'turn', 'status': 'completed', 'items': [item]}}})
+        self.assertEqual(pending_requests(self.sessions.states['t']), [])
+        self.sessions._invalidate('t')
+        self.assertEqual(pending_requests(self.sessions.attach('t')), [])
+
+    def test_active_question_survives_trimming_but_acknowledged_steer_closes_it(self):
+        self.thread['status'] = {'type': 'active'}
+        self.turns[0]['status'] = 'inProgress'
+        self.sessions.attach('t')
+        def emit(item):
+            self.router.from_native({'method': 'item/started', 'params': {
+                'threadId': 't', 'turnId': 'turn', 'item': item}})
+        emit({'type': 'agentMessage', 'id': 'live', 'questions': [{'title': 'Continue?'}]})
+        for index in range(105):
+            emit({'type': 'reasoning', 'id': 'activity-' + str(index)})
+        request, = pending_requests(self.sessions.states['t'])
+        answer = {'type': 'steeringUserMessage', 'id': 'steer', 'status': 'rejected',
+                  'input': [{'type': 'text', 'text': '<send_user_message_question_reply>' + json.dumps([
+                      {'questionItemId': request['params']['questions'][0]['id'], 'answer': 'Yes'}])
+                      + '</send_user_message_question_reply>'}]}
+        emit(answer)
+        self.assertEqual(pending_requests(self.sessions.states['t']), [request])
+        emit({**answer, 'status': 'pending', 'steerAcknowledged': True})
+        self.assertEqual(pending_requests(self.sessions.states['t']), [])
+
+    def test_live_questions_follow_native_partial_answers_and_removal_without_history_replay(self):
+        self.thread['status'] = {'type': 'active'}
+        self.turns[0]['status'] = 'inProgress'
+        self.sessions.attach('t')
+        item = {'type': 'agentMessage', 'id': 'two', 'questions': [{'title': 'First'}, {'title': 'Second'}]}
+        self.router.from_native({'method': 'item/started', 'params': {
+            'threadId': 't', 'turnId': 'turn', 'item': item}})
+        first, second = pending_requests(self.sessions.states['t'])[0]['params']['questions']
+        self.items.append({'turnId': 'turn', 'item': item})
+        self.items.append({'turnId': 'turn', 'item': {'type': 'userMessage', 'id': 'receipt', 'content':
+            '<send_user_message_question_reply>' + json.dumps({
+                'questionItemId': first['id'], 'question': 'First', 'answer': 'Yes'})
+            + '</send_user_message_question_reply>'}})
+        remaining, = pending_requests(self.sessions.refresh('t'))
+        self.assertEqual(remaining['params']['questions'], [second])
+        self.items = self.items[:1]
+        self.assertEqual(pending_requests(self.sessions.refresh('t')), [])
+        self.items.append({'turnId': 'turn', 'item': item})
+        self.assertEqual(pending_requests(self.sessions.refresh('t')), [])
 
     def test_new_paginated_turn_keeps_visible_history_before_any_output(self):
         from bridge.app.service import LiveSession

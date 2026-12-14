@@ -21,6 +21,8 @@ import uuid
 from pathlib import Path
 from weakref import WeakValueDictionary
 
+from bridge.features.sessions.model import answered_question_ids, async_question_id
+
 from .app_server import (AppServerError, AppServerRequestNotSent, AppServerUnavailable,
                          AppServerUnknownResult, response_result)
 from .cli_session import CliSessions
@@ -48,6 +50,39 @@ def _forward_native_output(stream, router, stopped):
 
 
 HISTORY_TURN_LIMIT = 40
+
+
+def _update_questions(turn, item, *, started=False):
+    """새 질문 이벤트만 카드를 연다. 답변과 화면용 기록의 보존 기간은 다르다."""
+    if not isinstance(item, dict):
+        return
+    cards = turn.get('_openQuestions', {})
+    identifier = item.get('id')
+    if item.get('type') == 'agentMessage' and isinstance(identifier, str):
+        if not started and identifier not in cards:
+            return
+        questions = item.get('questions')
+        if not questions:
+            cards.pop(identifier, None)
+            return
+        if not isinstance(questions, list) or not all(
+                isinstance(q, dict) and isinstance(q.get('title'), str) and
+                (q.get('options') is None or isinstance(q['options'], list) and
+                 all(isinstance(label, str) for label in q['options'])) for q in questions):
+            cards.pop(identifier, None)
+            return
+        # 본문과 실행 로그는 복제하지 않고 원본 질문의 인덱스를 유지한다.
+        cards[identifier] = {'type': 'agentMessage', 'id': identifier, 'questions': copy.deepcopy(questions),
+                             '_answeredQuestions': cards.get(identifier, {}).get('_answeredQuestions', [])}
+        turn['_openQuestions'] = cards
+    elif cards and (answers := answered_question_ids(item)):
+        for key, card in list(cards.items()):
+            ids = {async_question_id(key, i) for i in range(len(card['questions']))}
+            resolved = ids.intersection(answers).union(card['_answeredQuestions'])
+            if ids <= resolved:
+                del cards[key]
+            else:
+                card['_answeredQuestions'] = sorted(resolved)
 
 
 class _NativeClient:
@@ -228,6 +263,20 @@ class HostedSessions(CliSessions):
 
     def _state(self, thread, requests, metadata):
         state = CliSessions._state(thread, requests, metadata)
+        state['_desktopQuestionEvents'] = True
+        # 현재 연결에서 관찰한 같은 작업의 열린 질문만 유지한다. 전체 응답에서
+        # 사라진 항목과 달리, 잘린 페이지 밖의 질문은 삭제됐다는 증거가 없다.
+        latest = state['turns'][-1] if state['turns'] else None
+        prior_turns = (self.states.get(thread['id']) or {}).get('turns', [])
+        if (latest and prior_turns and latest['turnId'] == prior_turns[-1]['turnId'] and
+                latest['status'] == 'inProgress' and state['threadRuntimeStatus']['type'] == 'active'):
+            cards = prior_turns[-1].get('_openQuestions')
+            if cards:
+                present = {item.get('id') for item in latest['items']}
+                partial = thread['turns'][-1].get('_itemsComplete') is False
+                latest['_openQuestions'] = {k: copy.deepcopy(v) for k, v in cards.items() if partial or k in present}
+                for item in latest['items']:
+                    _update_questions(latest, item)
         if 'turnsPagination' in thread:
             state['turnsPagination'] = dict(thread['turnsPagination'])
         for original, turn in zip(thread.get('turns', []), state['turns']):
@@ -245,6 +294,7 @@ class HostedSessions(CliSessions):
                 if prior is None:
                     break
                 row = {**copy.deepcopy(prior), 'status': header.get('status'), 'error': header.get('error')}
+                row.pop('_openQuestions', None)
                 if header.get('startedAt') is not None:
                     row['turnStartedAtMs'] = header['startedAt'] * 1000
                 if header.get('completedAt') is not None:
@@ -379,6 +429,17 @@ class HostedSessions(CliSessions):
             state = self.states.get(thread_id)
             if state is not None:
                 turns = state['turns']
+                if turns:
+                    latest = turns[-1]
+                    params = message.get('params') or {}
+                    method = message.get('method')
+                    if (latest.get('status') != 'inProgress' or state['threadRuntimeStatus'].get('type') != 'active'
+                            or method in ('thread/reverted', 'thread/rolledBack')):
+                        latest.pop('_openQuestions', None)
+                    elif method in ('item/started', 'item/completed') and params.get('turnId') == latest.get('turnId'):
+                        _update_questions(latest, params.get('item') or {}, started=method == 'item/started')
+                    elif method == 'turn/started' and len(turns) > 1:
+                        turns[-2].pop('_openQuestions', None)
                 if len(turns) > HISTORY_TURN_LIMIT:
                     del turns[:-HISTORY_TURN_LIMIT]
                     revisions = self.turn_revisions.get(thread_id, {})

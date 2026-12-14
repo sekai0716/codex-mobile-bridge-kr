@@ -1138,23 +1138,50 @@ def question_replies(text):
         return []
     try:
         value = json.loads(text.strip()[len(prefix):-len(suffix)])
+        # Codex는 한 질문의 답장에 단일 객체와 배열을 모두 허용한다.
+        if isinstance(value, dict):
+            return [value] if all(isinstance(value.get(k), str) for k in ('questionItemId', 'question', 'answer')) else []
         return value if isinstance(value, list) and all(isinstance(r, dict) for r in value) else []
     except ValueError:
         return []
 
 
+def async_question_id(item_id, index):
+    return json.dumps(['request_user_input_async', item_id, index], ensure_ascii=False, separators=(',', ':'))
+
+
+def answered_question_ids(item):
+    """실제로 수락된 답장만 질문을 닫는다. 스티어링은 별도 수락 신호가 먼저 올 수 있다."""
+    if item.get('type') == 'userMessage':
+        content = item.get('content', item.get('input', []))
+    elif item.get('type') == 'steeringUserMessage' and (
+            item.get('status') == 'accepted' or item.get('steerAcknowledged') is True):
+        content = item.get('input', item.get('content', []))
+    else:
+        return ()
+    return {reply['questionItemId'] for reply in question_replies(text_content(content))
+            if isinstance(reply.get('questionItemId'), str)}
+
+
 def async_requests(state):
     result = []
     turns = ordered_turns(state)
+    # 공유 서버의 질문창은 item/started에서 열린다. 기록을 다시 읽거나
+    # 페이지 경계가 바뀌어도 과거 메시지에서 닫힌 질문을 다시 만들지 않는다.
+    if state.get('_desktopQuestionEvents'):
+        if (not turns or turns[-1].get('status') != 'inProgress' or
+                (state.get('threadRuntimeStatus') or {}).get('type') != 'active'):
+            return []
+        turn = turns[-1]
+        turns = [{'turnId': turn.get('turnId'), 'status': 'inProgress',
+                  'items': list(turn.get('_openQuestions', {}).values())}]
     # An answer can start a new turn while other cards remain pending.
     answered = set()
     for turn in turns:
         text = text_content((turn.get("params") or {}).get("input", []))
-        answered.update(r.get("questionItemId") for r in question_replies(text))
+        answered.update(r['questionItemId'] for r in question_replies(text) if isinstance(r.get('questionItemId'), str))
         for item in items_array(turn.get("items")):
-            if item.get("type") == "userMessage" or (item.get("type") == "steeringUserMessage" and item.get("status") == "accepted"):
-                text = text_content(item.get("content", item.get("input", [])))
-                answered.update(r.get("questionItemId") for r in question_replies(text))
+            answered.update(answered_question_ids(item))
     for turn in turns:
         if turn.get("status") not in ("inProgress", "completed"):
             continue
@@ -1163,8 +1190,8 @@ def async_requests(state):
                 continue
             questions = []
             for index, question in enumerate(item["questions"]):
-                key = json.dumps(["request_user_input_async", item["id"], index], ensure_ascii=False, separators=(",", ":"))
-                if key not in answered:
+                key = async_question_id(item["id"], index)
+                if key not in answered and key not in item.get('_answeredQuestions', ()):
                     questions.append({"id": key, "question": question["title"], "options": [{"label": o} for o in (question.get("options") or [])]})
             if questions:
                 result.append({"id": "async:" + str(turn.get("turnId")) + ":" + item["id"], "method": "bridge/requestUserInputAsync",

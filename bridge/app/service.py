@@ -682,6 +682,7 @@ class Bridge:
                 command['state'] = 'unknown'
 
         for key, value in self.submissions.items():
+            self._remember_accepted_answer(key, value)
             if value.get("status") == "queued":
                 self.live.setdefault(key.split(":")[0], LiveSession(key.split(":")[0], question_skips=self.question_skips))
         if alias and isinstance(self.cli_sessions, CliSessions):
@@ -7541,8 +7542,9 @@ class Bridge:
             self.submissions[key]["status"] = "accepted"
             self.submissions[key].pop('queueInputError', None)
             self._save_ledger()
+            answered = self._remember_accepted_answer(key, self.submissions[key])
         with session.condition:
-            session.changed()
+            session.changed(watch=answered)
         return {"status": "accepted", "id": submission_id, "result": response}
 
     @operation
@@ -7618,6 +7620,26 @@ class Bridge:
                     self.question_skips.skip(thread_id, request_id, question_id)
                     session.changed(watch=True)
             return {'status': 'skipped', 'questionId': question_id}
+
+    def _remember_accepted_answer(self, key, entry):
+        # 표시 경로는 session.condition을 잡고 있어 submit_lock으로 원장을
+        # 다시 읽을 수 없다. 확정된 접수의 질문 ID만 별도로 색인한다.
+        request_id = entry.get('asyncRequestId')
+        if entry.get('status') != 'accepted' or not isinstance(request_id, str) or not request_id.startswith('async:'):
+            return False
+        thread_id, _, identifier = key.partition(':')
+        text = entry.get('text')
+        try:
+            if not isinstance(text, str) or identifier != str(uuid.uuid5(uuid.UUID(thread_id), request_id + text)):
+                return False
+        except ValueError:
+            return False
+        ids = [r['questionItemId'] for r in question_replies(text)
+               if isinstance(r.get('questionItemId'), str) and isinstance(r.get('answer'), str)]
+        if not ids:
+            return False
+        self.question_skips.mark_accepted(thread_id, request_id, ids)
+        return True
 
     def _async_reply_receipt(self, thread_id, request_id, response=None):
         if not isinstance(request_id, str) or not request_id.startswith('async:'):

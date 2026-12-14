@@ -107,6 +107,30 @@ class AsyncAnswerReceiptTests(unittest.TestCase):
             self.answer('No')
         self.bridge._call.assert_called_once()
 
+    def test_accepted_answer_closes_exact_card_even_if_native_snapshot_is_stale(self):
+        other = {'id': 'other', 'type': 'agentMessage', 'questions': [{'title': 'Continue?'}]}
+        self.session.state['turns'][0]['items'].append(other)
+        self.answer('Yes')
+        self.assertEqual([r['id'] for r in self.session.pending_requests()], ['async:turn:other'])
+        self.assertEqual([r['id'] for r in self.session.view()['requests']], ['async:turn:other'])
+        self.assertTrue(self.answer('Yes')['duplicate'])
+        self.bridge._call.assert_called_once()
+
+    def test_only_confirmed_receipts_restore_card_dismissal_for_the_same_thread(self):
+        self.answer('Yes')
+        self.reload_receipts()
+        key, entry = next(iter(self.bridge.submissions.items()))
+        self.session.question_skips = self.bridge.question_skips = QuestionSkips(
+            self.bridge.ledger_path.parent, 'fixture', private_json)
+        for status in ('unknown', 'ignored', 'queued'):
+            self.assertFalse(self.bridge._remember_accepted_answer(key, {**entry, 'status': status}))
+        self.assertFalse(self.bridge._remember_accepted_answer(key, {**entry, 'asyncRequestId': 'async:another:card'}))
+        self.assertEqual(self.session.pending_requests(), [self.request])
+        self.assertTrue(self.bridge._remember_accepted_answer(key, entry))
+        self.assertEqual(self.session.pending_requests(), [])
+        self.assertEqual(self.session.question_skips.project('another', [self.request]), [self.request])
+        self.assertFalse(self.session.question_skips.contains(self.thread, self.request['id'], self.question))
+
     def test_uncertain_answer_cannot_be_changed_or_skipped_after_reload(self):
         self.bridge._call.side_effect = IPCError('request-timeout')
         with self.assertRaisesRegex(IPCError, 'request-timeout'):

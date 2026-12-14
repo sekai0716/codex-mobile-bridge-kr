@@ -12,6 +12,8 @@ class QuestionSkips:
         self.save = save
         self.lock = threading.RLock()
         self.records = json.loads(self.path.read_text(encoding='utf-8')) if self.path.exists() else {}
+        # 접수 기록은 전송 원장에서 복원한다. 건너뛰기 파일에는 쓰지 않는다.
+        self.accepted = {}
 
     @staticmethod
     def _key(thread_id, request_id):
@@ -20,6 +22,10 @@ class QuestionSkips:
     def contains(self, thread_id, request_id, question_id):
         with self.lock:
             return question_id in self.records.get(self._key(thread_id, request_id), [])
+
+    def mark_accepted(self, thread_id, request_id, questions):
+        with self.lock:
+            self.accepted[self._key(thread_id, request_id)] = frozenset(questions)
 
     def skip(self, thread_id, request_id, question_id):
         with self.lock:
@@ -39,8 +45,11 @@ class QuestionSkips:
                 if request.get('method') != 'bridge/requestUserInputAsync':
                     result.append(request)
                     continue
-                skipped = self.records.get(self._key(thread_id, request['id']), [])
-                questions = [q for q in request['params']['questions'] if q['id'] not in skipped]
+                key = self._key(thread_id, request['id'])
+                skipped = self.records.get(key, ())
+                accepted = self.accepted.get(key, ())
+                questions = [q for q in request['params']['questions']
+                             if q['id'] not in skipped and q['id'] not in accepted]
                 if questions:
                     result.append({**request, 'params': {**request['params'], 'questions': questions}})
             return result
