@@ -857,6 +857,105 @@ test('the newest running process paints before an obsolete older page finishes',
  assert.deepEqual(Array.from(group.rows,row=>row.key),['earlier','first','latest']);
 });
 
+// 20개씩 이동하는 최신 창과 지연된 이전 페이지를 서로 다른 순서로 완료한다.
+function scrollingProcess(){
+ const {ChatTimelineSync}=syncProjection(),reads=[],frames=[];
+ const sync=new ChatTimelineSync({target:{},host:{abort:new AbortController(),active:()=>true,following:true,
+  renderSync:page=>frames.push(page.rows)}});
+ const row=i=>({key:'k'+i,turnId:'run',order:i,role:'activity',version:'r'+i});
+ const pending=[];
+ let count=240,revision=0,edit='';
+ function page(start,stop){
+  const rows=Array.from({length:stop-start},(_,i)=>row(start+i));
+  const processPrefixes=Object.fromEntries([...rows,row(stop)].map(r=>[r.key,edit+r.key]));
+  return {rows,processPrefixes,previous:start?'k'+start:null,next:stop<count?'k'+(stop-1):null};
+ }
+ sync.read=async(mode,query,source,signal,canStore)=>{
+  assert.equal(mode,'process');reads.push(query);
+  if(query.after==='latest')return page(count-20,count);
+  const stop=Number(query.before.slice(1));
+  const value=page(Math.max(0,stop-100),stop);
+  return new Promise((resolve,reject)=>pending.push({signal,canStore,resolve:()=>resolve(value),reject}));
+ };
+ async function publish(delta=0,change=''){
+  count+=delta;edit=change;
+  const marker={key:'group',turnId:'run',role:'activity',kind:'processPage',processCursor:'group',version:'v'+(++revision)};
+  sync.mergeRecent({sourceVersion:marker.version,index:[marker],rows:[marker],
+   turns:[{id:'run',status:'inProgress',processes:[marker]}]});
+  await new Promise(setImmediate);
+ }
+ return {sync,publish,reads,pending,group:()=>sync.processes.get('group'),
+  pager:()=>frames.at(-1).find(row=>row.pageDirection==='later')};
+}
+
+test('slow backfill advances during repeated live updates, including a sliding latest window',async t=>{
+ const f=scrollingProcess();t.after(()=>f.sync.dispose());
+ await f.publish();
+ for(let i=0;i<3;i++){
+  for(let j=0;j<12;j++)await f.publish(j%2);
+  assert.equal(f.pending.length,i+1);
+  assert.equal(f.pending[i].signal.aborted,false);
+  assert.equal(f.pending[i].canStore(),false);
+  assert.equal(f.group().rows.at(-1).key,'k'+(245+6*i));
+  f.pending[i].resolve();await new Promise(setImmediate);
+ }
+ await f.publish(1);
+ assert.deepEqual(Array.from(f.group().rows,r=>r.key),Array.from({length:259},(_,i)=>'k'+i));
+ assert.equal(f.pending.length,3);
+ assert.equal(f.pager().pageLoading,false);
+ assert.equal(f.pager().pageVisible,false);
+});
+
+test('editing the prefix invalidates the pending page even when the first visible key is unchanged',async t=>{
+ const f=scrollingProcess();t.after(()=>f.sync.dispose());
+ await f.publish();await f.publish(0,'edited');
+ assert.equal(f.pending[0].signal.aborted,true);
+ assert.equal(f.pending.length,2);
+ f.pending[0].resolve();await new Promise(setImmediate);
+ assert.equal(f.group().rows.length,20);
+ f.sync.dispose();
+ assert.equal(f.pending[1].signal.aborted,true);
+});
+
+test('a shorter verified latest window removes stale tail rows while an earlier read continues',async t=>{
+ const f=scrollingProcess();t.after(()=>f.sync.dispose());
+ await f.publish();
+ f.pending[0].resolve();await new Promise(setImmediate);
+ await f.publish(-1);
+ assert.equal(f.pending[1].signal.aborted,false);
+ assert.deepEqual(Array.from(f.group().rows,r=>r.key),Array.from({length:119},(_,i)=>'k'+(120+i)));
+ f.pending[1].resolve();await new Promise(setImmediate);
+ assert.equal(f.group().rows[0].key,'k20');
+ assert.equal(f.group().rows.at(-1).key,'k238');
+});
+
+test('a mismatched earlier page is rejected before writing to the process cache',async t=>{
+ const f=scrollingProcess();t.after(()=>f.sync.dispose());
+ await f.publish();
+ const read=f.pending[0];
+ assert.equal(read.canStore({processPrefixes:{k220:'k220'}}),true);
+ assert.equal(read.canStore({processPrefixes:{k220:'changed'}}),false);
+ f.sync.cancelProcessReads();
+ assert.equal(read.signal.aborted,true);
+ read.resolve();await new Promise(setImmediate);
+ assert.equal(f.pager().pageLoading,false);
+ assert.equal(f.group().rows.length,20);
+});
+
+test('a failed earlier page stays retryable across live updates',async t=>{
+ const f=scrollingProcess();t.after(()=>f.sync.dispose());
+ await f.publish();await f.publish(1);
+ f.pending[0].reject(Object.assign(Error('timeout'),{code:'sync_read_timeout'}));
+ await new Promise(setImmediate);await f.publish(1);
+ assert.equal(f.pager().pageLoading,false);assert.equal(f.pager().pageError,true);
+ assert.equal(f.pending.length,1);
+ f.sync.processAction('group','later');await new Promise(setImmediate);
+ assert.equal(f.pending.length,2);
+ f.pending[1].resolve();await new Promise(setImmediate);
+ assert.equal(f.group().rows[0].key,'k120');
+ assert.equal(f.pager().pageError,false);
+});
+
 test('successive process versions paint progress before the descriptor stops changing',async()=>{
  const {ChatTimelineSync}=syncProjection(),abort=new AbortController(),reads=[];
  const sync=new ChatTimelineSync({target:{},host:{abort,active:()=>true,following:true,renderSync(){}}});

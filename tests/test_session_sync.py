@@ -113,6 +113,27 @@ class DesktopSnapshotEvidenceTests(unittest.TestCase):
 
 
 class TimelineSyncTests(unittest.TestCase):
+    def test_process_prefix_survives_tail_updates_but_detects_earlier_edits(self):
+        def pages(steps, edited=False):
+            turn = {'id': 'run', 'status': 'inProgress', 'messages': [
+                {'id': f'step-{i}', 'role': 'activity', 'kind': 'commandExecution',
+                 'text': 'changed' if edited and i == 0 else str(i)} for i in range(steps)]}
+            timeline = projection([turn])
+            key, = timeline.process_groups
+            latest = sync.process(timeline, key=key, after='latest', limit=3)
+            earlier = sync.process(timeline, key=key, before=latest['previous'], limit=2)
+            return latest, earlier
+
+        recent, earlier = pages(10)
+        cursor = recent['previous']
+        self.assertEqual(recent['processPrefixes'][cursor], earlier['processPrefixes'][cursor])
+        self.assertIn(earlier['previous'], earlier['processPrefixes'])
+        appended, _ = pages(11)
+        boundary = appended['previous']
+        self.assertEqual(recent['processPrefixes'][boundary], appended['processPrefixes'][boundary])
+        changed, _ = pages(11, edited=True)
+        self.assertNotEqual(appended['processPrefixes'][boundary], changed['processPrefixes'][boundary])
+
     def test_cached_range_keeps_the_user_request_identity_without_resending_body(self):
         turn = example_turns()[0]
         turn['messages'][0]['requestId'] = 'submitted-once'

@@ -549,6 +549,7 @@ class ChatTimelineSync {
         if(!history||!group.cursor||!keepCurrent(descriptor.key)){
           if(group.cursor&&group.cursor!==descriptor.processCursor){
             this.cancelProcess(group);group.previous=null;group.next=null;group.loadedVersion=null;
+            group.latestPrefixes=null;group.edgePrefix=null;
             group.recoveredAt=null;group.error=null;group.recovering=false;
             group.rows=group.rows.filter(row=>!group.provisional?.has(row.key));
             group.provisional=null;
@@ -604,7 +605,7 @@ class ChatTimelineSync {
     }
     return rows;
   }
-  processLoading(group){return !!(group.open&&!group.error&&(group.loading||group.filling)&&(group.previous||group.next));}
+  processLoading(group){return !!(group.open&&!group.error&&(group.loading||group.backfill||group.filling)&&(group.previous||group.next));}
   settleProcessProjection(key,group,wasLoading){
     if(!wasLoading||this.processLoading(group)||this.processes.get(key)!==group)return;
     // 백그라운드나 목록에서 완료되면 다음에 같은 채팅을 표시할 때 로딩 표시를 정리한다.
@@ -627,27 +628,55 @@ class ChatTimelineSync {
       }
     }
   }
+  // 최신 창이 이동해도 앞쪽 기록이 같으면 이미 읽은 범위와 진행 중인 조회를 유지한다.
+  joinProcessWindow(group,page){
+    const prefixes=page.processPrefixes,prior=group.latestPrefixes;
+    group.latestPrefixes=prefixes;
+    const first=page.previous;
+    const start=first&&prefixes?.[first]&&prior?group.rows.findIndex(row=>row.key===first):-1;
+    if(start>=0&&Object.keys(prefixes).some(key=>prefixes[key]===prior[key])){
+      // 최신 창 안에서 삭제된 항목은 이전 목록에만 남아 있을 수 있다.
+      group.rows=group.rows.slice(0,start);
+      return true;
+    }
+    // 앞부분을 편집했거나 두 창 사이에 빈 구간이 생기면 새 창에서 다시 잇는다.
+    if(group.backfill){
+      const old=group.backfill;
+      group.backfill=null;group.filling=null;old.controller.abort();
+    }
+    if(prior&&prefixes)group.rows=[];
+    return false;
+  }
   async readProcess(key,direction,source='manual'){
     const group=this.processes.get(key);
     if(!group?.cursor||group.recovering&&group.error||this.host.cached&&!this.target.offline||!this.active())return;
-    const previous=group.loading,version=group.version;
-    // 오래된 페이지가 늦어져도 최신 활동 조회는 진행한다. 이미 진행 중인 최신 조회는 마친다.
+    // 이전 경계를 검증할 수 있을 때만 최신 요청과 이전 요청을 하나씩 병행한다.
+    const backfill=direction==='earlier'&&!!group.edgePrefix&&!this.target.offline;
+    const slot=backfill?'backfill':'loading',previous=group[slot],version=group.version;
+    if(group.backfill&&direction!=='recent')return;
     if(previous&&(source!=='live'||direction!=='recent'||previous.direction==='recent'||previous.version===version))return;
     const controller=new AbortController();
-    const loading=group.loading={direction,version,controller};
+    const loading=group[slot]={direction,version,controller};
     previous?.controller.abort();
     const status=this.turns.get(group.turnId)?.status;
-    const query={key:group.cursor,...(direction==='earlier'?{before:group.previous}:direction==='later'?{after:group.next}:
+    const query={key:group.cursor,...(direction==='earlier'?{before:group.previous,limit:100}:direction==='later'?{after:group.next,limit:100}:
       status==='inProgress'||chatTurnStopped(status)&&group.runningWindow?{after:'latest'}:{})};
+    const current=()=>!controller.signal.aborted&&this.active()&&group[slot]===loading&&
+      group.cursor===query.key&&this.processes.get(key)===group;
+    const sameEdge=page=>!backfill||group.previous===query.before&&page?.processPrefixes?.[query.before]===group.edgePrefix;
     try{
-      const page=await this.read('process',query,source,controller.signal,()=>group.version===version);
-      if(!page||controller.signal.aborted||!this.active()||group.loading!==loading||group.cursor!==query.key||this.processes.get(key)!==group)return;
+      const page=await this.read('process',query,source,controller.signal,
+        result=>current()&&group.version===version&&sameEdge(result));
+      if(!page||!current())return;
       const currentVersion=group.version===version;
+      if(!sameEdge(page))
+        throw Object.assign(Error('Process history changed'),{code:'sync_cursor_changed'});
       // 같은 그룹의 최근 결과는 표시하되, 갱신된 버전의 삭제와 페이지 경계까지 확정하지 않는다.
-      if(!currentVersion&&query.after!=='latest')return;
+      if(!currentVersion&&!backfill&&query.after!=='latest')return;
+      const joined=currentVersion&&direction==='recent'&&this.joinProcessWindow(group,page);
       const deleted=new Set(currentVersion?page.deleted||[]:[]);
       let incoming=page.rows||[];
-      if(!currentVersion||this.target.offline){
+      if(!currentVersion&&!backfill||this.target.offline){
         const retained=new Map(group.rows.map(row=>[row.key,row]));
         if(!currentVersion){
           // 확정된 기록은 그대로 두고 임시 기록은 최신 한 페이지 분량만 보관한다.
@@ -668,19 +697,24 @@ class ChatTimelineSync {
         group.provisional=null;
       }
       group.rows=mergeChatSyncRows(group.rows.filter(row=>!deleted.has(row.key)),incoming,{older:direction==='earlier'});
-      if(currentVersion){
-        if(direction==='recent'||direction==='earlier')group.previous=page.previous;
+      if(currentVersion||backfill){
+        if(direction==='recent'&&!joined||direction==='earlier'){
+          group.previous=page.previous;
+          group.edgePrefix=page.previous&&page.processPrefixes?.[page.previous];
+        }
         if(direction==='recent'||direction==='later')group.next=page.next;
-        for(const file of page.files||[])this.files.set(file.id,file);
+        for(const file of page.files||[])if(currentVersion||!this.files.has(file.id))this.files.set(file.id,file);
       }
       if(direction==='recent')group.loadedVersion=version;
-      group.runningWindow||=query.after==='latest';group.error=null;
+      group.runningWindow||=query.after==='latest';
+      if(group.error===direction||currentVersion&&direction==='recent'&&!joined)group.error=null;
       this.paint({process:true});
     }catch(error){
-      if(!controller.signal.aborted&&this.active()&&group.loading===loading&&group.version===version){
+      if(current()&&(group.version===version||backfill)){
         group.error=direction;
         if(error.code==='sync_cursor_changed'){
           group.previous=null;group.next=null;group.loadedVersion=null;group.recovering=true;
+          group.edgePrefix=null;group.latestPrefixes=null;
           if(group.recoveredAt!==(this.version||group.version)){
             this.needsRefresh=true;this.cancelWatch();this.wake?.();
           }
@@ -688,9 +722,9 @@ class ChatTimelineSync {
         this.paint({process:true});
       }
     }finally{
-      if(group.loading===loading){
+      if(group[slot]===loading){
         const wasLoading=this.processLoading(group);
-        group.loading=null;
+        group[slot]=null;
         if(group.open&&!group.filling&&!group.error)void this.fillProcess(key);
         this.settleProcessProjection(key,group,wasLoading);
       }
@@ -698,12 +732,12 @@ class ChatTimelineSync {
   }
   async fillProcess(key){
     const group=this.processes.get(key);
-    if(!group||group.filling||group.loading||group.error)return;
+    if(!group||group.filling||group.loading||group.backfill||group.error)return;
     const filling=group.filling={};
     try{
       while(group.open&&group.filling===filling&&this.processes.get(key)===group&&this.active()&&(!this.host.cached||this.target.offline)){
         const direction=group.loadedVersion!==group.version?'recent':group.previous?'earlier':group.next?'later':null;
-        if(!direction||group.error||group.loading)break;
+        if(!direction||group.error||group.loading||group.backfill)break;
         const before=JSON.stringify([group.version,group.loadedVersion,group.previous,group.next]);
         await this.readProcess(key,direction);
         if(before===JSON.stringify([group.version,group.loadedVersion,group.previous,group.next]))break;
@@ -730,9 +764,10 @@ class ChatTimelineSync {
       if(group.turnId!==turnId)continue;
       if(!open&&this.processLoading(group))reset=true;
       group.open=open;
-      if(!open&&status==='completed'&&(group.runningWindow||group.loading)){
+      if(!open&&status==='completed'&&(group.runningWindow||group.loading||group.backfill)){
         group.rows=[];group.previous=null;group.next=null;group.runningWindow=false;group.loadedVersion=null;
         group.provisional=null;
+        group.edgePrefix=null;group.latestPrefixes=null;
         reset=true;
       }
       if(!open)this.cancelProcess(group);
@@ -769,8 +804,9 @@ class ChatTimelineSync {
     history?.controller.abort();older?.controller.abort();
   }
   cancelProcess(group){
-    const loading=group.loading;
-    group.loading=null;group.filling=null;loading?.controller.abort();
+    const {loading,backfill}=group;
+    group.loading=null;group.backfill=null;group.filling=null;
+    loading?.controller.abort();backfill?.controller.abort();
   }
   cancelProcesses(){for(const group of this.processes.values())this.cancelProcess(group);}
   cancelProcessReads(){
@@ -801,6 +837,7 @@ class ChatTimelineSync {
   resume(){
     for(const group of this.processes.values())if(group.open&&group.error){
       group.error=null;group.loadedVersion=null;group.previous=null;group.next=null;group.recoveredAt=null;
+      group.edgePrefix=null;group.latestPrefixes=null;
     }
     this.refreshLatest();
   }

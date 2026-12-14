@@ -246,6 +246,24 @@ def reference_rows(timeline, result):
             if item['key'] in timeline.positions]
 
 
+def _process_prefixes(group, index, before):
+    """경계 앞의 항목과 버전이 같은지 최신 창과 이전 페이지에서 대조한다."""
+    # 최신 창이 한 줄씩 이동해도 겹치는 경계에서 비교할 수 있다.
+    # 이전 페이지에는 요청한 경계와 다음에 읽을 경계만 필요하다.
+    keys = {row['key'] for row in (index[:1] if before else index)}
+    if before:
+        keys.add(before)
+    prefixes = {}
+    signature = hashlib.sha256()
+    for row in group:
+        if row['key'] in keys:
+            prefixes[row['key']] = signature.hexdigest()[:24]
+            if len(prefixes) == len(keys):
+                break
+        signature.update(encoded([row['key'], row['version']]))
+    return prefixes
+
+
 def process(timeline, *, key, before=None, after=None, limit=20, known=None, ifVersion=None, indexOnly=False,
             from_start=False):
     group = timeline.process_groups.get(key)
@@ -282,9 +300,11 @@ def process(timeline, *, key, before=None, after=None, limit=20, known=None, ifV
         if held:
             index = [*reversed(held), *index]
             result['previous'] = group[first]['key'] if first else None
+    prefixes = _process_prefixes(group, index, before) if (latest or before) and index else None
     version = digest([index, result['previous'], result['next']])
     deleted = sorted(set(known or ()) - timeline.positions.keys()) if timeline.meta.get('syncSourceComplete') else []
     return {**_conditional(index, [] if indexOnly else rows, version, known, ifVersion),
+            **({'processPrefixes': prefixes} if prefixes else {}),
             **({'indexOnly': True} if indexOnly else {}), 'previous': result['previous'], 'next': result['next'], 'hasEarlier': bool(result['previous']),
             'hasMore': bool(result['next']), 'deleted': deleted, 'files': []}
 

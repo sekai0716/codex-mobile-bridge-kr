@@ -170,6 +170,7 @@ test('an Android foreground chat recovers a changed process cursor without reloa
 });
 
 test('process metadata remains visible and native read-only status stays below chat tabs',async({page,context},info)=>{
+  await page.addInitScript(()=>localStorage.setItem('bridge-language','zh'));
   const root=path.resolve(__dirname,'../..');
   const server=spawn(process.platform==='win32'?'python':'python3',['-B','tests/browser/session-transfer-http-fixture.py'],{cwd:root});
   const lines=createInterface({input:server.stdout});
@@ -615,7 +616,62 @@ test('the foreground session watches external rollout turns without watching oth
   }
 });
 
+test('live steps stay visible while a delayed earlier process page completes once',async({page,context},info)=>{
+  const root=path.resolve(__dirname,'../..'),{appendFile}=require('node:fs/promises');
+  const server=spawn(process.platform==='win32'?'python':'python3',['-B','tests/browser/session-transfer-http-fixture.py','--live-watch'],{cwd:root});
+  const lines=createInterface({input:server.stdout});
+  let release;
+  const hold=new Promise(resolve=>{release=resolve;});
+  try{
+    const [origin,source]=await new Promise((resolve,reject)=>{
+      const output=[];
+      lines.on('line',line=>{output.push(line);if(output.length===2)resolve([output[0],JSON.parse(output[1])]);});
+      server.once('error',reject);server.once('exit',code=>reject(Error('Fixture exited '+code)));
+    });
+    await context.route('**/*',route=>new URL(route.request().url()).origin===origin?route.continue():route.abort());
+    await page.addInitScript(mobile=>{
+      localStorage.setItem('bridge-language','ko');
+      if(mobile){
+        Object.defineProperty(navigator,'userAgent',{value:navigator.userAgent+' BridgeMobile/0.1-Android'});
+        window.CodexBridgeNativeOffline={request:async()=>({recordPages:1,foreground:true,allowTransfer:true,clearRevision:0,turns:[]})};
+      }
+    },info.project.name.endsWith('-narrow'));
+    const append=records=>appendFile(source.rollout,records.map(record=>JSON.stringify(record)+'\n').join(''));
+    const message=(role,text)=>({type:'response_item',payload:{type:'message',role,
+      ...(role==='assistant'?{phase:'commentary'}:{}),content:[{type:'text',text}]}});
+    const steps=Array.from({length:233},(_,i)=>'Live step '+(i+1));
+    await append([{type:'event_msg',payload:{type:'task_started',turn_id:'delayed-process'}},
+      message('user','Check live steps'),...steps.slice(0,230).map(text=>message('assistant',text))]);
+    let held=0;
+    await page.route(url=>url.origin===origin&&url.pathname.endsWith('/sync')&&
+      url.searchParams.get('mode')==='process'&&url.searchParams.has('before'),async route=>{
+      if(++held!==1)return route.continue();
+      const response=await route.fetch();
+      await hold;
+      await route.fulfill({response});
+    });
+    await page.goto(origin);
+    await page.locator('#username').fill('fixture');await page.locator('#password').fill('session-transfer-test-only');
+    await page.locator('#login-button').click();
+    await page.locator('#sessions .session').filter({hasText:'Transfer HTTP fixture'}).click();
+    const messages=page.locator('#messages'),visible=messages.locator('.message-body').filter({hasText:/^Live step \d+$/});
+    await expect.poll(()=>held).toBe(1);
+    for(const text of steps.slice(230)){
+      await append([message('assistant',text)]);
+      await expect(visible.last()).toHaveText(text,{timeout:10000});
+      expect(held).toBe(1);
+    }
+    release();
+    await expect(visible).toHaveText(steps,{timeout:15000});
+    await expect(messages.locator('.sync-process')).toHaveCount(0);
+  }finally{
+    release();lines.close();server.kill('SIGINT');
+    if(server.exitCode===null&&server.signalCode===null)await new Promise(resolve=>server.once('exit',resolve));
+  }
+});
+
 test('a reopened running turn reuses 100 committed steps with deterministic cache latency across a larger gap',async({page,context},info)=>{
+  await page.addInitScript(()=>localStorage.setItem('bridge-language','zh'));
   const root=path.resolve(__dirname,'../..'),{appendFile}=require('node:fs/promises');
   const server=spawn(process.platform==='win32'?'python':'python3',['-B','tests/browser/session-transfer-http-fixture.py','--live-watch'],{cwd:root});
   const lines=createInterface({input:server.stdout}),payloads=[];

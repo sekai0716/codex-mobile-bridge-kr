@@ -217,7 +217,7 @@
       }
       const page={...wire,index:kept,rows,...(mode==='process'?{items:rows}:{})};
       // 이미 바뀐 활동 버전의 응답은 실시간 화면에 넘기되 저장하지 않는다.
-      if(canStore?.()===false)return page;
+      if(canStore?.(wire)===false)return page;
       if(mode==='recent')for(const read of this.historyReads.get(scope)||[]){
         if(read.overflow)continue;
         for(const row of kept)read.keys.add(row.key);

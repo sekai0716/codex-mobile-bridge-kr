@@ -137,7 +137,7 @@ async function readChatSyncPage(target,mode,params,source,isActive,signal,cache,
       if(page?.discarded)return null;
     }
     // Persistence is a separate lane. It cannot delay an authenticated response.
-    if(storage.canStore?.()!==false){
+    if(storage.canStore?.(wire)!==false){
       const stored=storage.history?cache.historyCachePage(wire,storage.history):wire;
       if(stored)void cache.write(target.scope,mode,params,stored,{source,title:target.title,validation:known}).catch(()=>{});
     }
