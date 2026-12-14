@@ -142,6 +142,25 @@ class TimelineSyncTests(unittest.TestCase):
         self.assertEqual([row['originalQuestion'] for row in sync.read(timeline, 'recent')['rows']], [True, False])
         self.assertTrue(steering['_firstUser'], 'the live message metadata must not be mutated')
 
+    def test_opening_source_requires_a_stable_turn_and_a_known_first_input(self):
+        from bridge.features.sessions.model import normalize_state
+
+        def project(items, **options):
+            turn = {'turnId': 'turn-id', 'items': items, 'status': 'inProgress',
+                    'params': {'input': [{'type': 'text', 'text': 'same'}]}, **options}
+            result = sync.read(projection(normalize_state({'id': 'thread', 'turns': [turn]}, False)['turns']), 'recent')
+            self.assertEqual([r.get('openingSource') for r in result['rows']],
+                             [r.get('openingSource') for r in result['index']])
+            return [r.get('openingSource') for r in result['rows']]
+
+        first = {'type': 'userMessage', 'id': 'first', 'content': [{'type': 'text', 'text': 'same'}]}
+        second = {**first, 'id': 'second'}
+        self.assertEqual(project([]), ['placeholder'])
+        self.assertEqual(project([first, second]), ['confirmed', None])
+        self.assertEqual(project([second], itemsPagination={'hasLoadedOldest': False}), [None])
+        self.assertEqual(project([first], turnId=None), [None])
+        self.assertEqual(project([{**first, 'type': 'steeringUserMessage'}]), [None])
+
     def test_file_edit_body_uses_selected_file_and_its_current_version(self):
         turn = example_turns()[0]
         patch = '@@ -1 +1 @@\n-before\n+after\n'
@@ -1556,6 +1575,82 @@ class CodexProviderSyncTests(unittest.TestCase):
                     with self.assertRaises(sync.SyncCursorChanged):
                         read(mode, **options)
 
+    def test_saved_tail_images_follow_projected_turns_and_current_owner(self):
+        import base64
+        from bridge.app.service import LiveSession
+        from test_tool_images import PNG
+
+        thread = test_bridge.THREAD
+        session = LiveSession(thread)
+        raw = base64.b64decode(PNG)
+        preview, generated, hidden, overlap, markdown = [self.root / f'preview-{i}.png' for i in range(5)]
+        for path in (preview, generated, hidden, overlap, markdown):
+            path.write_bytes(raw)
+        first, last = raw_example()[-2:]
+        last['items'][1:1] = [
+            {'type': 'ImageView', 'id': 'preview', 'path': str(preview), 'status': 'completed'},
+            {'type': 'imageGeneration', 'id': 'drawing', 'savedPath': str(generated), 'status': 'completed'},
+            {'type': 'agentMessage', 'id': 'link', 'text': f'![example]({markdown})'},
+        ]
+        desktop, steering, replaced = [self.root / f'user-{i}.png' for i in range(3)]
+        for path in (desktop, steering, replaced):
+            path.write_bytes(raw)
+        last['items'][0]['content'].append({'type': 'localImage', 'path': str(desktop)})
+        anchor = copy.deepcopy(first)
+        anchor['items'][0]['content'].append({'type': 'localImage', 'path': str(replaced)})
+        anchor['items'].append({'type': 'ImageView', 'id': 'old', 'path': str(overlap)})
+        active = {'turnId': 'pending', 'status': 'inProgress',
+                  'items': [{'type': 'steeringUserMessage', 'id': 'steering', 'input': [
+                      {'type': 'text', 'text': 'Desktop attachment'}, {'type': 'localImage', 'path': str(steering)}]},
+                      {'type': 'ImageView', 'id': 'not-shown', 'path': str(hidden)}]}
+        revision = [1, 2, 100, 100, 100]
+        saved = {'id': thread, 'turns': [anchor, last, active], '_historyRevision': revision,
+                 'turnsPagination': {'hasLoadedOldest': True}}
+        activity = {turn['turnId']: {'started': True, 'status': turn['status']} for turn in (first, last)}
+        with session.condition:
+            session.state = {'id': thread, 'turns': [first], 'threadRuntimeStatus': {'type': 'idle'},
+                             'turnsPagination': {'hasLoadedOldest': True}}
+            session.connected, session.owner = True, 'fixture-owner'
+            session.changed()
+
+        def read(mode, **options):
+            return self.bridge.timeline_read(thread, 'sync', sync_mode=mode, **options)
+
+        with (patch.object(self.bridge, 'session', return_value=session),
+              patch.object(self.bridge.store, 'history', return_value=saved),
+              patch.object(self.bridge.store, 'history_status', return_value={'revision': revision}),
+              patch.object(self.bridge.store, 'history_revision', return_value=revision) as current,
+              patch.object(self.bridge.store, 'live_rollout_activity', return_value=activity),
+              patch.object(self.bridge, '_check_desktop_snapshot')):
+            recent = read('recent')
+            user_images = {}
+            for row in recent['index']:
+                if row.get('role') == 'user' and row['turnId'] in (last['turnId'], active['turnId']):
+                    detail = read('body', key=row['key'], version=row['version'])
+                    user_images[row['turnId']] = detail['attachments'][0]['desktopId']
+            self.assertEqual(set(user_images), {last['turnId'], active['turnId']})
+            for image_id in user_images.values():
+                self.assertEqual(self.bridge.desktop_image_preview(thread, image_id)[0]['previewBytes'], raw)
+            key = next(row['processCursor'] for row in recent['index']
+                       if row.get('processCursor') and row['turnId'] == last['turnId'])
+            rows = read('process', key=key)['rows']
+            self.assertEqual({row['kind'] for row in rows}, {'ImageView', 'imageGeneration'})
+            for row in rows:
+                detail = read('body', key=row['key'], version=row['version'])
+                image_id = detail['attachments'][0]['desktopId']
+                self.assertEqual(self.bridge.desktop_image_preview(thread, image_id)[0]['previewBytes'], raw)
+            for path in (hidden, overlap, markdown, replaced):
+                with self.assertRaises(KeyError):
+                    self.bridge.desktop_image_preview(thread, hashlib.sha256(str(path.resolve()).encode()).hexdigest())
+            current.return_value = [1, 3, 100, 100, 100]
+            with self.assertRaises(KeyError):
+                self.bridge.desktop_image_preview(thread, user_images[last['turnId']])
+            current.return_value = revision
+            session.owner = 'other-owner'
+            for detached in (image_id, *user_images.values()):
+                with self.assertRaises(KeyError):
+                    self.bridge.desktop_image_preview(thread, detached)
+
     def test_generated_preview_checks_saved_prefix_and_rollout_revision(self):
         import base64
         import hashlib
@@ -1568,13 +1663,15 @@ class CodexProviderSyncTests(unittest.TestCase):
         image = self.root / 'generated.png'
         markdown = self.root / 'markdown-only.png'
         overlap = self.root / 'old-tail.png'
-        for path in (image, markdown, overlap):
+        user_image = self.root / 'desktop-user.png'
+        for path in (image, markdown, overlap, user_image):
             path.write_bytes(raw)
 
         def generated(path, identifier):
             return {'id': identifier, 'type': 'imageGeneration', 'status': 'completed', 'savedPath': str(path)}
 
         older, tail = raw_example()[-2:]
+        older['items'][0]['content'].append({'type': 'localImage', 'path': str(user_image)})
         older['items'][1:1] = [generated(image, 'generated'), {
             'id': 'old-markdown', 'type': 'agentMessage', 'text': f'![example]({markdown})'}]
         initial = [1, 2, 100, 100, 100]
@@ -1598,6 +1695,9 @@ class CodexProviderSyncTests(unittest.TestCase):
               patch.object(self.bridge.store, 'history_status', side_effect=lambda *a, **kw: {'revision': revision}),
               patch.object(self.bridge.store, 'history_revision', side_effect=lambda sid: revision)):
             recent = read('recent')
+            opener = next(row for row in recent['index'] if row.get('role') == 'user' and row['turnId'] == older['turnId'])
+            attachment = read('body', key=opener['key'], version=opener['version'])['attachments'][0]
+            self.assertEqual(self.bridge.desktop_image_preview(thread, attachment['desktopId'])[0]['previewBytes'], raw)
             group = next(item['processCursor'] for item in recent['index'] if item.get('processCursor'))
             activity = read('process', key=group)
             row = next(item for item in activity['rows'] if item['kind'] == 'imageGeneration')
@@ -1690,6 +1790,36 @@ class HttpSyncAuthorizationTests(unittest.TestCase):
     tearDown = test_bridge.HttpTests.tearDown
     request = test_bridge.HttpTests.request
     login = test_bridge.HttpTests.login
+
+    def test_resuming_legacy_changes_skips_only_the_wait(self):
+        path = f'/api/sessions/{test_bridge.THREAD}/changes?after=7&epoch=same&paged=1'
+        condition = threading.Condition()
+        released = threading.Event()
+
+        class Session(SimpleNamespace):
+            # HTTP 본문을 받은 뒤에도 서버에서 조회자 정리가 진행 중일 수 있다.
+            def __setattr__(self, name, value):
+                super().__setattr__(name, value)
+                if name == 'touched':
+                    released.set()
+
+        session = Session(condition=condition, viewers=0, sequence=7, timeline=SimpleNamespace(epoch='same'))
+        self.server.bridge.session = Mock(return_value=session)
+        read = self.server.bridge.timeline_read = Mock(return_value={'sequence': 7, 'rows': []})
+        with patch.object(condition, 'wait_for') as wait:
+            self.assertEqual(self.request('GET', path + '&immediate=1')[0], 401)
+            read.assert_not_called()
+            headers = self.login()
+            self.assertEqual(self.request('GET', path + '&immediate=1', headers=headers)[0], 200)
+            self.assertTrue(released.wait(2))
+            released.clear()
+            wait.assert_not_called()
+            read.assert_called_once_with(test_bridge.THREAD, 'changes', after=7, epoch='same',
+                                         start='', paged=True, through=None)
+            self.assertEqual(self.request('GET', path, headers=headers)[0], 200)
+            self.assertTrue(released.wait(2))
+            wait.assert_called_once()
+            self.assertEqual(session.viewers, 0)
 
     def test_sync_requires_login_before_disclosing_a_version(self):
         path = f'/api/sessions/{test_bridge.THREAD}/sync?mode=watch&ifVersion={"0" * 24}'

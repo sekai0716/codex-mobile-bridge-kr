@@ -488,6 +488,70 @@ test('a single recent anchor keeps delayed history on its original side',()=>{
  sync.dispose();
 });
 
+test('the original question keeps one slot through confirmation, delayed history and paging',async()=>{
+ const {ChatTimelineSync}=syncProjection(),frames=[];
+ const sync=new ChatTimelineSync({target:{},host:{abort:new AbortController(),active:()=>true,following:false,
+  renderSync:page=>frames.push(Array.from(page.rows,row=>row.key))}});
+ const opening={key:'temporary',role:'user',kind:'userMessage',turnId:'turn',originalQuestion:true,openingSource:'placeholder',text:'same'};
+ const confirmed={...opening,key:'confirmed',requestId:'request',openingSource:'confirmed'};
+ const another={...confirmed,key:'other',turnId:'another-turn',requestId:'second'};
+ const followup={...confirmed,key:'followup',originalQuestion:false,requestId:'third'};
+ const page=row=>({...liveRecent(row.key,[row]),before:row.key,hasMore:true});
+ sync.mergeRecent(page(opening));
+ let finish;
+ sync.read=()=>new Promise(resolve=>{finish=resolve;});
+ const pending=sync.readOlder(opening.key,20);
+ sync.mergeRecent(page(confirmed));
+ assert.equal(sync.deferred,null);
+ assert.equal(sync.before,confirmed.key);
+ sync.mergeRecent(liveRecent('more',[confirmed,followup,another]));
+ finish({rows:[{key:'earlier',role:'assistant'},opening],before:'earlier',hasMore:false});
+ await pending;
+ assert.deepEqual(frames,[['temporary'],['confirmed'],['confirmed','followup','other'],['earlier','confirmed','followup','other']]);
+ sync.dispose();
+});
+
+test('an unverified partial question does not mask a confirmed opening when history catches up',()=>{
+ const {ChatTimelineSync}=syncProjection();
+ const sync=new ChatTimelineSync({target:{},host:{abort:new AbortController(),active:()=>true,following:true,renderSync(){}}});
+ const row={key:'temporary',role:'user',kind:'userMessage',turnId:'turn',originalQuestion:true,text:'same',openingSource:'placeholder'};
+ const partial={...row,key:'later',openingSource:undefined};
+ const confirmed={...row,key:'confirmed',openingSource:'confirmed'};
+ sync.mergeRecent(liveRecent('first',[row]));
+ sync.mergeRecent(liveRecent('partial',[partial]));
+ sync.mergeRecent(liveRecent('full',[confirmed,{...partial,originalQuestion:false}]));
+ assert.deepEqual(Array.from(sync.rows,item=>item.key),['confirmed','later']);
+ sync.dispose();
+});
+
+test('opening aliases do not join ambiguous, conflicting, historical or non-original messages',()=>{
+ const {ChatTimelineSync}=syncProjection();
+ const row={key:'a',role:'user',kind:'userMessage',turnId:'turn',originalQuestion:true,text:'same',openingSource:'placeholder'};
+ const real={...row,key:'real',openingSource:'confirmed',requestId:'original-request'};
+ for(const [before,after] of [
+  [[real],[{...row,key:'another',openingSource:undefined}]],
+  [[row],[{...row,key:'partial',openingSource:undefined}]],
+  [[real],[{...real,key:'second-real',requestId:undefined}]],
+  [[row,{...row,key:'second'}],[real]],
+  [[row],[real,{...real,key:'second'}]],
+  [[row],[{...row,key:'b',originalQuestion:false}]],
+  [[row],[{...row,key:'b',turnId:'other'}]],
+  [[row],[{...row,key:'b',kind:'steeringUserMessage'}]],
+  [[row],[{...row,key:'b',role:'assistant'}]],
+  [[{...row,requestId:'one'}],[{...row,key:'b',requestId:'two'}]],
+  [[{...row,turnId:'history'}],[{...row,key:'b',turnId:'history'}]],
+  [[{...row,turnId:'0'}],[{...row,key:'b',turnId:'0'}]],
+  [[row,{...row,key:'b'}],[{...row,key:'c'}]],
+  [[row],[{...row,key:'b'},{...row,key:'c'}]],
+ ]){
+  const sync=new ChatTimelineSync({target:{},host:{abort:new AbortController(),active:()=>true,following:true,renderSync(){}}});
+  sync.mergeRecent(liveRecent('before',before));
+  sync.mergeRecent(liveRecent('after',after));
+  assert.deepEqual(Array.from(sync.rows,item=>item.key),[...before,...after].map(item=>item.key));
+  sync.dispose();
+ }
+});
+
 test('a canonical steering key replaces its saved input and anchors a delayed range',async()=>{
  const {ChatTimelineSync}=syncProjection(),abort=new AbortController(),frames=[];
  const sync=new ChatTimelineSync({target:{},host:{abort,active:()=>true,following:false,
@@ -570,8 +634,8 @@ test('confirmed edit wakes refresh and replaces only the original turn after the
  assert.equal(sync.needsRefresh,true);assert.equal(woke,1);
  sync.mergeRecent(recent('stale',[before,input,oldAnswer],'old'));
  assert.deepEqual(frames.at(-1),['earlier','old-question','old-reply']);
- assert.equal(sync.confirmedEdit({...recent('archive',[edited],'new'),recordPage:1}),null);
- assert.equal(sync.confirmedEdit(recent('mismatch',[{...edited,turnId:'other'}],'other')),null);
+ assert.equal(sync.editCandidate({...recent('archive',[edited],'new'),recordPage:1}),null);
+ assert.equal(sync.editCandidate(recent('mismatch',[{...edited,turnId:'other'}],'other')),null);
  sync.mergeRecent(recent('owner',[edited,newAnswer],'new','edited-question'));
  assert.deepEqual(frames.at(-1),['earlier','edited-question','new-reply']);
  assert.equal(sync.before,'earlier');assert.equal(sync.deferred,null);
@@ -609,7 +673,7 @@ test('same-turn edit without a receipt ID requires a changed matching original a
   page('rewound-to-earlier',[earlier],marker,{latestUserTurnId:'earlier'}),
   page('ambiguous',[edited,{...edited,key:'duplicate'}],marker),
   page('offline',[edited],marker,{connected:false}),
- ])assert.equal(sync.confirmedEdit(unverified),null);
+ ])assert.equal(sync.editCandidate(unverified),null);
  sync.mergeRecent(page('owner',[edited,newMarker,answer],newMarker));
  assert.deepEqual(frames.at(-1),['earlier-input','input','process-earlier:process','process-later:process','new-reply']);
  assert.notEqual(sync.processes.get(marker.key),oldGroup);
@@ -626,6 +690,97 @@ test('same-turn edit without a receipt ID requires a changed matching original a
  assert.equal(sync.processes.get(marker.key).version,marker.version);
  sync.accept(page('late-edit',[edited,newMarker,answer],newMarker),{history:true,range:true});
  assert.deepEqual(frames.at(-1),['earlier-input','input','process-earlier:process','process-later:process','old-reply']);
+ sync.dispose();
+});
+
+test('a truncated edit uses the whole versioned body before retiring older answers',async t=>{
+ for(const outcome of ['match','different tail','invalid offset','superseded']){
+  await t.test(outcome,async()=>{
+   const {ChatTimelineSync}=syncProjection(),abort=new AbortController(),frames=[],reads=[];
+   const sync=new ChatTimelineSync({target:{},host:{abort,active:()=>true,following:true,renderSync(page){
+    frames.push(Array.from(page.rows,row=>row.key+':'+row.version));
+   }}});
+   const opening={key:'question',version:'original',turnId:'turn',originalQuestion:true,role:'user',kind:'userMessage',text:'Original'};
+   const reply={key:'old-reply',version:'original-reply',turnId:'turn',role:'assistant',kind:'agentMessage',phase:'final_answer'};
+   const firstChunk='한'.repeat(2000)+'🚀'.repeat(14000),tail='마지막 부분',newText=firstChunk+tail;
+   const revised={...opening,version:'replacement',text:'한'.repeat(2000),truncated:true,detailCursor:'question'};
+   const page=(version,rows)=>({...liveRecent(version,rows),meta:{connected:true,latestUserTurnId:'turn'}});
+   const original=page('original-source',[opening,reply]);
+   const replacement=page('new-source',[revised,{...reply,key:'new-reply',version:'replacement-reply'}]);
+   let finish;
+   sync.mergeRecent(original);
+   sync.refreshAfterEdit(opening,newText);
+   sync.read=async(mode,params,_source,signal)=>{
+    assert.equal(mode,'body');
+    reads.push({...params,signal});
+    assert.deepEqual({key:params.key,version:params.version},{key:'question',version:'replacement'});
+    return params.offset===0?{...params,text:firstChunk,next:16000}:new Promise(resolve=>finish=resolve);
+   };
+   const observing=sync.mergeRecent(replacement);
+   await new Promise(setImmediate);
+   assert.deepEqual(reads.map(read=>read.offset),[0,16000],'offsets come from the server, including across emoji');
+   assert.deepEqual(frames.at(-1),['question:original','old-reply:original-reply']);
+   assert.equal(sync.version,'original-source');
+   if(outcome==='superseded'){
+    const newer={...opening,text:'Another edit',version:'newer'};
+    sync.refreshAfterEdit(opening,newer.text);
+    sync.mergeRecent(page('newer-source',[newer]));
+    assert.equal(reads[1].signal.aborted,true);
+   }
+   finish({key:'question',version:'replacement',offset:outcome==='invalid offset'?0:16000,
+    text:outcome==='different tail'?'다른 끝':tail,next:null});
+   if(outcome==='invalid offset'){
+    await assert.rejects(observing);
+    assert.equal(sync.version,'original-source');
+    assert.ok(sync.pendingEdit);
+   }else{
+    await observing;
+    if(outcome==='match'){
+     assert.equal(sync.pendingEdit,null);
+     assert.deepEqual(frames.at(-1),['question:replacement','new-reply:replacement-reply']);
+     assert.equal(sync.version,'new-source');
+    }else if(outcome==='different tail'){
+     assert.ok(sync.pendingEdit);
+     assert.ok(frames.at(-1).includes('old-reply:original-reply'));
+     await sync.mergeRecent(replacement);
+     assert.equal(reads.length,2,'the same non-matching version is not read again');
+    }else{
+     assert.equal(sync.version,'newer-source');
+     assert.deepEqual(frames.at(-1),['question:newer']);
+    }
+   }
+   sync.dispose();
+  });
+ }
+});
+
+test('a temporary edit body failure leaves the recent version unconfirmed and retries the same chat',async()=>{
+ const {window,ChatTimelineSync}=syncProjection(),abort=new AbortController(),calls=[],frames=[];
+ const opening={key:'user',version:'old',turnId:'turn',originalQuestion:true,kind:'userMessage',role:'user',text:'Original'};
+ const edited={...opening,version:'new',text:'가'.repeat(2000),truncated:true};
+ const page={...liveRecent('new-page',[edited]),meta:{connected:true,latestUserTurnId:'turn'}};
+ const complete=edited.text+'끝';
+ let bodies=0;
+ window.BridgeChatSync.read=async(_target,mode,params)=>{
+  calls.push([mode,params.ifVersion]);
+  if(mode==='recent')return page;
+  if(mode==='body'){
+   if(++bodies===1)throw Object.assign(Error('Body temporarily missing'),{status:404});
+   return {key:edited.key,version:edited.version,offset:0,text:complete,next:null};
+  }
+  if(params.ifVersion==='new-page')abort.abort();
+  return {version:'new-page',notModified:params.ifVersion==='new-page'};
+ };
+ const sync=new ChatTimelineSync({target:{},host:{abort,active:()=>true,following:true,status(){},
+  syncUnavailable(){assert.fail('body failure must not switch the entire timeline protocol');},
+  renderSync:page=>frames.push(Array.from(page.rows,row=>row.version))}});
+ sync.mergeRecent(liveRecent('old-page',[opening]));
+ sync.enabled=true;sync.pause=async()=>{};
+ sync.refreshAfterEdit(opening,complete);
+ await sync.updates();
+ assert.deepEqual(calls,[['recent',undefined],['body',undefined],['watch','old-page'],
+  ['recent',undefined],['body',undefined],['watch','new-page']]);
+ assert.deepEqual(frames,[['old'],['new']]);
  sync.dispose();
 });
 
@@ -820,6 +975,39 @@ test('only a recent process replacement preserves expansion on a finished turn',
  });
 });
 
+test('a range deletion preserves the expansion of an already observed replacement process',async t=>{
+ for(const stayOpen of [true,false])await t.test(stayOpen?'keep open':'respect explicit close',async()=>{
+  const {ChatTimelineSync}=syncProjection(),abort=new AbortController(),calls=[];
+  const sync=new ChatTimelineSync({target:{},host:{abort,active:()=>true,following:true,renderSync(){}}});
+  const turnId='turn';
+  const input={key:'original',turnId,role:'user'},answer={key:'answer',turnId,role:'assistant',phase:'final_answer'};
+  const steering={key:'steering',turnId,role:'user',kind:'steeringUserMessage'};
+  const process=key=>({key,turnId,role:'activity',kind:'processPage',processCursor:key,version:key});
+  const before=process('before-steering'),after=process('after-steering');
+  const page=(version,rows,descriptor)=>({...liveRecent(version,rows),
+   range:{start:input.key,end:answer.key},turns:[{id:turnId,status:'completed',processes:[descriptor]}]});
+  const original=page('old',[input,before,answer],before);
+  const current=page('new',[input,steering,after,answer],after);
+  sync.read=async(mode,params)=>{
+   calls.push([mode,params.key]);
+   if(mode==='range')return {...current,deleted:[before.key]};
+   return {rows:[{key:'command',turnId,role:'activity'}],previous:null,next:null};
+  };
+  sync.mergeRecent(original);
+  sync.disclosure(turnId,true);
+  await new Promise(setImmediate);
+  sync.mergeRecent(current);
+  assert.equal(sync.processes.get(after.key).open,false,'the latest snapshot has no deletion evidence');
+  if(!stayOpen)sync.disclosure(turnId,false);
+  sync.refreshHistory();
+  await new Promise(setImmediate);
+  assert.equal(sync.processes.has(before.key),false);
+  assert.equal(sync.processes.get(after.key).open,stayOpen);
+  assert.deepEqual(calls,[['process',before.key],['range',undefined],...(stayOpen?[['process',after.key]]:[])]);
+  sync.dispose();
+ });
+});
+
 test('native range order updates older rows without crossing the current turn',()=>{
  const {mergeChatSyncRows:merge}=syncProjection();
  const row=(key,order)=>({key,order,role:'user'});
@@ -907,6 +1095,62 @@ test('a changed process cursor requests a fresh screen instead of leaving a perm
  await sync.readProcess('process','later');
  assert.equal(sync.needsRefresh,true);assert.equal(group.next,null);assert.equal(group.loadedVersion,null);
  assert.deepEqual(group.rows,[{key:'old'}],'keep previously visible content during refresh');
+});
+
+test('an older process accepts its refreshed range after losing the continuation, once per revision',async()=>{
+ const {ChatTimelineSync}=syncProjection(),frames=[],calls=[];
+ const sync=new ChatTimelineSync({target:{},host:{abort:new AbortController(),active:()=>true,following:true,
+  renderSync:page=>frames.push(page.rows)}});
+ const marker={key:'process',version:'v1',processCursor:'old',role:'activity',kind:'processPage',turnId:'old'};
+ const page=cursor=>({rows:[marker,{key:'done',turnId:'old',phase:'final_answer',role:'assistant'}],
+  turns:[{id:'old',status:'completed',processes:[{...marker,processCursor:cursor}]}]});
+ sync.mergeRecent(liveRecent('current',[{key:'now',turnId:'now',role:'user'}]));
+ sync.accept(page('old'),{history:true});
+ sync.read=async(mode,query)=>{
+  calls.push([mode,query.key,query.after]);
+  if(calls.length===1)return {rows:[{key:'first',turnId:'old'}],next:'missing'};
+  if(query.key==='old')throw Object.assign(Error('changed'),{status:409,code:'sync_cursor_changed'});
+  return {rows:[{key:'first',turnId:'old'},{key:'recovered',turnId:'old'}],next:null};
+ };
+ sync.disclosure('old',true);await new Promise(setImmediate);
+ assert.equal(frames.at(-1).some(row=>row.pageError),true);
+ sync.needsRefresh=false;
+ sync.accept(page('old'),{history:true,range:true});await new Promise(setImmediate);
+ assert.equal(sync.needsRefresh,false);
+ sync.accept(page('old'),{history:true,range:true});await new Promise(setImmediate);
+ assert.equal(calls.length,3,'no loop on the same failed descriptor');
+ sync.accept(page('new'),{history:true,range:true});await new Promise(setImmediate);
+ assert.deepEqual(calls.at(-1),['process','new',undefined]);
+ assert.ok(frames.at(-1).some(row=>row.key==='recovered'));
+ assert.ok(!frames.at(-1).some(row=>row.pageLoading||row.pageError));
+ sync.dispose();
+});
+
+test('an obsolete process body refreshes its own group even while the latest page is deferred',async()=>{
+ const {ChatTimelineSync,window}=syncProjection(),calls=[];
+ const sync=new ChatTimelineSync({target:{},host:{abort:new AbortController(),active:()=>true,following:false,renderSync(){}}});
+ const marker={key:'process',version:'v1',processCursor:'group',role:'activity',kind:'processPage',turnId:'turn'};
+ const page={...liveRecent('current',[marker,{key:'answer',role:'assistant',phase:'final_answer',turnId:'turn'}]),
+  turns:[{id:'turn',status:'completed',processes:[marker]}]};
+ let finish;
+ window.BridgeChatSync.read=async(_target,mode)=>{
+  calls.push(mode);
+  if(mode==='body')return {key:'step',version:'changed',text:'new body',offset:0,next:null};
+  if(calls.length===1)return {rows:[{key:'step',turnId:'turn',version:'old'}]};
+  return new Promise(resolve=>finish=resolve);
+ };
+ sync.mergeRecent(page);sync.disclosure('turn',true);
+ await new Promise(setImmediate);
+ await assert.rejects(sync.read('body',{key:'step',offset:0,version:'old'}));
+ assert.equal(sync.processes.get('process').rows[0].version,'old');
+ const latest={...liveRecent('new',[{key:'another-turn',role:'user',turnId:'later'}]),before:'another-turn'};
+ sync.mergeRecent(latest);await new Promise(setImmediate);
+ assert.equal(sync.deferred,latest);
+ assert.deepEqual(calls,['process','body','process']);
+ finish({rows:[{key:'step',turnId:'turn',version:'changed'}]});
+ await new Promise(setImmediate);
+ assert.equal(sync.processes.get('process').rows[0].version,'changed');
+ sync.dispose();
 });
 
 test('returning to a visible chat retries open failed processes without deleting its displayed rows',()=>{

@@ -13,6 +13,7 @@ from bridge.app.service import Bridge
 from bridge.clients.claude.adapter import Claude
 from bridge.clients.errors import BridgeUnavailable
 from bridge.features.sessions.create import CreationError, CreationUnavailable, create_empty
+from bridge.features.sessions.store import StoreUnavailable
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -151,6 +152,93 @@ class NativeSidebarRegistration(unittest.TestCase):
             db.execute('INSERT INTO projects VALUES (?, ?)', (project_id, 'autobot'))
             db.executemany('INSERT INTO project_roots VALUES (?, ?, ?)',
                            [(project_id, index, str(root)) for index, root in enumerate(roots)])
+
+    def test_sidebar_and_directory_choices_both_require_the_confirmed_database_project(self):
+        self.register_native(str(self.root))
+        project_id = str(uuid.uuid4())
+        self.register_sqlite_project(project_id, self.root)
+
+        def request(method, params):
+            self.assertEqual(method, 'project/list', 'Unexpected thread start in a different project')
+            return {'data': [{'id': 'replacement', 'name': 'autobot', 'roots': [{'path': str(self.root)}]}]}
+
+        for sidebar_only in (False, True):
+            with self.subTest(sidebar_only=sidebar_only):
+                key = self.native[0]['key'] if sidebar_only else self.project['key']
+                projects = self.bridge.directory_projects.list
+                with patch.object(self.bridge.directory_projects, 'list',
+                                  side_effect=lambda hosts: [] if sidebar_only else projects(hosts)), \
+                     patch('bridge.features.sessions.create._native_project_support', return_value=True), \
+                     patch('bridge.features.sessions.create._runtime_operation',
+                           side_effect=lambda exe, home, cwd, fn: fn(request)), \
+                     patch('bridge.app.service.open_project_in_desktop') as register:
+                    with self.assertRaises(CreationUnavailable):
+                        self.bridge.create_chat(key, 'A chat', str(uuid.uuid4()))
+                    register.assert_not_called()
+
+    def test_same_request_can_resume_after_project_read_fails_before_thread_start(self):
+        project_id = str(uuid.uuid4())
+        self.register_sqlite_project(project_id, self.root)
+        methods = []
+
+        def request(method, params):
+            methods.append(method)
+            if methods == ['project/list']:
+                raise CreationError('fixture project read timed out')
+            if method == 'project/list':
+                return {'data': [{'id': project_id, 'name': 'autobot', 'roots': [{'path': str(self.root)}]}]}
+            if method == 'thread/start':
+                self.assertEqual(params['projectId'], project_id)
+            return {'thread': {'id': self.tid, 'projectId': project_id}}
+
+        with patch('bridge.features.sessions.create._native_project_support', return_value=True), \
+             patch('bridge.features.sessions.create._runtime_operation', side_effect=lambda exe, home, cwd, fn: fn(request)), \
+             patch('bridge.app.service.open_in_desktop'):
+            with self.assertRaises(CreationUnavailable):
+                self.bridge.create_chat(self.project['key'], 'A chat', self.rid)
+            self.assertEqual(methods, ['project/list'])
+            for _ in range(2):
+                self.assertEqual(self.bridge.create_chat(self.project['key'], 'A chat', self.rid)['id'], self.tid)
+        self.assertEqual(methods, ['project/list', 'project/list', 'thread/start', 'thread/name/set', 'thread/read'])
+
+    def test_unreadable_project_database_cannot_fall_back_to_stale_sidebar(self):
+        self.register_native(str(self.root))
+        project_id = str(uuid.uuid4())
+        self.register_sqlite_project(project_id, self.root)
+        with patch('bridge.app.service.create_empty', return_value=self.tid) as create, \
+             patch('bridge.app.service.open_in_desktop'), \
+             patch('bridge.app.service.open_project_in_desktop') as register:
+            with patch.object(self.bridge.store, 'native_projects_at', side_effect=StoreUnavailable('fixture locked database')):
+                with self.assertRaises(CreationUnavailable):
+                    self.bridge.create_chat(self.project['key'], 'Chat', self.rid)
+            create.assert_not_called()
+            response = self.bridge.create_chat(self.project['key'], 'Chat', self.rid)
+            self.assertEqual(response['id'], self.tid)
+            self.assertEqual(create.call_args.kwargs['project']['id'], project_id)
+            register.assert_not_called()
+
+    def test_lost_thread_result_cannot_replay_a_write_on_the_same_request(self):
+        self.register_native(str(self.root))
+        for failed_method in ('thread/start', 'thread/read'):
+            with self.subTest(failed_method=failed_method):
+                request_id = str(uuid.uuid4())
+                calls = []
+
+                def request(method, params):
+                    calls.append(method)
+                    if method == failed_method:
+                        raise CreationError('fixture lost response')
+                    return {'thread': {'id': self.tid}}
+
+                with patch('bridge.features.sessions.create._native_project_support', return_value=False), \
+                     patch('bridge.features.sessions.create._runtime_operation', side_effect=lambda exe, home, cwd, fn: fn(request)), \
+                     patch('bridge.app.service.open_project_in_desktop') as register:
+                    with self.assertRaisesRegex(CreationError, 'fixture lost response'):
+                        self.bridge.create_chat(self.project['key'], 'Chat', request_id)
+                    with self.assertRaisesRegex(CreationError, '上次创建结果尚不确定'):
+                        self.bridge.create_chat(self.project['key'], 'Chat', request_id)
+                    self.assertEqual(calls.count('thread/start'), 1)
+                    register.assert_not_called()
 
     def test_new_sidebar_registration_uses_matching_sqlite_project_before_thread_creation(self):
         alias = self.root/'alias'

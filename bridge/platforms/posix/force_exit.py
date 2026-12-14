@@ -97,8 +97,8 @@ def force_stop(executable, commands, *, native=None, expected_identities=None, f
                 continue
             if pid not in held:
                 raise ValueError(CHANGED)
-            verify(pid, held[pid][1])
             try:
+                verify(pid, held[pid][1])
                 native.terminate(held[pid][0])
             except ProcessLookupError:
                 pass

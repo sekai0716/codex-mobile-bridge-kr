@@ -305,12 +305,12 @@ def _native_project(request, cwd, project):
         if cursor is None:
             break
         if cursor in seen:
-            raise CreationError('기본 항목 목록 커서가 잘못되었습니다. 컴퓨터에서 사용해 보세요. App 확인항목')
+            raise CreationUnavailable('기본 항목 목록 커서가 잘못되었습니다. 컴퓨터에서 사용해 보세요. App 확인항목')
         seen.add(cursor)
     named = [row for row in matches if row.get('name') == project.get('name')]
     selected = named if named else matches
     if len(selected) > 1:
-        raise CreationError('此目录对应多个原生项目，请在电脑 App 确认项目归属后重试')
+        raise CreationUnavailable('此目录对应多个原生项目，请在电脑 App 确认项目归属后重试')
     if selected:
         return selected[0]['id']
     raise CreationUnavailable('电脑 App 项目与运行时尚未对应，请检查所用 Codex App 和运行时配置后重试')
@@ -339,11 +339,16 @@ def save_new_thread(request, thread, title):
 def create_empty(executable, codex_home, cwd, title, project=None, model=None, effort=None):
     overrides = model_overrides(model, effort)
     supported = project is not None and _native_project_support(executable, project.get('required', False))
+    start_requested = False
+
     def create(request):
+        nonlocal start_requested
         project_id = _native_project(request, cwd, project) if supported else None
         params = {'cwd': cwd, 'ephemeral': False, **overrides}
         if project_id is not None:
             params['projectId'] = project_id
+        # 응답이 유실되어도 생성 요청을 보낸 시점부터는 같은 채팅을 다시 만들 수 없다.
+        start_requested = True
         result = request('thread/start', params)
         thread_id = result['thread']['id']
         uuid.UUID(thread_id)
@@ -356,7 +361,16 @@ def create_empty(executable, codex_home, cwd, title, project=None, model=None, e
         if project_id is not None and saved['thread'].get('projectId') != project_id:
             raise CreationError("채팅이 생성되었지만 저장된 프로젝트 할당이 확인되지 않았습니다. 데스크톱 앱을 확인하세요. 다시 생성하지 마십시오.")
         return thread_id
-    return _runtime_operation(executable, codex_home, cwd, create)
+    try:
+        return _runtime_operation(executable, codex_home, cwd, create)
+    except CreationUnavailable as exc:
+        if start_requested:
+            raise CreationError('채팅 생성 런타임이 중단되었습니다. 먼저 데스크톱 채팅 목록을 확인하세요.') from exc
+        raise
+    except (CreationError, OSError, ValueError, KeyError, TypeError) as exc:
+        if start_requested:
+            raise
+        raise CreationUnavailable('查询失败，请稍后重试') from exc
 
 
 def fork_copy(executable, codex_home, cwd, source_id, turn_id, title, settings, *, thread_source=None, isolated_home=False):

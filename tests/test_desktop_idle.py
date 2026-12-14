@@ -469,6 +469,39 @@ class DesktopIdle(unittest.TestCase):
         state['requests'] = [{'id': 1, 'method': 'item/commandExecution/requestApproval', 'params': {}}]
         self.assertEqual({row['id']: row['reason'] for row in accounts.blockers()}, {**retained, sid: 'approval'})
 
+    def test_account_idle_checks_other_live_turns_with_or_without_a_question(self):
+        session = LiveSession('fixture')
+        state = self.async_question_state(session.id)
+        state['turns'].insert(0, {'turnId': 'ongoing', 'status': 'inProgress', 'items': []})
+        session.state, session.connected = state, True
+        self.bridge.live[session.id] = session
+        self.bridge.submissions = {}
+        accounts = Accounts.__new__(Accounts)
+        accounts.bridge = self.bridge
+        for items in (state['turns'][-1]['items'], []):
+            with self.subTest(has_question=bool(items)):
+                state['turns'][-1]['items'] = items
+                self.assertEqual([row['reason'] for row in accounts.blockers()], ['running'])
+                with self.assertRaises(ValueError):
+                    accounts.idle()
+        state['turns'][0]['status'] = 'completed'
+        accounts.idle()
+
+    def test_in_progress_saved_prefix_does_not_block_an_idle_live_account(self):
+        session = LiveSession('fixture')
+        state = self.async_question_state(session.id)
+        saved = copy.deepcopy(state)
+        saved['turns'].insert(0, {'turnId': 'saved-only', 'status': 'inProgress', 'items': []})
+        session.set_history(saved)
+        state['turnsPagination'] = {'hasLoadedOldest': False}
+        session.state, session.connected = state, True
+        self.assertEqual([turn['status'] for turn in session.view()['turns']], ['inProgress', 'completed'])
+        self.bridge.live[session.id] = session
+        self.bridge.submissions = {}
+        accounts = Accounts.__new__(Accounts)
+        accounts.bridge = self.bridge
+        accounts.idle()
+
     def test_missing_runtime_or_snapshot_is_unknown(self):
         for state in ({'id': 'desktop-only', 'turns': [], 'requests': []}, None):
             self.states[('local', 'desktop-only')] = state

@@ -36,6 +36,10 @@ async function prepare(page,initialRows=[],sync=false){
         }
       }
       if(path.pathname.endsWith('/timeline'))return response(fixture.page());
+      if(path.pathname.endsWith('/changes')&&path.searchParams.get('immediate')==='1'){
+        fixture.resumeReads=(fixture.resumeReads||0)+1;
+        return response({...fixture.page(),rows:[],next:null});
+      }
       if(path.pathname.endsWith('/changes'))return new Promise((resolve,reject)=>{
         const cancel=()=>reject(new DOMException('aborted','AbortError'));
         options.signal.addEventListener('abort',cancel,{once:true});
@@ -135,6 +139,42 @@ test('reconnect warnings belong to the selected chat and clear as soon as it rec
     return {hadWarning,hiddenDuringSwitch,secondClean,returnedClean:$('notice').hidden&&$('reconnect-manager').hidden};
   });
   expect(result).toEqual({hadWarning:true,hiddenDuringSwitch:true,secondClean:true,returnedClean:true});
+});
+
+test('one confirmed opening replaces the placeholder and hides only its own unknown card',async({page})=>{
+  const opening={key:'pending-input',turnId:'original',kind:'userMessage',role:'user',text:'Repeated text',openingSource:'placeholder',
+    originalQuestion:true,order:3,version:'pending'};
+  await prepare(page,[opening],true);
+  await page.waitForFunction(()=>sendControlsFixture.watching);
+  const cards=page.locator('#queued .queue-card:visible');
+  await page.evaluate(opening=>{
+    const f=sendControlsFixture;
+    f.meta={...f.meta,submissions:[
+      {id:'matched',status:'unknown',text:'Repeated text'},
+      {id:'unrelated',status:'unknown',text:'Other receipt'},
+      {id:'queued',status:'queued',text:'Other queued'},
+    ]};
+    f.confirmed={...opening,key:'confirmed-input',version:'confirmed',requestId:'matched',openingSource:'confirmed'};
+    f.paint=extra=>{
+      const snapshot=f.page(),rows=[...snapshot.rows.slice(0,2),...extra];
+      chatTimeline.sync.mergeRecent({...snapshot,rows,index:rows,sourceVersion:'next'});
+    };
+    f.paint([opening]);
+  },opening);
+  await expect(cards).toHaveCount(3);
+  await page.evaluate(()=>{const f=sendControlsFixture;f.paint([f.confirmed]);});
+  await expect(page.locator('#messages [data-key="pending-input"]')).toHaveCount(0);
+  await expect(page.locator('#messages [data-key="confirmed-input"]')).toHaveCount(1);
+  await expect(cards).toHaveCount(2);
+  await expect(cards.nth(0)).toContainText('Other receipt');
+  await expect(cards.nth(1)).toContainText('Other queued');
+  await page.evaluate(()=>{
+    const f=sendControlsFixture;
+    f.paint([f.confirmed,{...f.confirmed,key:'another',turnId:'another',requestId:'distinct',order:4}]);
+  });
+  await expect(page.locator('#messages [data-key="another"] .message-body')).toHaveText('Repeated text');
+  await expect(page.locator('#messages [data-key="confirmed-input"] .message-body')).toHaveText('Repeated text');
+  expect(await page.evaluate(()=>[state.submissions.length,sendControlsFixture.writes.length])).toEqual([3,0]);
 });
 
 test('editing and resending refreshes the same chat and retires the previous reply',async({page})=>{
@@ -1220,6 +1260,11 @@ async function prepareAsyncAnswer(page,status,applyAfterReads=0){
       const path=new URL(url,location.origin);
       if(path.pathname.endsWith('/respond')){
         answer.writes.push(JSON.parse(options.body));
+        if(status==='reject-once'){
+          status='accepted';
+          return new Response(JSON.stringify({error:'本地保存失败',code:'send_not_submitted'}),
+            {status:400,headers:{'Content-Type':'application/json'}});
+        }
         if(status==='accepted'&&!applyAfterReads)applyReply();
         if(status==='held')return new Promise(resolve=>{
           answer.accept=()=>resolve(new Response(JSON.stringify({status:'accepted'}),{status:200,headers:{'Content-Type':'application/json'}}));
@@ -1244,6 +1289,73 @@ for(const applyAfterReads of [0,2])test(`an accepted question answer refreshes a
     const answer=sendControlsFixture.asyncAnswer;
     return {writes:answer.writes,reads:answer.reads,watchAborted:answer.originalWatch.aborted};
   })).toEqual({writes:[{requestId:'async:question:1',response:{answers:{choice:['Yes']}}}],reads:applyAfterReads||1,watchAborted:true});
+});
+
+test('question rejected before dispatch can be retried explicitly after storage recovers',async({page})=>{
+  const card=await prepareAsyncAnswer(page,'reject-once');
+  await expect(card.locator('form .error')).not.toBeEmpty();
+  await expect(card.locator('button[type=submit]')).toBeEnabled();
+  expect(await page.evaluate(()=>sendControlsFixture.asyncAnswer.writes.length)).toBe(1);
+  await card.locator('button[type=submit]').click();
+  await expect(page.getByText('Answer received without reloading',{exact:true})).toBeVisible({timeout:8000});
+  await expect(card).toHaveCount(0);
+  expect(await page.evaluate(()=>sendControlsFixture.asyncAnswer.writes.length)).toBe(2);
+});
+
+test('question receipt during disconnect refreshes even if the card is temporarily missing',async({page})=>{
+  await page.clock.install();
+  const card=await prepareAsyncAnswer(page,'held',2);
+  await page.waitForFunction(()=>sendControlsFixture.asyncAnswer.accept);
+  await page.evaluate(()=>{
+    const f=sendControlsFixture;
+    f.pendingQuestions=f.meta.requests;
+    f.update('active',{connected:false,requests:[]});
+    f.asyncAnswer.accept();
+  });
+  await page.waitForFunction(()=>approvalBusy===0);
+  await page.evaluate(()=>{
+    const f=sendControlsFixture;
+    f.update('active',{connected:true,requests:f.pendingQuestions});
+  });
+  await page.clock.runFor(4200);
+  await expect(page.getByText('Answer received without reloading',{exact:true})).toBeVisible();
+  await expect(card).toHaveCount(0);
+  expect(await page.evaluate(()=>sendControlsFixture.asyncAnswer.writes.length)).toBe(1);
+});
+
+test('question receipt refreshes the reopened view of the same chat without posting twice',async({page})=>{
+  await page.clock.install();
+  await prepareAsyncAnswer(page,'held',2);
+  await page.waitForFunction(()=>sendControlsFixture.asyncAnswer.accept);
+  await page.evaluate(async()=>{
+    const fixture=sendControlsFixture,old=chatTimeline;
+    old.dispose();
+    await openChat(fixture.meta.id,'local');
+    const host=chatTimeline;
+    if(host===old)throw Error('Expected a new chat view');
+    if(!host.syncEnabled){
+      host.syncTarget={url:sessionUrl(fixture.meta.id,'sync','local'),request:api};
+      host.sync=new ChatTimelineSync({target:host.syncTarget,host});
+      await host.sync.start();host.syncUpdates();
+    }
+    fixture.asyncAnswer.reads=0;
+    fixture.asyncAnswer.accept();
+  });
+  await page.waitForFunction(()=>approvalBusy===0);
+  await page.clock.runFor(4200);
+  await expect(page.getByText('Answer received without reloading',{exact:true})).toBeVisible();
+  expect(await page.evaluate(()=>sendControlsFixture.asyncAnswer.writes.length)).toBe(1);
+});
+
+test('question receipt timeout preserves uncertainty and never repeats the answer',async({page})=>{
+  await page.clock.install();
+  const card=await prepareAsyncAnswer(page,'held');
+  await page.waitForFunction(()=>sendControlsFixture.asyncAnswer.accept);
+  await page.clock.fastForward(61000);
+  await expect(card).toHaveAttribute('data-answer-status','unknown');
+  await expect(card.locator('button[type=submit]')).toBeDisabled();
+  await expect(card.locator('[data-action=refresh-answer-status]')).toBeEnabled();
+  expect(await page.evaluate(()=>[approvalBusy,sendControlsFixture.asyncAnswer.writes.length])).toEqual([0,1]);
 });
 
 test('an unknown question receipt can be checked again without submitting the answer twice',async({page})=>{
@@ -1897,6 +2009,7 @@ test('Codex queue count follows the original session across visibility, focus an
   await page.evaluate(() => originalQueueFixture.setHidden(false));
   await page.clock.runFor(250);
   await expect(badge).toHaveCount(0);
+  await expect.poll(()=>page.evaluate(()=>sendControlsFixture.resumeReads)).toBe(1);
 
   await page.evaluate(() => {
     originalQueueFixture.setRows('Codex에서 추가한 첫 메시지', 'Codex에서 추가한 두 번째 메시지');

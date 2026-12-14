@@ -42,9 +42,9 @@ from bridge.clients.codex.transport import ipc_endpoint
 from bridge.clients.codex.native_queue import read_native_queue
 from bridge.features.sessions.model import (apply_patches, async_requests, attachment_prompt, computer_use_approval, context_usage, default_chat_title,
                                            items_array, merge_saved_message_times, merge_saved_turn_messages, native_request_response, normalize_request,
-                                           normalize_state, ordered_turns, pending_requests, prepend_saved_process, request_id, request_snapshot,
+                                           normalize_state, ordered_turns, pending_requests, prepend_saved_process, question_replies, request_id, request_snapshot,
                                            user_display_text)
-from bridge.features.sessions.store import SessionStore, StoreUnavailable, chat_title_fields, persisted_submission_ids
+from bridge.features.sessions.store import SessionStore, StoreMissing, StoreUnavailable, chat_title_fields, persisted_submission_ids
 from bridge.features.workspace.files import artifact_paths, referenced_model_images, host_file_links, visualization_files, visualization_paths
 from bridge.features.workspace.visualize import identifier as visualization_id, read_source as read_visualization
 from bridge.features.workspace.visualize_payload import read_request as visualization_read_request
@@ -94,6 +94,11 @@ class QueueDispatchDeferred(ValueError):
     """The local preflight stopped a queued message before transport."""
 
 
+class DispatchInputUnavailable(ValueError):
+    """메시지에 필요한 첨부를 읽지 못해 원본 호출 전에 중단했다."""
+
+
+ATTACHMENT_UNAVAILABLE = '첨부파일을 사용할 수 없습니다. 다시 업로드하세요.'
 CHAT_RECONNECT_ERROR = 'Could not reconnect this chat to Codex. Try reconnecting this chat again.'
 DESKTOP_SNAPSHOT_SCAN_INTERVAL = .5
 RECENT_PROCESS_APPEND_ROWS = 20
@@ -182,6 +187,7 @@ class LiveSession:
         self.desktop_snapshot_retry = None
         self.desktop_snapshot_attempt = None
         self.desktop_saved_tail_probe = None
+        self.desktop_saved_image_evidence = None
         self.viewers = 0
         self.watched = False
         self.notification_probe_until = 0
@@ -1165,8 +1171,10 @@ class Bridge:
         canonical = os.path.normcase(os.path.realpath(cwd))
         try:
             native = self.store.native_projects_at(cwd)
-        except StoreUnavailable:
+        except StoreMissing:
             native = []
+        except StoreUnavailable as exc:
+            raise CreationUnavailable(str(exc)) from exc
         if len(native) > 1:
             raise CreationUnavailable('此目录对应多个原生项目，请在电脑 App 确认项目归属后重试')
         if native:
@@ -1179,7 +1187,8 @@ class Bridge:
         host = project['host']
         cwd = project['cwd']
         if host == 'local':
-            cwd = project_directory(cwd, expected=project['directoryIdentity'])['cwd']
+            if project.get('directoryIdentity'):
+                cwd = project_directory(cwd, expected=project['directoryIdentity'])['cwd']
         else:
             info = self.hosts.hosts().get(host)
             if not info or info['alias'] != project.get('hostIdentity'):
@@ -1190,6 +1199,9 @@ class Bridge:
             ssh_read(info['alias'], source)
         native = self._saved_desktop_project(cwd, host)
         if native is None:
+            if project.get('nativeProject'):
+                # 목록에서 선택한 기존 프로젝트가 사라졌으면 새 프로젝트를 등록하지 않는다.
+                raise CreationUnavailable('프로젝트 등록이 변경되었습니다. 데스크톱 앱에서 프로젝트를 확인한 뒤 다시 선택하세요.')
             if entry.get('phase') in ('registering-project', 'project-ready'):
                 raise CreationError('原生项目登记结果尚未确认，请在电脑 App 完成目录确认后重试同一请求；尚未创建聊天')
             # Validate and prepare only this host's import before recording a launch.
@@ -1314,8 +1326,10 @@ class Bridge:
                 self.creations[request_id] = entry
                 self._save_creations()
             if not entry.get('id'):
-                if (kind == 'desktop' and project.get('directoryIdentity') and
-                        (not project.get('nativeProject') or entry.get('phase') in ('registering-project', 'project-ready'))):
+                if kind == 'desktop' and (
+                        project['host'] == 'local' and project.get('nativeProject') or
+                        project.get('directoryIdentity') and (not project.get('nativeProject') or
+                            entry.get('phase') in ('registering-project', 'project-ready'))):
                     try:
                         project = self._confirm_desktop_project(project, entry)
                     except CreationUnavailable:
@@ -4716,7 +4730,9 @@ class Bridge:
             except (KeyError, StoreUnavailable):
                 pass
         with self.submit_lock:
-            queued = [(k, dict(v)) for k, v in self.submissions.items() if k.startswith(session.id + ":") and v["status"] == "queued"]
+            queued = [(k, dict(v)) for k, v in self.submissions.items()
+                      if k.startswith(session.id + ":") and v["status"] == "queued"
+                      and (not v.get('queueInputError') or v.get('cliRelease'))]
         with session.condition:
             idle = session.connected and (session.state or {}).get('threadRuntimeStatus', {}).get('type') == 'idle'
         has_queued = bool(queued)
@@ -4727,7 +4743,7 @@ class Bridge:
             account = self._management_identity(session.id, refresh=True) if any(row.get('queueAccount') for _, row in queued) else ''
             with self.submit_lock:
                 queued = [(key, dict(row)) for key, row in self._account_submissions(session.id, account)
-                          if row['status'] == 'queued' and not row.get('cliRelease')]
+                          if row['status'] == 'queued' and not row.get('cliRelease') and not row.get('queueInputError')]
             if queued:
                 key, entry = queued[0]
                 try:
@@ -4841,16 +4857,18 @@ class Bridge:
         target.chmod(0o600)
         target.replace(self.ledger_path)
 
-    def _restore_queued(self, key):
+    def _restore_queued(self, key, *, input_error=None):
         with self.submit_lock:
             entry = self.submissions.get(key)
             if not entry or entry.get('status') != 'unknown':
                 return
-            entry['status'] = 'queued'
+            self.submissions[key] = {**entry, 'status': 'queued'}
+            if input_error is not None:
+                self.submissions[key]['queueInputError'] = input_error
             try:
                 self._save_ledger()
             except Exception:
-                entry['status'] = 'unknown'
+                self.submissions[key] = entry
                 raise
 
     def _draft_account_identity(self, view):
@@ -5020,6 +5038,8 @@ class Bridge:
         activation_ids = self._goal_activation_ids(session.id)
         view["submissions"] = [{"id": k, "text": v["text"], "status": v["status"], 'version': queue_version(k, v),
                                 'canSendNow': v['status'] == 'queued' and not v.get('goalActivation') and not v.get('cliRelease'),
+                                **({'queueInputError': v['queueInputError']}
+                                   if v['status'] == 'queued' and v.get('queueInputError') else {}),
                                 **({'attachments': v['attachmentNames']} if v.get('attachmentNames') else {})}
                                for k, v in entries if v["status"] in ("queued", "unknown")
                                and k not in activation_ids]
@@ -5241,6 +5261,34 @@ class Bridge:
                 # path must never cross the authenticated web API boundary.
                 attachment.pop('path', None)
 
+    @staticmethod
+    def _native_user_image_paths(turns):
+        for turn in turns:
+            for item in items_array(turn.get('items', [])):
+                if item.get('type') not in ('userMessage', 'steeringUserMessage'):
+                    continue
+                content = item.get('content') or item.get('input') or []
+                if isinstance(content, list):
+                    for attachment in content:
+                        if isinstance(attachment, dict) and attachment.get('type') == 'localImage':
+                            path = attachment.get('path')
+                            if isinstance(path, str) and path:
+                                yield Path(path)
+
+    @staticmethod
+    def _projected_user_image_paths(turns):
+        paths = set()
+        for turn in turns:
+            for row in turn['messages']:
+                if row.get('kind') not in ('userMessage', 'steeringUserMessage') or row.get('_syntheticId'):
+                    continue
+                for attachment in row.get('attachments', ()):
+                    path = attachment.get('path')
+                    if (attachment.get('type') == 'localImage' and isinstance(path, str)
+                            and '\x00' not in path and not path.startswith(('//', '\\\\')) and Path(path).is_absolute()):
+                        paths.add(Path(path))
+        return frozenset(paths)
+
     def desktop_image_preview(self, thread_id, image_id):
         """Serve an image evidenced by this thread, without activating its owner."""
         if not re.fullmatch(r'[0-9a-f]{64}', image_id):
@@ -5257,19 +5305,7 @@ class Bridge:
         paths = []
         with session.condition:
             source = (session.state if session.connected else session.history_state or session.state) or {}
-            for turn in ordered_turns(source):
-                for item in items_array(turn.get('items', [])):
-                    if item.get('type') not in ('userMessage', 'steeringUserMessage'):
-                        continue
-                    content = item.get('content') or item.get('input') or []
-                    if not isinstance(content, list):
-                        continue
-                    for attachment in content:
-                        if not isinstance(attachment, dict) or attachment.get('type') != 'localImage':
-                            continue
-                        path = attachment.get('path')
-                        if isinstance(path, str) and path:
-                            paths.append(Path(path))
+            paths.extend(self._native_user_image_paths(ordered_turns(source)))
             paths.extend(referenced_model_images(source, image_views_only=True))
         for path in paths:
             try:
@@ -5292,27 +5328,42 @@ class Bridge:
         raise KeyError('데스크톱 이미지가 존재하지 않거나 더 이상 사용할 수 없습니다.')
 
     def _saved_desktop_image_preview(self, session, image_id):
-        """현재 화면에 합쳐진 저장 접두 구간의 런타임 이미지 참조를 다시 확인한다."""
+        """실제 화면에 합쳐진 저장 기록의 런타임 이미지 참조만 다시 확인한다."""
         with session.condition:
             if not session.connected:
                 return None
             native, saved = session.state, session.history_state
             revision, sequence, owner = session.sync_history_revision, session.sequence, session.owner
             desktop_history = session.origin in ('cli', 'ide') and session.runtime == 'desktop'
+            tail = session.desktop_saved_image_evidence
+            epoch = session.connection_epoch
+            if session.runtime != 'desktop' or not tail or tail[0] != (owner, epoch, session.watch_revision, revision):
+                tail = None
+            saved_view = session.saved_view
         source = native or {}
         if (not saved or revision is None or saved.get('id', saved.get('sessionId')) != session.id
                 or source.get('id', source.get('sessionId', session.id)) != session.id):
             return None
         history = source.get('turnHistory', {}).get('history', {})
         complete = history.get('isComplete', source.get('turnsPagination', {}).get('hasLoadedOldest', True))
-        if complete and not desktop_history:
+        if complete and not desktop_history and not tail:
             return None
         native_turns, saved_turns = ordered_turns(source), ordered_turns(saved)
         first = native_turns[0].get('turnId') if native_turns else None
         end = (next((i for i, turn in enumerate(saved_turns) if first and turn.get('turnId') == first), 0)
                if native_turns else len(saved_turns))
-        # 활성 턴과 겹치지 않는 접두 구간의 런타임 참조만 신뢰한다.
-        paths = referenced_model_images({'turns': saved_turns[:end]}, image_views_only=True)
+        visible = saved_turns[:end] if not complete or desktop_history else []
+        # 사용자 사진은 화면에 표시한 행과 저장된 네이티브 입력이 모두 있어야 한다.
+        user_paths = tail[2] if tail else frozenset()
+        if visible and saved_view:
+            prefix = {turn.get('turnId') for turn in visible}
+            user_paths |= self._projected_user_image_paths(turn for turn in saved_view['turns'] if turn['id'] in prefix)
+        if tail and tail[1]:
+            live = {turn.get('turnId') for turn in native_turns}
+            visible.extend(turn for turn in saved_turns if turn.get('turnId') in tail[1] and turn.get('turnId') not in live)
+        paths = referenced_model_images({'turns': visible}, image_views_only=True)
+        if user_paths:
+            paths.update(path for path in self._native_user_image_paths(saved_turns) if path in user_paths)
 
         for path in paths:
             try:
@@ -5331,6 +5382,7 @@ class Bridge:
             mime = image_type(data)
             with session.condition:
                 if (mime and session.connected and session.sequence == sequence and session.owner == owner
+                        and session.connection_epoch == epoch and (not tail or session.desktop_saved_image_evidence == tail)
                         and session.state is native and session.history_state is saved
                         and session.sync_history_revision == revision):
                     return {'previewBytes': data, 'previewMime': mime,
@@ -5584,7 +5636,7 @@ class Bridge:
             session.desktop_saved_tail_probe = (key, missing)
             return missing
 
-    def _project_saved_tail(self, session, view, native, saved):
+    def _project_saved_tail(self, session, view, native, saved, image_turns):
         """확정된 저장 메시지를 표시용으로만 합치고 실시간 상태는 유지한다."""
         if not saved or saved.get('id') != session.id or native.get('id') != session.id:
             return view
@@ -5636,6 +5688,9 @@ class Bridge:
             if turn['id'] != anchor:
                 if turn['messages']:
                     added.append({**turn, 'actionable': False})
+                    # 실행 중인 턴은 사용자 입력만 병합한다. 이미지 권한을 함께 부여하지 않는다.
+                    if turn.get('status') in terminal:
+                        image_turns.add(turn['id'])
                 continue
             if not live or not turns or turns[-1] is not live:
                 continue
@@ -5845,7 +5900,9 @@ class Bridge:
                     view = session.recent_view() if mode == 'recent' else session.timeline_view(True, sync_history=True)
                     use_saved_tail = bool(activity and not unavailable and saved_revision == revision)
                     if use_saved_tail:
-                        view = self._project_saved_tail(session, view, native or {}, expected)
+                        image_turns = set()
+                        view = self._project_saved_tail(session, view, native or {}, expected, image_turns)
+                        user_image_paths = self._projected_user_image_paths(view['turns'])
                         try:
                             current_revision = self.store.history_revision(session.id)
                         except (OSError, StoreUnavailable):
@@ -5857,6 +5914,9 @@ class Bridge:
                         if use_saved_tail:
                             adopted = (adopted and still_connected and session.runtime == 'desktop'
                                        and current_native is native and _same_rollout_history(saved_revision, current_revision))
+                            if adopted:
+                                scope = (session.owner, session.connection_epoch, session.watch_revision, saved_revision)
+                                session.desktop_saved_image_evidence = (scope, frozenset(image_turns), user_image_paths)
                     if adopted and mode == 'recent' and not refresh and saved_revision != revision:
                         adopted = still_connected and (current_native is native
                                                        or self._native_history_complete(current_native or {}))
@@ -6891,13 +6951,17 @@ class Bridge:
 
     def _delivery_status(self, thread_id, submission_id, account, intent=None):
         with self.goal_lock, self.submit_lock:
-            key = thread_id + ':' + submission_id
-            existing = self.submissions.get(key)
-            if key in self.goal_commands or existing and existing.get('deliveryAccount') != account:
-                return 'unknown'
-            if existing:
-                require_intent(existing.get('deliveryFingerprint'), intent)
-            return (existing.get('status') or 'unknown') if existing else 'notFound'
+            return self._delivery_status_locked(thread_id, submission_id, account, intent)
+
+    def _delivery_status_locked(self, thread_id, submission_id, account, intent):
+        # Callers hold goal_lock and submit_lock across the check and any receipt change.
+        key = thread_id + ':' + submission_id
+        existing = self.submissions.get(key)
+        if key in self.goal_commands or existing and existing.get('deliveryAccount') != account:
+            return 'unknown'
+        if existing:
+            require_intent(existing.get('deliveryFingerprint'), intent)
+        return (existing.get('status') or 'unknown') if existing else 'notFound'
 
     def _delivery_admission(self, session, *, fresh=False):
         metadata = self.store.get(session.id)
@@ -6944,24 +7008,34 @@ class Bridge:
                              work_mode=body.get('workMode'), attachments=body.get('attachments'),
                              references=body.get('references'), ui_locale=body.get('uiLocale'),
                              _delivery_account=account, _delivery_intent=intent)
-        except DeliveryBlocked as exc:
-            if exc.code == 'offline_delivery_rejected':
+        except (DispatchInputUnavailable, DeliveryBlocked) as exc:
+            before_dispatch = isinstance(exc, DispatchInputUnavailable)
+            if before_dispatch or exc.code == 'offline_delivery_rejected':
                 # A negative receipt survives a lost response. Never overwrite a
-                # concurrent send or turn an existing unknown result into rejection.
-                with session.action_lock, self.goal_lock:
-                    status = self._delivery_status(thread_id, submission_id, account, intent)
-                    if status != 'notFound':
-                        return {'status': status, 'duplicate': True, 'id': submission_id}
+                # concurrent send. Only our final input check precedes every native write.
+                with session.action_lock, self.goal_lock, self.submit_lock:
+                    status = self._delivery_status_locked(thread_id, submission_id, account, intent)
                     key = thread_id + ':' + submission_id
-                    with self.submit_lock:
-                        self.submissions[key] = {'text': body['text'], 'mode': 'send', 'status': 'rejected',
-                                                 'at': time.time(), 'deliveryAccount': account,
-                                                 'deliveryFingerprint': intent}
-                        try:
-                            self._save_ledger()
-                        except OSError:
+                    previous = self.submissions.get(key)
+                    if (before_dispatch and status == 'unknown' and previous and key not in self.goal_commands
+                            and previous.get('deliveryAccount') == account and previous.get('deliveryFingerprint') == intent):
+                        rejected = {**previous, 'status': 'rejected'}
+                    elif status == 'notFound':
+                        rejected = {'text': body['text'], 'mode': 'send', 'status': 'rejected',
+                                    'at': time.time(), 'deliveryAccount': account, 'deliveryFingerprint': intent}
+                    else:
+                        return {'status': status, 'duplicate': True, 'id': submission_id}
+                    self.submissions[key] = rejected
+                    try:
+                        self._save_ledger()
+                    except OSError:
+                        if previous is None:
                             del self.submissions[key]
-                            raise
+                        else:
+                            self.submissions[key] = previous
+                        raise
+            if before_dispatch:
+                raise DeliveryBlocked(str(exc)) from exc
             raise
 
     @operation
@@ -7045,6 +7119,9 @@ class Bridge:
                     raise
             try:
                 return self._dispatch(session, key, dispatch)
+            except DispatchInputUnavailable as exc:
+                self._restore_queued(key, input_error=str(exc))
+                raise
             except QueueDispatchDeferred:
                 self._restore_queued(key)
                 raise
@@ -7161,9 +7238,14 @@ class Bridge:
                 raise ValueError('每条消息最多添加 10 个不同附件')
             if not isinstance(text, str) or (not text.strip() and not files) or len(text) > 100000:
                 raise ValueError("请输入 1–100000 字的消息")
-        except (ValueError, FileNotFoundError) as exc:
+        except (OSError, RemoteUnavailable, ValueError) as exc:
+            message = str(exc) if isinstance(exc, ValueError) else ATTACHMENT_UNAVAILABLE
             if _delivery_account is not None:
-                raise DeliveryBlocked(str(exc)) from exc
+                raise DeliveryBlocked(message) from exc
+            # A file disappearing on a retry says nothing about the earlier write.
+            with self.submit_lock:
+                if thread_id + ':' + submission_id not in self.submissions:
+                    raise SubmissionRejected(message) from exc
             raise
         if mode not in ("send", "steer", "queue"):
             raise ValueError("알 수 없는 배송 방법")
@@ -7220,6 +7302,10 @@ class Bridge:
             raise
         key = thread_id + ":" + submission_id
         with session.action_lock:
+            if _async_response is not None:
+                receipt = self._async_reply_receipt(thread_id, *_async_response)
+                if receipt:
+                    return receipt
             if _delivery_account is not None:
                 current, ready, archived = self._delivery_admission(session, fresh=True)
                 if current == _delivery_account:
@@ -7311,15 +7397,43 @@ class Bridge:
                     entry["workMode"] = work_mode
                 if plan_response is not None:
                     entry["planResponse"] = plan_response
+                if _async_response is not None:
+                    entry['asyncRequestId'] = _async_response[0]
                 if activation:
                     entry["goalActivation"] = activation
                 self.submissions[key] = entry
-                self._save_ledger()
+                try:
+                    self._save_ledger()
+                except Exception as exc:
+                    # No dispatch has started. In particular the queue worker
+                    # must not pick up a submission that failed to persist.
+                    del self.submissions[key]
+                    if isinstance(exc, OSError):
+                        if _delivery_account is not None:
+                            raise DeliveryBlocked('本地保存失败', wait=True) from exc
+                        raise SubmissionRejected('本地保存失败') from exc
+                    raise
             with session.condition:
                 session.changed()
             if mode == "queue":
                 return {"status": "queued", "id": submission_id}
-            return self._dispatch(session, key, entry)
+            try:
+                return self._dispatch(session, key, entry)
+            except DispatchInputUnavailable as exc:
+                if _delivery_account is not None:
+                    raise  # offline_delivery stores its own negative receipt
+                with self.submit_lock:
+                    if self.submissions.get(key) is not entry or entry['status'] != 'unknown':
+                        raise
+                    del self.submissions[key]
+                    try:
+                        self._save_ledger()
+                    except Exception:
+                        self.submissions[key] = entry
+                        raise
+                with session.condition:
+                    session.changed()
+                raise SubmissionRejected(str(exc)) from exc
 
     @operation
     def _send_queued(self, session, key, entry):
@@ -7333,7 +7447,7 @@ class Bridge:
             with self.goal_lock:
                 with self.submit_lock:
                     queued = [(k, v) for k, v in self._account_submissions(session.id, account)
-                              if v.get('status') == 'queued' and not v.get('cliRelease')]
+                              if v.get('status') == 'queued' and not v.get('cliRelease') and not v.get('queueInputError')]
                     if not queued or queued[0][0] != key:
                         return
                     entry = copy.deepcopy(queued[0][1])
@@ -7344,16 +7458,21 @@ class Bridge:
                         objective = (activation.get("objective") or "").strip()
                         goal_objective = (goal or {}).get("objective", "").strip()
                         if goal is None or goal.get("status") != "active" or goal_objective != objective or (activation.get("goal") and activation["goal"] != goal_identity(goal)):
-                            self.submissions[key]["status"] = "cancelled"
-                            self._save_ledger()
                             cancelled = True
-                    if not cancelled:
-                        self.submissions[key]["status"] = "unknown"
+                    prior = self.submissions[key]
+                    self.submissions[key] = {**prior, 'status': 'cancelled' if cancelled else 'unknown'}
+                    try:
                         self._save_ledger()
+                    except Exception:
+                        self.submissions[key] = prior
+                        raise
                 try:
                     if cancelled:
                         return
                     self._dispatch(session, key, entry)
+                except DispatchInputUnavailable as exc:
+                    # 원본에 보내기 전에 확인된 실패는 대기열에 보존한다.
+                    self._restore_queued(key, input_error=str(exc))
                 except QueueDispatchDeferred:
                     self._restore_queued(key)
                 finally:
@@ -7363,9 +7482,12 @@ class Bridge:
     def _dispatch(self, session, key, entry):
         submission_id = key.split(":")[1]
         text = entry["text"]
-        files = self.uploads.resolve(session.id, entry.get('attachments', []))
-        if entry.get('references'):
-            files += self.workspace(session.id, 'references', {'references': entry['references']})
+        try:
+            files = self.uploads.resolve(session.id, entry.get('attachments', []))
+            if entry.get('references'):
+                files += self.workspace(session.id, 'references', {'references': entry['references']})
+        except (OSError, ValueError, RemoteUnavailable) as exc:
+            raise DispatchInputUnavailable(ATTACHMENT_UNAVAILABLE) from exc
         # CLI start already adds context.fileAttachments to its prompt.
         if session.runtime != 'cli':
             text = attachment_prompt(text, files)
@@ -7417,6 +7539,7 @@ class Bridge:
                 "attachments": context['attachments']}, timeout=30, **write_options)
         with self.submit_lock:
             self.submissions[key]["status"] = "accepted"
+            self.submissions[key].pop('queueInputError', None)
             self._save_ledger()
         with session.condition:
             session.changed()
@@ -7482,16 +7605,51 @@ class Bridge:
         question_id = response['questionId']
         # This only changes gateway presentation; it never activates a native owner.
         session = self.session(thread_id, attach=False)
-        with session.action_lock, session.condition:
+        with session.action_lock:
             if not self.question_skips.contains(thread_id, request_id, question_id):
-                if not session.connected:
-                    raise ValueError("먼저 원래 채팅에 연결하세요.")
-                pending = next((r for r in async_requests(session.state) if r['id'] == request_id), None)
-                if not pending or question_id not in {q['id'] for q in pending['params']['questions']}:
-                    raise ValueError('이 요청은 처리되었거나 만료되었습니다.')
-                self.question_skips.skip(thread_id, request_id, question_id)
-                session.changed(watch=True)
+                if self._async_reply_receipt(thread_id, request_id):
+                    raise ValueError('This response was already submitted. Check the original conversation.')
+                with session.condition:
+                    if not session.connected:
+                        raise ValueError("먼저 원래 채팅에 연결하세요.")
+                    pending = next((r for r in async_requests(session.state) if r['id'] == request_id), None)
+                    if not pending or question_id not in {q['id'] for q in pending['params']['questions']}:
+                        raise ValueError('이 요청은 처리되었거나 만료되었습니다.')
+                    self.question_skips.skip(thread_id, request_id, question_id)
+                    session.changed(watch=True)
             return {'status': 'skipped', 'questionId': question_id}
+
+    def _async_reply_receipt(self, thread_id, request_id, response=None):
+        if not isinstance(request_id, str) or not request_id.startswith('async:'):
+            return None
+        prefix = thread_id + ':'
+        namespace = uuid.UUID(thread_id)
+        with self.submit_lock:
+            for key, entry in self.submissions.items():
+                # Hiding an unconfirmed send does not prove that the owner rejected it.
+                if not key.startswith(prefix) or entry.get('status') not in ('accepted', 'unknown', 'ignored'):
+                    continue
+                text = entry.get('text')
+                recorded = entry.get('asyncRequestId')
+                identifier = key[len(prefix):]
+                if recorded is None:
+                    # Existing receipts used a message ID derived from the request
+                    # and its text. Match that identity before trusting an old row.
+                    if not isinstance(text, str) or not text.startswith('<send_user_message_question_reply>\n'):
+                        continue
+                    if identifier != str(uuid.uuid5(namespace, request_id + text)):
+                        continue
+                elif recorded != request_id:
+                    continue
+                replies = {r['questionItemId']: [r['answer']] for r in question_replies(text or '')
+                           if isinstance(r.get('questionItemId'), str) and isinstance(r.get('answer'), str)}
+                if not replies:
+                    continue
+                if response is not None and response != {'answers': replies}:
+                    raise ValueError('This response was already submitted. Check the original conversation.')
+                status = 'accepted' if entry['status'] == 'accepted' else 'unknown'
+                return {'status': status, 'duplicate': True, 'id': identifier}
+        return None
 
     @staticmethod
     def _async_reply_text(pending, response):
@@ -7510,6 +7668,9 @@ class Bridge:
         if response.get('action') == 'skip' and 'questionId' in response:
             return self._skip_question(thread_id, request_id, response)
         session = self._target(thread_id)
+        receipt = self._async_reply_receipt(thread_id, request_id, response)
+        if receipt:
+            return receipt
         plan_id = str(uuid.uuid5(uuid.UUID(thread_id), "plan:" + str(request_id)))
         with self.submit_lock:
             prior = copy.deepcopy(self.submissions.get(thread_id + ":" + plan_id))

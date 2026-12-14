@@ -186,7 +186,7 @@ def page(timeline, mode, *, known=None, ifVersion=None, omitTurn=(), indexOnly=F
         if row.get('role') == 'user':
             row['originalQuestion'] = row['key'] in timeline.initial_users
     index_fields = ('key', 'version', 'role', 'kind', 'turnId', 'turnStatus', 'turnStartedAt', 'turnCompletedAt',
-                    'turnCompletionKnown', 'timestamp', 'originalQuestion', 'phase', 'interaction', 'editable', 'forkable',
+                    'turnCompletionKnown', 'timestamp', 'originalQuestion', 'openingSource', 'phase', 'interaction', 'editable', 'forkable',
                     'editMessageId', 'forkMessageId', 'revertMessageId', 'revertStepIndex', 'order',
                     'detailCursor', 'processCursor', 'model', 'effort')
     index = [{**{key: row[key] for key in index_fields if key in row},

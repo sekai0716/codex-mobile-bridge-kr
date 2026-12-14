@@ -543,6 +543,7 @@ class ChatTimeline {
       ordered=ordered.slice(-160);this.before=this.epoch+'.'+ordered[0].key;this.hasMore=true;this.windowRevision++;
     }
     this.syncRows(ordered);
+    this.onSubmissionRows?.(ordered);
     if(!cached)this.resolveAgentNames(page.rows);
     if(reset||history||this.sync){this.before=page.before;this.hasMore=page.hasMore;this.windowRevision++;}
     this.refreshActions();this.historyStatus();this.restore(anchor,bottom);
@@ -890,7 +891,9 @@ class ChatTimeline {
       const watch=this.legacyWatch=new AbortController();
       try{
         const generation=this.generation,windowRevision=this.windowRevision;
-        const page=await this.read('changes',{after,epoch:this.epoch,start:this.before||'',paged:1,through},watch.signal);
+        // 복귀 시 변경분과 현재 상태만 즉시 읽는다. 전송을 허용한 뒤에는 다시 일반 감시로 전환한다.
+        const page=await this.read('changes',{after,epoch:this.epoch,start:this.before||'',paged:1,through,
+          ...(this.submissionRefreshPending?{immediate:1}:{})},watch.signal);
         if(this.abort.signal.aborted)return;
         if(watch.signal.aborted)continue;
         if(generation!==this.generation||windowRevision!==this.windowRevision){after=-1;through='';snapshot=null;continue;}

@@ -197,6 +197,8 @@ class Timeline:
                           'reviewLinked', 'source', 'completed', 'agent', 'collab', 'computerUse', 'activityCard',
                           'appView', 'commandActions', 'revertStepIndex', 'revertMessageId')
                 row = {k: message[k] for k in fields if k in message}
+                if first_user and message.get('_openingSource'):
+                    row['openingSource'] = message['_openingSource']
                 if message.get('commandInfo') and (label_lines := _command_annotations(message)[1]):
                     row['commandLabelLines'] = label_lines
                 if isinstance(message.get('reviewActionLabel'), str):

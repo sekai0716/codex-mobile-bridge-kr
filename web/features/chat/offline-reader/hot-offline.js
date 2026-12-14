@@ -157,7 +157,8 @@
       const keep=stayed();
       view.before=keep?original.before:fresh.before;
       view.hasMore=keep?original.hasMore:fresh.hasMore;
-      await view.mergeSyncRecent(fresh,submissionRevision);
+      const applied=await view.mergeSyncRecent(fresh,submissionRevision,signal);
+      if(!ownsView()||signal.aborted||applied!==true)return false;
       merged=true;
       return true;
     }finally{

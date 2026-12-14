@@ -89,6 +89,7 @@ class MessageManagement {
       handle.addEventListener('pointerdown',event=>this.startDrag(event,row.id));
       const copy=this.node('div','message-management-copy'),text=this.node('div','message-management-text');text.textContent=row.text||'';copy.append(text);
       if(row.attachments?.length){const files=this.node('small');files.textContent=row.attachments.map(f=>typeof f==='string'?f:f.name).join(' · ');copy.append(files);}
+      if(row.queueInputError){const warning=this.node('small','muted');warning.textContent=this.t(row.queueInputError);copy.append(warning);}
       const controls=this.node('div','message-management-actions');
       if(canReorder){const up=this.button('위로 이동',()=>this.move(row.id,-1)),down=this.button('아래로 이동',()=>this.move(row.id,1));up.disabled=!!this.editor||index===0;down.disabled=!!this.editor||index===this.queue.length-1;controls.append(up,down);}
       if(this.data.capabilities?.edit!==false)controls.append(this.button('편집',()=>this.editRow(row)));

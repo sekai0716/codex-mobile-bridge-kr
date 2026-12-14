@@ -71,7 +71,7 @@ function fixture({native=true}={}){
         if(footer)processFrames.push({loading:footer.pageLoading,visible:footer.pageVisible});
       },
       syncRead:(...args)=>sync.read(...args),
-      mergeSyncRecent(page){sync.before=this.before;sync.hasMore=this.hasMore;return sync.mergeRecent(page);},
+      mergeSyncRecent(...args){sync.before=this.before;sync.hasMore=this.hasMore;return sync.mergeRecent(...args);},
       get syncLoop(){return !!sync.loop;},
       syncUpdates(){starts++;return sync.updates();},
       wakeSync:()=>sync.wake?.(),cancelWatch:()=>sync.cancelWatch(),
@@ -333,4 +333,44 @@ for(const native of [true,false])test(`${native?'Android':'browser'} reconnect a
   assert.equal(view.sync.version,'Latest online reply');
   assert.equal(view.starts,1);
   assert.equal(f.flushes,1);
+});
+
+test('an offline reconnect timeout cancels long edit verification and resumes live reads',async()=>{
+  const f=fixture(),started=Promise.withResolvers();
+  const original={key:'question',role:'user',kind:'userMessage',originalQuestion:true,turnId:'turn',text:'Original',version:'old'};
+  const edited='수정한 전체 본문 '.repeat(800);
+  const replacement={...original,text:edited,version:'new'};
+  const page=item=>({index:[item],rows:[item],sourceVersion:item.version,
+    meta:{connected:true,latestUserTurnId:'turn',status:'active'}});
+  let recentReads=0,bodySignal;
+  const {view,calls,frames}=f.openChat('codex','long-edit',(mode,_params,_source,_active,signal)=>{
+    if(mode==='watch')return {notModified:true};
+    if(mode==='body'){
+      bodySignal=signal;
+      started.resolve();
+      return new Promise(resolve=>signal.addEventListener('abort',()=>resolve(null),{once:true}));
+    }
+    return ++recentReads===1?page({...replacement,text:edited.slice(0,120),truncated:true}):page(replacement);
+  },page(original));
+  f.connectivity(false,'disconnected');
+  await settled();
+  view.sync.refreshAfterEdit(original,edited,null);
+  f.connectivity(true,'reconnected');
+  let reconnectResult;
+  void f.reconnect().then(result=>{reconnectResult=result;});
+  await started.promise;
+  assert.equal(bodySignal.aborted,false);
+  assert.deepEqual(frames,[[original.text]]);
+  assert.equal(f.tick(7000),true);
+  await settled();
+  assert.equal(bodySignal.aborted,true);
+  assert.equal(reconnectResult,false);
+  assert.equal(view.sync.reconnecting,null);
+  assert.deepEqual(calls,['recent','body','recent']);
+  assert.deepEqual(frames,[[original.text],[edited]]);
+  assert.equal(f.tick(500),true);
+  await settled();
+  assert.equal(calls.at(-1),'watch');
+  assert.equal(f.flushes,0);
+  view.abort.abort();
 });

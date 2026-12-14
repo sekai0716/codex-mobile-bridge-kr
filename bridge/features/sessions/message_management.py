@@ -28,6 +28,8 @@ def snapshot(rows, receipt_ids=(), hidden=(), scope=None):
         return {'id': identifier, 'text': entry.get('text', ''), 'mode': entry.get('mode', 'queue'),
                 'status': entry['status'], 'at': entry.get('at'),
                 'attachments': entry.get('attachmentNames', []),
+                **({'queueInputError': entry['queueInputError']}
+                   if entry['status'] == 'queued' and entry.get('queueInputError') else {}),
                 **({'editId': entry['_editId']} if entry.get('_editId') else {})}
     visible = [(key, entry) for key, entry in rows if key not in hidden and not entry.get('goalActivation')]
     return {'version': version, 'queue': [display(k, v) for k, v in visible if v['status'] == 'queued'],
@@ -79,6 +81,8 @@ def mutate(rows, body, hidden=(), scope=None):
                 raise ValueError("이 수정사항은 이미 처리되었습니다. 확인하려면 새로고침하세요.")
             entry['text'] = text
             entry['_editId'] = body['editId']
+            # 사용자가 다시 편집하면 다음 자동 처리에서 원본 첨부를 다시 확인한다.
+            entry.pop('queueInputError', None)
         else:
             entry['status'] = 'cancelled' if action == 'withdraw' else 'ignored'
     else:

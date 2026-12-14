@@ -811,6 +811,10 @@ def normalize_state(state, connected=True, *, image_cache=None, item_limit=None,
                 message['timestamp'] = started_at
                 message['_timestampSource'] = 'native-turn-start'
             message['_firstUser'] = first_user
+            # 일부 창의 첫 사용자 행은 실제 첫 질문이 아닐 수 있다. 원본 시작점이 확인된 경우만 표시한다.
+            if (first_user and kind == 'userMessage' and turn.get('turnId') not in (None, '', 'history')
+                    and (items_complete or turn.get('_firstUserItemId')) and not message.get('_syntheticId')):
+                message['_openingSource'] = 'confirmed'
             if item_limit is not None:
                 message['_historyCarry'] = id(item) in carry_ids
                 key = (message.get('id'), message['kind'])
@@ -821,9 +825,12 @@ def normalize_state(state, connected=True, *, image_cache=None, item_limit=None,
             opening_input = turn.get("params", {}).get("input", [])
             opening = text_content(opening_input)
             if opening:
-                messages.insert(0, normalize_item({"id": "opening-" + str(turn.get("turnId", ordinal)),
-                                                      "type": "userMessage", "content": opening_input, "timestamp": started_at,
-                                                      "_syntheticId": True, "_timestampSource": "native-turn-start"}))
+                provisional = normalize_item({"id": "opening-" + str(turn.get("turnId", ordinal)),
+                                              "type": "userMessage", "content": opening_input, "timestamp": started_at,
+                                              "_syntheticId": True, "_timestampSource": "native-turn-start"})
+                if turn.get('turnId') and turn['turnId'] != 'history':
+                    provisional['_openingSource'] = 'placeholder'
+                messages.insert(0, provisional)
         params = turn.get('params') or {}
         settings = (params.get('collaborationMode') or {}).get('settings') or {}
         model = params.get('model') or settings.get('model') or turn.get('model')

@@ -59,35 +59,53 @@ function insertChatSyncHistory(loaded,incoming,positions){
   return merged;
 }
 
-function uniqueChatSyncUserRequests(rows){
-  const requests=new Map();
+// 전송 ID와 턴의 첫 질문을 따로 색인한다. 각 창에서 유일한 항목만 연결할 수 있다.
+function chatSyncUserIndex(rows){
+  const requests=new Map(),openings=new Map();
+  const add=(map,key,row)=>map.set(key,map.has(key)?null:row);
   for(const row of rows){
     if(row.role!=='user'||!['userMessage','steeringUserMessage'].includes(row.kind)||
-      typeof row.turnId!=='string'||!row.turnId||typeof row.requestId!=='string'||!row.requestId)continue;
-    const identity=JSON.stringify([row.turnId,row.requestId]);
-    requests.set(identity,requests.has(identity)?null:row);
+      typeof row.turnId!=='string'||!row.turnId)continue;
+    if(typeof row.requestId==='string'&&row.requestId)add(requests,JSON.stringify([row.turnId,row.requestId]),row);
+    if(['placeholder','confirmed'].includes(row.openingSource)&&row.originalQuestion===true&&row.kind==='userMessage'&&row.interaction!=='response'&&
+      row.turnId!=='history')add(openings,row.turnId,row);
   }
-  return requests;
+  return {requests,openings};
 }
 
-// 저장 입력과 네이티브 스티어링이 일대일로 대응할 때만 표시 키를 연결한다.
-// 서버 키와 커서는 그대로 보관하고, 배열을 합칠 때만 최근 행을 기준점으로 쓴다.
+// 저장 입력과 스티어링은 전송 ID로, ID가 없는 임시 입력과 확정 입력은 첫 질문으로 연결한다.
+// 본문 일치 여부는 사용하지 않으며 같은 창에 공존하는 두 행은 그대로 보존한다.
 function chatSyncUserAliases(previous,incoming){
-  const next=uniqueChatSyncUserRequests(incoming),aliases=new Map();
-  if(!next.size)return aliases;
-  const prior=uniqueChatSyncUserRequests(previous);
-  if(!prior.size)return aliases;
+  const next=chatSyncUserIndex(incoming),aliases=new Map();
+  if(!previous.length||!next.requests.size&&!next.openings.size)return aliases;
+  const prior=chatSyncUserIndex(previous);
   const previousKeys=new Set(previous.map(row=>row.key)),incomingKeys=new Set(incoming.map(row=>row.key));
-  for(const [identity,newRow] of next){
-    const oldRow=prior.get(identity);
-    if(oldRow&&newRow&&oldRow.kind!==newRow.kind&&!incomingKeys.has(oldRow.key)&&!previousKeys.has(newRow.key))
-      aliases.set(oldRow.key,newRow);
+  const distinct=(a,b)=>a&&b&&!incomingKeys.has(a.key)&&!previousKeys.has(b.key);
+  for(const [identity,newRow] of next.requests){
+    const oldRow=prior.requests.get(identity);
+    if(distinct(oldRow,newRow)&&oldRow.kind!==newRow.kind)aliases.set(oldRow.key,newRow);
+  }
+  for(const [turn,newRow] of next.openings){
+    const oldRow=prior.openings.get(turn);
+    if(!distinct(oldRow,newRow)||oldRow.requestId&&newRow.requestId&&oldRow.requestId!==newRow.requestId)continue;
+    // 일부 기록에서 같은 턴의 다른 입력도 첫 행으로 표시될 수 있다. 서버가 확인한 한 쌍만 교체한다.
+    if(!(oldRow.openingSource==='placeholder'&&newRow.openingSource==='confirmed'||
+         oldRow.openingSource==='confirmed'&&newRow.openingSource==='placeholder'))continue;
+    // 명시된 전송 ID가 다른 입력에도 연결되면 첫 질문이라는 정보보다 우선한다.
+    const request=oldRow.requestId||newRow.requestId;
+    if(request){
+      const id=JSON.stringify([turn,request]);
+      if(prior.requests.has(id)&&prior.requests.get(id)!==oldRow||next.requests.has(id)&&next.requests.get(id)!==newRow)continue;
+    }
+    aliases.set(oldRow.key,newRow);
   }
   return aliases;
 }
 
 const chatSyncContextFields=['contextUsage','contextUsageStatus','lastPromptContextUsage'];
 const chatSyncHistoryOverlapLimit=400;
+const chatProcessDocumentEvents=['visibilitychange','bridge-chat-visible'];
+const chatProcessWindowEvents=['pagehide','pageshow','bridge-chat-foreground'];
 
 function chatSyncContextPreview(meta){
   return Object.fromEntries(chatSyncContextFields.filter(key=>Object.hasOwn(meta||{},key)).map(key=>[key,meta[key]]));
@@ -117,9 +135,23 @@ class ChatTimelineSync {
       if(turns?.length)this.invalidate(turns);
     };
     window.addEventListener('bridge-cache-cleared',this.onClear);
+    this.onProcessVisibility=event=>{
+      if(event.type==='pagehide')this.pageHidden=true;
+      if(event.type==='pageshow')this.pageHidden=false;
+      if(this.active())this.settleCancelledProcessView();
+      else if(event.type!=='bridge-chat-visible'&&(target.offline||window.OfflineChatReader?.enabled))
+        this.cancelProcessReads();
+    };
+    // 오프라인에서는 감시 루프가 없고, 목록으로 나갈 때는 브라우저의 가시성이 바뀌지 않는다.
+    for(const event of chatProcessDocumentEvents)globalThis.document?.addEventListener?.(event,this.onProcessVisibility);
+    for(const event of chatProcessWindowEvents)window.addEventListener(event,this.onProcessVisibility);
   }
   active(){return !this.abort.signal.aborted&&!this.pageHidden&&this.host.active()&&window.BridgeChatSync.foreground()&&this.target.authorized?.()!==false;}
-  dispose(){this.cancelReads();this.wake?.();window.removeEventListener('bridge-cache-cleared',this.onClear);}
+  dispose(){
+    this.cancelReads();this.wake?.();window.removeEventListener('bridge-cache-cleared',this.onClear);
+    for(const event of chatProcessDocumentEvents)globalThis.document?.removeEventListener?.(event,this.onProcessVisibility);
+    for(const event of chatProcessWindowEvents)window.removeEventListener(event,this.onProcessVisibility);
+  }
   unavailable(error){return [404,405,501].includes(error.status);}
   invalidate(turnIds){
     this.clearRevision++;this.cancelReads();
@@ -136,11 +168,32 @@ class ChatTimelineSync {
     const revision=this.clearRevision;
     let page;
     try{page=await window.BridgeChatSync.read(this.target,mode,params,source,()=>this.active()&&!signal?.aborted&&revision===this.clearRevision,signal,canStore);}
-    catch(error){if(mode==='body'&&error.code==='sync_cursor_changed'&&this.active())this.resume();throw error;}
+    catch(error){
+      if(mode==='body'&&source==='manual'&&error.code==='sync_cursor_changed'&&!signal?.aborted&&
+          revision===this.clearRevision&&this.active())this.refreshBodySource(params);
+      throw error;
+    }
     if(mode==='body'&&page&&page.version!==params.version&&revision===this.clearRevision&&this.active()){
-      this.resume();throw Error(timelineText('消息内容已变化，请重试'));
+      // 편집 확인용 본문은 실패한 조회의 버전을 확정하지 않으므로 감시에서 다시 조회한다.
+      if(source==='manual'&&!signal?.aborted)this.refreshBodySource(params);
+      throw Error(timelineText('消息内容已变化，请重试'));
     }
     return !signal?.aborted&&revision===this.clearRevision?page:null;
+  }
+  refreshBodySource({key,version}){
+    // The latest chat page can retain the same group descriptor even when a
+    // saved tool body has changed. Re-read its rows before retrying the body.
+    this.resume();
+    for(const [processKey,group] of this.processes){
+      if(group.rows.some(row=>(row.detailCursor||row.key)===key&&row.version===version)){
+        // A reader of older turns may defer the latest page indefinitely.
+        // Supersede a read that could mark the obsolete version loaded again.
+        this.cancelProcess(group);
+        group.loadedVersion=null;
+        if(group.open)void this.fillProcess(processKey);
+        break;
+      }
+    }
   }
   readRecent(source){
     if(this.nativeNetworkAvailable===false&&!this.target.offline&&!window.OfflineChatReader?.enabled)return null;
@@ -182,15 +235,21 @@ class ChatTimelineSync {
       if(!page||!this.active()||this.reconnecting)return;
       if(!Array.isArray(page.index))throw Object.assign(Error('Session sync is unavailable'),{status:404});
       this.enabled=true;
-      this.mergeRecent(page,result?.page?undefined:revisionAtRead);
-      return true;
+      return this.mergeRecent(page,result?.page?undefined:revisionAtRead);
     })().finally(()=>{this.starting=null;window.BridgeSyncPrefetch?.settled(scope,this.target.focusToken);});
     return this.starting;
   }
-  mergeRecent(page,submissionRevision){
+  mergeRecent(page,submissionRevision,signal){
+    if(signal?.aborted)return;
+    this.editBodyRead?.abort();this.editBodyRead=null;
     const latestTurn=(page.meta||page.session)?.latestUserTurnId;
     if(this.retiredEditTurns?.has(latestTurn))return;
-    const edit=this.confirmedEdit(page);
+    const candidate=this.editCandidate(page);
+    if(candidate?.body)return this.confirmEditBody(page,submissionRevision,candidate,signal);
+    return this.applyRecent(page,submissionRevision,candidate);
+  }
+  applyRecent(page,submissionRevision,edit){
+    const latestTurn=(page.meta||page.session)?.latestUserTurnId;
     if(!edit&&this.retiredEditRows?.size&&(page.index||page.rows||[]).some(row=>row.turnId===latestTurn&&row.originalQuestion&&
       this.retiredEditRows.has(JSON.stringify([row.key,row.version]))))return;
     if(edit)this.retireEditedRows(edit,page);
@@ -219,6 +278,7 @@ class ChatTimelineSync {
     // 화면에 적용하거나 보류한 페이지의 버전만 감시에 넘긴다.
     this.version=page.sourceVersion||this.version;
     this.host.confirmSubmissionSnapshot?.(page.meta||page.session,submissionRevision);
+    return true;
   }
   refreshAfterEdit(row,text,replacementTurnId,prior){
     if(this.abort.signal.aborted||!this.host.active()||this.target.authorized?.()===false)return;
@@ -233,7 +293,7 @@ class ChatTimelineSync {
     return {rows:this.rows.filter(row=>row.turnId===turnId).map(({key,version})=>({key,version})),
       turns:new Set(this.rows.map(row=>row.turnId))};
   }
-  confirmedEdit(page){
+  editCandidate(page){
     const edit=this.pendingEdit,meta=page.meta||page.session;
     if(!edit||this.target.offline||page.recordPage===1||meta?.connected!==true||meta.loadingHistory)return null;
     const turnId=edit.replacementTurnId||meta.latestUserTurnId;
@@ -243,10 +303,52 @@ class ChatTimelineSync {
       row.originalQuestion===true&&row.key&&row.version);
     if(questions.length!==1)return null;
     const question=questions[0],previous=edit.row;
-    // 새 턴 ID가 확인되지 않으면 원래 질문이 실제 편집 내용으로 바뀐 뒤에만 교체한다.
-    if(!(edit.replacementTurnId&&turnId!==previous.turnId)&&
-      (question.truncated||question.text!==edit.text||question.key===previous.key&&question.version===previous.version))return null;
-    return {edit,sameTurn:turnId===previous.turnId};
+    const candidate={edit,sameTurn:turnId===previous.turnId};
+    if(edit.replacementTurnId&&!candidate.sameTurn)return candidate;
+    if(question.key===previous.key&&question.version===previous.version)return null;
+    if(!question.truncated)return question.text===edit.text?candidate:null;
+    // 잘린 표시 텍스트는 후보를 거를 때만 쓴다. 일치는 원본 버전의 전체 본문으로 확인한다.
+    if(!question.text||!edit.text.startsWith(question.text))return null;
+    const rejected=edit.unmatchedBody;
+    if(rejected?.key===question.key&&rejected.version===question.version)return null;
+    return {...candidate,body:question};
+  }
+  async confirmEditBody(page,submissionRevision,candidate,handoffSignal){
+    const {edit,body}=candidate,key=body.detailCursor||body.key;
+    const controller=this.editBodyRead=new AbortController(),{signal}=controller;
+    const cancel=()=>controller.abort(handoffSignal.reason);
+    // 오프라인 복귀에 포함된 본문 검증도 해당 연결 확인의 전체 기한을 따른다.
+    handoffSignal?.addEventListener('abort',cancel,{once:true});
+    const current=()=>this.editBodyRead===controller&&!signal.aborted&&this.pendingEdit===edit&&this.active();
+    let offset=0,matched=0,verified=false;
+    try{
+      while(current()){
+        const chunk=await this.read('body',{key,version:body.version,offset},'live',signal);
+        if(!current())return;
+        if(!chunk||chunk.key!==key||chunk.version!==body.version||chunk.offset!==offset||typeof chunk.text!=='string')
+          throw Error(timelineText('消息内容已变化，请重试'));
+        if(!edit.text.startsWith(chunk.text,matched))break;
+        matched+=chunk.text.length;
+        if(chunk.next===null){
+          verified=matched===edit.text.length;
+          break;
+        }
+        if(!chunk.text||!Number.isSafeInteger(chunk.next)||chunk.next<=offset)
+          throw Error(timelineText('消息内容已变化，请重试'));
+        if(matched>=edit.text.length)break;
+        offset=chunk.next;
+      }
+      if(!current())return;
+    }catch(error){
+      // 본문 조회 실패를 최근 기록 API 전체의 미지원으로 처리하지 않는다.
+      if(current())throw Object.assign(Error(timelineText('消息内容已变化，请重试'),{cause:error}),{code:error.code});
+      return;
+    }finally{
+      handoffSignal?.removeEventListener('abort',cancel);
+      if(this.editBodyRead===controller)this.editBodyRead=null;
+    }
+    if(!verified)edit.unmatchedBody={key:body.key,version:body.version};
+    return this.applyRecent(page,submissionRevision,verified?candidate:null);
   }
   retireEditedRows({edit,sameTurn},page){
     this.pendingEdit=null;
@@ -430,10 +532,8 @@ class ChatTimelineSync {
     const activeKeys=new Set(this.rows.map(row=>row.key));
     const openReplacements=new Set();
     for(const [key,group] of this.processes)if(!activeKeys.has(key)){
-      // 완료된 턴의 펼침은 턴 단위다. 최신 페이지가 이전 그룹을 명시적으로
-      // 제거한 경우에만 새 그룹에 이어서 적용한다.
       const status=this.turns.get(group.turnId)?.status;
-      if(!cached&&!history&&deleted.has(key)&&group.open&&(status==='completed'||chatTurnStopped(status)))
+      if(!cached&&(!history||range)&&deleted.has(key)&&group.open&&(status==='completed'||chatTurnStopped(status)))
         openReplacements.add(group.turnId);
       this.cancelProcess(group);this.processes.delete(key);
     }
@@ -445,24 +545,35 @@ class ChatTimelineSync {
       }
       for(const descriptor of turn.processes||[]){
         if(!activeKeys.has(descriptor.key))continue;
-        const group=this.processes.get(descriptor.key)||{rows:[],turnId:turn.id,open:openReplacements.has(turn.id)};
+        const group=this.processes.get(descriptor.key)||{rows:[],turnId:turn.id,open:false};
         if(!history||!group.cursor||!keepCurrent(descriptor.key)){
           if(group.cursor&&group.cursor!==descriptor.processCursor){
             this.cancelProcess(group);group.previous=null;group.next=null;group.loadedVersion=null;
+            group.recoveredAt=null;group.error=null;group.recovering=false;
             group.rows=group.rows.filter(row=>!group.provisional?.has(row.key));
             group.provisional=null;
           }
           group.cursor=descriptor.processCursor;
           group.version=descriptor.version;
         }
-        if(!cached&&!history&&group.recovering&&group.recoveredAt!==(page.sourceVersion||descriptor.version)){
-          group.recoveredAt=page.sourceVersion||descriptor.version;
+        // A process outside the latest window can only recover from its own range.
+        const revision=history?this.version||descriptor.version:page.sourceVersion||descriptor.version;
+        if(!cached&&(!history||!keepCurrent(descriptor.key))&&group.recovering&&group.recoveredAt!==revision){
+          group.recoveredAt=revision;
           group.recovering=false;group.error=null;
         }
         this.processes.set(descriptor.key,group);
       }
     }
+    if(openReplacements.size){
+      // 최근 페이지는 삭제를 확정하지 않는다. 뒤따르는 범위 조회가 이전 그룹을
+      // 제거하면 최근 창에서 이미 확인한 같은 턴의 대체 그룹에만 펼침을 이어 준다.
+      const replacementKeys=new Set((history?this.recent||[]:page.index||page.rows||[]).map(row=>row.key));
+      for(const [key,group] of this.processes)if(replacementKeys.has(key)&&openReplacements.has(group.turnId))group.open=true;
+    }
     for(const file of page.files||[])if(!history||!this.files.has(file.id))this.files.set(file.id,file);
+    // 첫 행의 키가 확정되면 이전 기록도 교체된 서버 커서에서 이어서 읽는다.
+    if(aliases?.has(this.before))this.before=aliases.get(this.before).key;
     if(!range&&!keepEditCursor&&(history||!this.before||!overlap)){
       this.before=page.before;this.hasMore=!!page.hasMore;
     }
@@ -495,7 +606,10 @@ class ChatTimelineSync {
   }
   processLoading(group){return !!(group.open&&!group.error&&(group.loading||group.filling)&&(group.previous||group.next));}
   settleProcessProjection(key,group,wasLoading){
-    if(wasLoading&&!this.processLoading(group)&&this.processes.get(key)===group&&this.active())this.paint({process:true});
+    if(!wasLoading||this.processLoading(group)||this.processes.get(key)!==group)return;
+    // 백그라운드나 목록에서 완료되면 다음에 같은 채팅을 표시할 때 로딩 표시를 정리한다.
+    this.processProjectionDirty=true;
+    if(this.active())this.settleCancelledProcessView();
   }
   paint(options={}){
     this.host.renderSync({rows:this.project(),files:[...this.files.values()],before:this.before,hasMore:this.hasMore,value:this.value,...options});
@@ -645,6 +759,7 @@ class ChatTimelineSync {
   cancelWatch(){this.watch?.abort();}
   cancelRecent(){
     const read=this.recentRead;this.recentRead=null;read?.controller.abort();
+    this.editBodyRead?.abort();this.editBodyRead=null;
   }
   cancelRangeRetry(){clearTimeout(this.rangeRetry);this.rangeRetry=null;}
   cancelHistory(){
@@ -658,11 +773,15 @@ class ChatTimelineSync {
     group.loading=null;group.filling=null;loading?.controller.abort();
   }
   cancelProcesses(){for(const group of this.processes.values())this.cancelProcess(group);}
+  cancelProcessReads(){
+    this.processProjectionDirty||=[...this.processes.values()].some(group=>this.processLoading(group));
+    this.cancelProcesses();
+    this.settleCancelledProcessView();
+  }
   cancelReads({refreshProcessView=false}={}){
-    if(refreshProcessView)this.processProjectionDirty||=[...this.processes.values()].some(group=>this.processLoading(group));
-    this.initial?.cancel();this.cancelWatch();this.cancelRecent();this.cancelHistory();this.cancelProcesses();
+    this.initial?.cancel();this.cancelWatch();this.cancelRecent();this.cancelHistory();
     this.bodyReads?.abort();this.bodyReads=null;
-    if(refreshProcessView)this.settleCancelledProcessView();
+    if(refreshProcessView)this.cancelProcessReads();else this.cancelProcesses();
   }
   settleCancelledProcessView(){
     // 취소한 조회는 완료 판정을 건너뛰므로 현재 화면의 로딩 표시를 바로 정리한다.
@@ -754,7 +873,7 @@ class ChatTimelineSync {
               const revisionAtRead=this.host.submissionRevision;
               const page=await this.readRecent('live');
               if(page&&watchActive()){
-                this.mergeRecent(page,revisionAtRead);
+                await this.mergeRecent(page,revisionAtRead);
                 this.refreshHistory();
               }
             }

@@ -93,7 +93,9 @@ def waiting_for_turn(entry, turns, account, *, submission_id=None):
 def outbox_waiting(entries, turns, account):
     latest = None
     for identifier, entry in entries:
-        if entry.get('deliveryAccount') not in (None, account):
+        if entry.get('queueAccount', entry.get('deliveryAccount', account)) != account:
+            continue
+        if entry.get('status') == 'queued' and entry.get('queueInputError'):
             continue
         if entry.get('status') in ('unknown', 'queued', 'uncertain'):
             return True

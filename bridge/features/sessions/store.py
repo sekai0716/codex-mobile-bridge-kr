@@ -551,6 +551,10 @@ class StoreUnavailable(RuntimeError):
     pass
 
 
+class StoreMissing(StoreUnavailable):
+    """A legacy installation may not have a native session database yet."""
+
+
 def _retained_index_module():
     # SSH source injection supplies the same module without installing Bridge remotely.
     module = globals().get('_bridge_index_archive')
@@ -625,7 +629,7 @@ class SessionStore:
         try:
             databases = sorted(self.home.glob("state_*.sqlite"), key=lambda p: p.stat().st_mtime, reverse=True)
             if not databases:
-                raise StoreUnavailable("Codex 채팅 데이터베이스를 일시적으로 사용할 수 없습니다. 데스크톱 Codex를 열고 다시 시도하세요.")
+                raise StoreMissing("Codex 채팅 데이터베이스를 일시적으로 사용할 수 없습니다. 데스크톱 Codex를 열고 다시 시도하세요.")
             database = databases[0]
             with ExitStack() as stack:
                 target = database

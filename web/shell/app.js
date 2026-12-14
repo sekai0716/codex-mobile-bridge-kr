@@ -1727,23 +1727,24 @@ function renderAsyncApproval(request, previous){
       if(attempt.resolved){forgetReceipt();return;}
       attempt.status=phase;
       if(!sameScope())return;
-      const updated=currentCard();
-      if(!updated)return;
-      updated.renderAnswerStatus();
-      if(!viewCurrent(timeline)||!timeline)return;
-      checkStatus(timeline);
+      // 연결 변경 중 카드는 잠시 사라질 수 있다. 확인은 같은 채팅의 답장 기록에 묶는다.
+      currentCard()?.renderAnswerStatus();
+      // 전송 도중 같은 채팅을 다시 열면 새 화면에서 조회만 이어 간다.
+      const currentTimeline=chatTimeline;
+      if(!currentTimeline||!viewCurrent(currentTimeline))return;
+      checkStatus(currentTimeline);
       // The write receipt can precede the native history update. Retry only
       // the read, once, while this request is still pending in the same view.
       setTimeout(()=>{
-        if(!viewCurrent(timeline)||receipt()!==attempt)return;
-        const visible=currentCard();if(!visible)return;
+        if(!viewCurrent(currentTimeline)||receipt()!==attempt)return;
         if(attempt.status==='accepted')attempt.status='unconfirmed';
-        visible.renderAnswerStatus();
-        checkStatus(timeline);
+        currentCard()?.renderAnswerStatus();
+        checkStatus(currentTimeline);
       },3000);
     }
     try{
-      const result=await api(sessionUrl(id,'respond',host),{requestId:request.id,response},undefined,sameScope);
+      // 응답이 끊겨도 답장을 다시 쓰지 않는다. 전송 확인 기한 후에는 조회만 허용한다.
+      const result=await api(sessionUrl(id,'respond',host),{requestId:request.id,response},undefined,sameScope,false,{confirmSend:!skip});
       if(skip){
         if(!viewCurrent(timeline))return;
         if(result.status!=='skipped')throw Error('건너뛰기를 확인할 수 없습니다. 새로고침하고 다시 시도하세요.');
@@ -1768,7 +1769,7 @@ function renderAsyncApproval(request, previous){
         forgetReceipt();
         const updated=sameScope()&&currentCard();
         if(updated){updated.renderAnswerStatus();updated.querySelector('form .error').textContent=t(e.message);}
-        if(viewCurrent(timeline))checkStatus(timeline);
+        if(viewCurrent(chatTimeline))checkStatus(chatTimeline);
       }else refreshAfterReceipt('unknown');
     }finally{approvalBusy--;setLanguageBusy();}
   }
@@ -1908,12 +1909,14 @@ function renderQueue(rows){
   const pending=codexDraftScope&&composerDrafts?.pendingRecords(codexDraftScope,{temporary:sessionStorage,temporaryKey:'pending:'+chatKey()})||[];
   if(rows.length||pending.length){const manage=el('button','plain',t('메시지 관리'));manage.type='button';manage.onclick=openMessageManagement;$('queued').append(manage);}
   const target=currentId,host=currentHost,account=codexDraftScope?.account;
+  const uncertain=[];
   for(const row of rows){
     const text=typeof row?.text==='string'?row.text:String(row?.text??'');
     const card=el('div','queue-card'),reply=text.startsWith('<send_user_message_question_reply>');
     card.append(el('strong','',row.status==='queued'?t('等待当前任务完成'):t('发送结果待确认')),el('p','',reply?t('问题回复'):text));
     if(row.attachments?.length)card.append(el('small','muted',t('附件：')+row.attachments.join('、')));
     if(row.status==='queued'){
+      if(row.queueInputError)card.append(el('p','error',t(row.queueInputError)));
       const key=JSON.stringify([target,host,account,row.id]);
       if(row.canSendNow&&row.version){
         const now=el('button','plain',t('지금 보내기'));now.type='button';
@@ -1947,6 +1950,7 @@ function renderQueue(rows){
       edit.disabled=!account||!currentAccess().canSend||queuedSends.has(key);
       edit.onclick=()=>{if(edit.disabled||currentId!==target||currentHost!==host||codexDraftScope?.account!==account)return;return openMessageManagement(row.id);};card.append(edit);
     }else{
+      if(row.status==='unknown'&&typeof row.id==='string'&&row.id)uncertain.push([row.id,card]);
       card.append(el('p','muted',t('채팅 기록을 확인하세요. 게이트웨이는 이 메시지를 자동으로 다시 보내지 않습니다.')));
       const ignore=el('button','plain',t('무시하다'));
       ignore.onclick=async()=>{
@@ -1960,6 +1964,20 @@ function renderQueue(rows){
     $('queued').append(card);
     if(row.status==='queued')chatTimeline?.confirmQueueRow?.(row.id,card);
   }
+  // 본문에 같은 전송 ID가 나타나면 중복 카드만 숨긴다. 서버 기록과 메시지 관리 기능은 유지한다.
+  const timeline=chatTimeline;
+  if(!timeline)return;
+  timeline.onSubmissionRows=uncertain.length?messages=>{
+    if(timeline!==chatTimeline||target!==currentId||host!==currentHost||account!==codexDraftScope?.account)return;
+    const visible=new Set();
+    if(!timeline.cached&&state?.connected&&!state.loadingHistory&&state.draftAccountIdentity===timeline.meta?.draftAccountIdentity){
+      for(const item of messages){
+        if(item.role==='user'&&item.requestId&&['userMessage','steeringUserMessage'].includes(item.kind))visible.add(item.requestId);
+      }
+    }
+    for(const [id,card] of uncertain)card.hidden=visible.has(id);
+  }:null;
+  if(timeline.onSubmissionRows)timeline.onSubmissionRows(Array.from(timeline.rows.values(),entry=>entry.row));
 }
 function composerCanSend(){
   return !!state&&!state.loadingHistory&&!state.activating&&currentAccess().canSend&&

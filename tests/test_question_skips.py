@@ -1,11 +1,17 @@
 import json
 import os
 import tempfile
+import threading
 import unittest
+import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from unittest.mock import Mock
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 from bridge.app.lifecycle import private_json
+from bridge.app.service import Bridge, LiveSession, SubmissionRejected
+from bridge.clients.codex.ipc import IPCError
 from bridge.features.sessions.question_skips import QuestionSkips
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -47,3 +53,156 @@ class QuestionSkipTests(unittest.TestCase):
             self.assertEqual(store.project('thread', [request, approval]), [
                 {**request, 'params': {'questions': [{'id': 'two'}]}}, approval])
             self.assertEqual(json.dumps([request, approval]), snapshot)
+
+
+class AsyncAnswerReceiptTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(dir=ROOT / '.tmp')
+        self.addCleanup(temporary.cleanup)
+        directory = temporary.name
+        self.thread = str(uuid.uuid4())
+        self.bridge = bridge = object.__new__(Bridge)
+        self.skips = bridge.question_skips = QuestionSkips(directory, 'fixture', private_json)
+        session = self.session = LiveSession(self.thread, question_skips=self.skips)
+        session.connected = True
+        session.state = {
+            'threadRuntimeStatus': {'type': 'idle'},
+            'turns': [{'turnId': 'turn', 'status': 'completed', 'items': [
+                {'id': 'card', 'type': 'agentMessage', 'text': 'Continue?', 'delivery': 'async',
+                 'questions': [{'title': 'Continue?', 'options': ['Yes', 'No']}]},
+            ]}],
+        }
+        bridge.ledger_path = Path(directory) / 'submissions.json'
+        bridge.lock, bridge.submit_lock = threading.Lock(), threading.Lock()
+        bridge.live, bridge.submissions = {self.thread: session}, {}
+        bridge._target = Mock(return_value=session)
+        bridge.session = Mock(return_value=session)
+        bridge.uploads = SimpleNamespace(resolve=Mock(return_value=[]))
+        bridge.cli_scope = SimpleNamespace(target=None)
+        bridge._access = Mock(return_value={})
+        bridge._resolve_skills = Mock(return_value=[])
+        bridge._call = Mock(return_value={})
+        self.request = session.pending_requests()[0]
+        self.question = self.request['params']['questions'][0]['id']
+
+    def answer(self, text):
+        return self.bridge.respond(self.thread, self.request['id'], {'answers': {self.question: [text]}})
+
+    def skip(self):
+        return self.bridge.respond(self.thread, self.request['id'], {'action': 'skip', 'questionId': self.question})
+
+    def reload_receipts(self):
+        self.bridge.submissions = json.loads(self.bridge.ledger_path.read_text(encoding='utf-8'))
+
+    def test_accepted_answer_is_identical_after_reload_and_owner_removes_card(self):
+        result = self.answer('Yes')
+        sent = self.bridge._call.call_args.args[2]['turnStart']['request']
+        self.assertEqual(result['id'], str(uuid.uuid5(uuid.UUID(self.thread),
+                         self.request['id'] + sent['input'][0]['text'])))
+        self.reload_receipts()
+        self.session.state['turns'] = []
+        self.session.state['threadRuntimeStatus']['type'] = 'active'
+        self.assertEqual(self.answer('Yes'), {'status': 'accepted', 'duplicate': True, 'id': result['id']})
+        with self.assertRaisesRegex(ValueError, 'already submitted'):
+            self.answer('No')
+        self.bridge._call.assert_called_once()
+
+    def test_uncertain_answer_cannot_be_changed_or_skipped_after_reload(self):
+        self.bridge._call.side_effect = IPCError('request-timeout')
+        with self.assertRaisesRegex(IPCError, 'request-timeout'):
+            self.answer('Yes')
+        self.reload_receipts()
+        expected = next(iter(self.bridge.submissions)).split(':', 1)[1]
+        self.assertEqual(self.answer('Yes'), {'status': 'unknown', 'duplicate': True, 'id': expected})
+        with self.assertRaisesRegex(ValueError, 'already submitted'):
+            self.answer('No')
+        with self.assertRaisesRegex(ValueError, 'already submitted'):
+            self.skip()
+        self.assertFalse(self.skips.contains(self.thread, self.request['id'], self.question))
+        self.bridge._call.assert_called_once()
+
+    def test_ignoring_an_uncertain_answer_does_not_allow_a_second_write(self):
+        self.bridge._call.side_effect = IPCError('request-timeout')
+        with self.assertRaises(IPCError):
+            self.answer('Yes')
+        key = next(iter(self.bridge.submissions))
+        identifier = key.split(':', 1)[1]
+        self.bridge.ignore_submission(self.thread, identifier)
+        self.reload_receipts()
+        for legacy in (False, True):
+            if legacy:
+                del self.bridge.submissions[key]['asyncRequestId']
+            with self.subTest(legacy=legacy):
+                self.assertEqual(self.answer('Yes'), {'status': 'unknown', 'duplicate': True, 'id': identifier})
+                with self.assertRaisesRegex(ValueError, 'already submitted'):
+                    self.answer('No')
+                with self.assertRaisesRegex(ValueError, 'already submitted'):
+                    self.skip()
+        self.bridge._call.assert_called_once()
+
+    def test_rejected_before_dispatch_leaves_no_claim_and_allows_a_new_answer(self):
+        with self.assertRaisesRegex(ValueError, '모든 질문에 답변해 주세요'):
+            self.answer('')
+        send = self.bridge.send
+
+        def change_runtime_on_send(*args, **kwargs):
+            self.session.state['threadRuntimeStatus']['type'] = 'active'
+            return send(*args, **kwargs)
+
+        with patch.object(self.bridge, 'send', side_effect=change_runtime_on_send):
+            with self.assertRaises(SubmissionRejected):
+                self.answer('Yes')
+        self.session.state['threadRuntimeStatus']['type'] = 'idle'
+        with patch.object(self.bridge, '_save_ledger', side_effect=OSError('full disk')):
+            with self.assertRaisesRegex(SubmissionRejected, '本地保存失败') as failure:
+                self.answer('Yes')
+        self.assertIsInstance(failure.exception.__cause__, OSError)
+        self.assertFalse(self.bridge.ledger_path.exists())
+        self.assertFalse(self.bridge.submissions)
+        self.bridge._call.assert_not_called()
+        self.assertEqual(self.answer('No')['status'], 'accepted')
+        self.bridge._call.assert_called_once()
+
+    def test_prior_skip_remains_idempotent_and_blocks_the_stale_answer(self):
+        receipt = self.skip()
+        self.assertEqual(self.skip(), receipt)
+        with self.assertRaisesRegex(ValueError, '처리되었거나 만료되었습니다'):
+            self.answer('Yes')
+        self.assertFalse(self.bridge.submissions)
+        self.bridge._call.assert_not_called()
+
+    def test_legacy_answer_claim_matches_its_request_and_native_write_id(self):
+        text = self.bridge._async_reply_text(self.request, {'answers': {self.question: ['Yes']}})
+        identifier = str(uuid.uuid5(uuid.UUID(self.thread), self.request['id'] + text))
+        other_thread = str(uuid.uuid4())
+        entry = {'text': text, 'status': 'accepted', 'mode': 'send', 'skills': []}
+        self.bridge.submissions = {
+            other_thread + ':' + identifier: entry,
+            self.thread + ':' + str(uuid.uuid4()): entry,
+        }
+        self.assertEqual(self.answer('No')['status'], 'accepted')
+        self.bridge.submissions = {self.thread + ':' + identifier: entry}
+        self.assertEqual(self.answer('Yes'), {'status': 'accepted', 'duplicate': True, 'id': identifier})
+        with self.assertRaisesRegex(ValueError, 'already submitted'):
+            self.answer('No')
+        self.bridge._call.assert_called_once()
+
+    def test_different_tab_answers_cannot_both_dispatch_from_the_same_snapshot(self):
+        ready = threading.Barrier(2, timeout=3)
+        send = self.bridge.send
+
+        def after_both_tabs_read(*args, **kwargs):
+            ready.wait()
+            return send(*args, **kwargs)
+
+        def submit(text):
+            try:
+                return self.answer(text)['status']
+            except ValueError as error:
+                self.assertIn('already submitted', str(error))
+                return 'conflict'
+
+        with patch.object(self.bridge, 'send', side_effect=after_both_tabs_read):
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                self.assertCountEqual(pool.map(submit, ('Yes', 'No')), ['accepted', 'conflict'])
+        self.bridge._call.assert_called_once()

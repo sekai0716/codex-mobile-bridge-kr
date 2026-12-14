@@ -179,6 +179,29 @@ class LinuxCodexBinderTests(unittest.TestCase):
             self.force()
         self.native.terminate.assert_not_called()
 
+    def test_renderer_exit_between_inventory_and_signal_preserves_remaining_targets(self):
+        sibling = 703
+        self.commands[sibling] = self.commands[self.renderer]
+        self.expected[sibling] = dict(self.expected[self.renderer], pid=sibling, birth=('fixture-boot', sibling, 15, 300))
+        # 모형의 역순 인벤토리에서 먼저 종료할 자식을 renderer로 둔다.
+        self.live = {sibling: self.expected[sibling].copy(), **self.live}
+        calls_after_main = 0
+
+        def identity(pid):
+            nonlocal calls_after_main
+            if pid == self.renderer and self.main not in self.live:
+                calls_after_main += 1
+                if calls_after_main == 2:
+                    self.live.pop(pid)
+            return self.read_identity(pid)
+
+        self.native.identity.side_effect = identity
+        self.native.terminate.side_effect = self.live.pop
+        self.force()
+        self.assertEqual([call.args[0] for call in self.native.terminate.call_args_list], [self.main, sibling])
+        self.assertEqual(self.live, {})
+        self.assertEqual(self.native.close.call_count, 3)
+
     def test_bound_renderer_can_reparent_after_the_confirmed_main_exits(self):
         def terminate(pid):
             del self.live[pid]

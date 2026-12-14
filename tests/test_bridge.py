@@ -1959,6 +1959,11 @@ class HttpTests(unittest.TestCase):
                 status, _, body = self.request('POST', '/api/sessions/' + THREAD + '/send', payload, headers)
                 self.assertEqual(status, 409 if isinstance(error, IPCError) else 400)
                 self.assertEqual(body.get('code'), code)
+                self.server.bridge.respond = reject
+                reply = {'requestId': 'async:question:1', 'response': {'answers': {'choice': ['Yes']}}}
+                status, _, body = self.request('POST', '/api/sessions/' + THREAD + '/respond', reply, headers)
+                self.assertEqual(status, 409 if isinstance(error, IPCError) else 400)
+                self.assertEqual(body.get('code'), code)
 
     def test_session_list_source_contract(self):
         headers = self.login()

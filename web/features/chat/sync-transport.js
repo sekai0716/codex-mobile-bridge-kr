@@ -45,8 +45,8 @@ async function readChatSync(target,mode,params={},source='manual',isActive=chatS
   if(history)signal?.addEventListener('abort',history.close,{once:true});
   try{
     const load=(requestSignal,onScanProgress)=>readChatSyncPage(target,mode,params,source,isActive,requestSignal,cache,{history,canStore},onScanProgress);
-    // 온라인 조회는 페이지 종류와 관계없이 응답 정체에 상한을 두고, 스캔이 진행되면 기한을 갱신한다.
-    if(!offline)return await readChatSyncWithDeadline(mode,signal,load);
+    // 보관함의 작업·본문 조회도 응답을 기다리다 화면에 남지 않게 취소와 기한을 적용한다.
+    if(!offline||mode==='process'||mode==='body')return await readChatSyncWithDeadline(mode,signal,load);
     return await load(signal);
   }
   finally{if(history){signal?.removeEventListener('abort',history.close);history.close();}}

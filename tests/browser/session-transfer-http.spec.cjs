@@ -115,14 +115,23 @@ test('an Android foreground chat recovers a changed process cursor without reloa
     const origin=await new Promise((resolve,reject)=>{lines.once('line',resolve);server.once('error',reject);server.once('exit',code=>reject(Error('Fixture exited '+code)));});
     await context.route('**/*',route=>new URL(route.request().url()).origin===origin?route.continue():route.abort());
     await page.addInitScript(()=>{
+      localStorage.setItem('bridge-language','ko');
       Object.defineProperty(navigator,'userAgent',{value:navigator.userAgent+' BridgeMobile/0.1-Android'});
       window.CodexBridgeNativeOffline={request:async()=>({recordPages:1,foreground:true,allowTransfer:true,clearRevision:0,turns:[]})};
     });
-    let processReads=0,recentReads=0;
+    let processReads=0,recentReads=0,failContinuation=true,failDetail=true;
     await page.route(url=>url.pathname.endsWith('/sync'),async route=>{
-      const mode=new URL(route.request().url()).searchParams.get('mode');
+      const query=new URL(route.request().url()).searchParams,mode=query.get('mode');
       if(mode==='recent')recentReads++;
       if(mode==='process'&&++processReads===1)return route.fulfill({status:409,contentType:'application/json',body:JSON.stringify({error:'过程记录已变化，正在更新',code:'sync_cursor_changed'})});
+      if(mode==='process'&&query.has('after')&&failContinuation){
+        failContinuation=false;
+        return route.fulfill({status:503,json:{error:'Process continuation unavailable'}});
+      }
+      if(mode==='body'&&Number(query.get('offset'))>0&&failDetail){
+        failDetail=false;
+        return route.fulfill({status:503,json:{error:'Detail continuation unavailable'}});
+      }
       return route.continue();
     });
     await page.goto(origin);
@@ -131,10 +140,26 @@ test('an Android foreground chat recovers a changed process cursor without reloa
     await expect(page.locator('#messages')).toContainText('Answer 89');
     await page.evaluate(()=>window.recoveryDocumentMarker='same-document');
     const baseline=recentReads;
-    await page.locator('#messages').getByRole('button',{name:'已完成',exact:true}).last().click();
-    await expect(page.locator('#messages .activity:not(.chat-process-collapsed)')).toHaveCount(24);
-    await expect(page.locator('#messages').getByRole('button',{name:/读取失败，点击重试|加载后续过程/})).toHaveCount(0);
+    await page.locator('#messages').getByRole('button',{name:'완료',exact:true}).last().click();
+    const steps=page.locator('#messages .activity:not(.chat-process-collapsed)');
+    const failed='로드할 수 없습니다. 다시 시도하려면 클릭하세요.';
+    const retry=page.locator('#messages .chat-process-page:visible').filter({hasText:failed});
+    await expect(steps).toHaveCount(20);
+    await retry.click();
+    await expect(steps).toHaveCount(24);
+    await expect(page.locator('#messages .chat-process-page[role=status]:visible')).toHaveCount(0);
+    await expect(page.locator('#messages').getByRole('button',{name:/로드할 수 없습니다|이후 작업 기록 불러오기/})).toHaveCount(0);
     expect(recentReads).toBeGreaterThan(baseline);expect(processReads).toBeGreaterThan(1);
+    const tool=steps.last();
+    const group=tool.locator('xpath=ancestor::details[@data-activity-group]').last();
+    if(await group.count()&&!await group.evaluate(node=>node.open))await group.locator(':scope > summary').click();
+    await tool.locator('summary').click();
+    await expect(tool.locator('.activity-body')).toContainText('Long detail marker');
+    await tool.getByRole('button',{name:'더 많은 텍스트 로드'}).click();
+    await expect(tool.locator('.activity-body')).toContainText('Long detail marker');
+    await tool.getByRole('button',{name:failed}).click();
+    await expect(tool.locator('.activity-body')).toContainText('SECOND CHUNK');
+    expect((await tool.locator('.activity-body').innerText()).match(/Long detail marker/g)).toHaveLength(1);
     expect(await page.evaluate(()=>window.recoveryDocumentMarker)).toBe('same-document');
     // Android can publish repeated foreground=true storage/network facts. They
     // must not continually restart recent reads or abort the current watch.

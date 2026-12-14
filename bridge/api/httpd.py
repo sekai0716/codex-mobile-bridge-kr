@@ -1694,6 +1694,7 @@ class Handler(BaseHTTPRequestHandler):
                     return self.changes(bridge, thread_id, int(query.get('after', ['-1'])[0]),
                                         query.get('epoch', [''])[0], query.get('start', [''])[0],
                                         query.get('paged', [''])[0] == '1', query.get('through', [None])[0],
+                                        immediate=query.get('immediate') == ['1'],
                                         projection='conversation' if query.get('projection') == ['conversation'] else None)
                 if action is None:
                     return self.output(200, bridge.view(thread_id, background=True))
@@ -2012,13 +2013,15 @@ class Handler(BaseHTTPRequestHandler):
                 session.viewers -= 1
                 session.touched = time.monotonic()
 
-    def changes(self, bridge, thread_id, after, epoch, start, paged=False, through=None, projection=None):
+    def changes(self, bridge, thread_id, after, epoch, start, paged=False, through=None, projection=None, *, immediate=False):
         session = bridge.session(thread_id, background=True)
         with session.condition:
             session.viewers += 1
         try:
-            with session.condition:
-                session.condition.wait_for(lambda: session.sequence != after or epoch != session.timeline.epoch or bridge.closed.is_set(), timeout=12)
+            # 앱 복귀 확인은 변경이 없어도 현재 상태가 필요하다. 기존 커서와 권한 검사는 동일하다.
+            if not immediate:
+                with session.condition:
+                    session.condition.wait_for(lambda: session.sequence != after or epoch != session.timeline.epoch or bridge.closed.is_set(), timeout=12)
             if self.authorized():
                 self.output(200, bridge.timeline_read(thread_id, 'changes', after=after, epoch=epoch, start=start,
                                                             **({'projection': projection} if projection else {}),

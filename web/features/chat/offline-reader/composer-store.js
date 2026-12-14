@@ -3,6 +3,8 @@
   const reader = () => window.OfflineChatReader;
   const cold = () => reader()?.cold === true;
   const records = new Map(), writers = new Map(), guards = new Map(), guardVersions = new Map();
+  // 같은 화면이 확인한 미발송만 되돌린다. 저장된 확인 중 상태만으로는 재전송할 수 없다.
+  const unsentClaims = new Map();
   let auth = null, request = null, refreshSession = null, generation = 0, database, running, timer, wakeAgain = false;
   let nativeNetwork, discoveryFailures = 0;
   const copy = value => value == null ? value : JSON.parse(JSON.stringify(value));
@@ -277,65 +279,84 @@
     return '/api/sessions/' + encodeURIComponent(route.session) + '/delivery?' + new URLSearchParams({...params, host:route.host});
   }
   async function drain(route, epoch, call, gatewayId) {
-    const id = key(route);
+    const id = key(route), bindingScope = namespace(id);
     for (;;) {
       if (!live() || epoch !== generation) return false;
+      const bindingVersion = guardVersions.get(bindingScope);
       const record = await read(id), item = record?.outbox?.[0];
       if (!item || item.state === 'failed' || record.gateway !== (auth.draftIdentity || gatewayId)) return false;
       const account = record.account, path = deliveryPath(route, item, account, gatewayId);
+      const sameBinding = () => record.gateway === (auth?.draftIdentity || gatewayId) &&
+        guardVersions.get(bindingScope) === bindingVersion;
       const proof = await call(path);
-      if (!live() || epoch !== generation || proof?.deliveryVersion !== 1 || proof.account !== account) return true;
+      if (!live() || epoch !== generation || !sameBinding() || proof?.deliveryVersion !== 1 || proof.account !== account) return true;
+      const claimScope = JSON.stringify([currentOwner(), record.gateway, account, id]);
+      const knownClaim = unsentClaims.get(claimScope);
+      let claim = item.state === 'checking' && knownClaim?.token === item.deliveryClaim ? knownClaim : null;
       let status = proof.status, failure;
-      if (item.state === 'pending' && status === 'notFound') {
+      const recovering = !!claim && status === 'notFound';
+      if (recovering) {
+        ({status, failure} = claim);
+      } else if (item.state === 'pending' && status === 'notFound') {
         if (!proof.ready) return true;
+        claim = {token:identifier(), status:'retry'};
         let claimed = false, body;
         await change(id, value => {
           claimed = false;
           const row = value?.outbox?.[0];
-          if (value?.account !== account || row?.id !== item.id || row.state !== 'pending') return;
-          row.state = 'checking'; claimed = true; body = row.body; return value;
+          if (value?.account !== account || value.gateway !== record.gateway || row?.id !== item.id || row.state !== 'pending') return;
+          row.state = 'checking'; row.deliveryClaim = claim.token;
+          unsentClaims.set(claimScope, claim);
+          claimed = true; body = row.body; return value;
         });
-        if (!claimed || epoch !== generation) return true;
-        if (!live()) {
-          await change(id, value => {
-            const row = value?.outbox?.[0];
-            if (value?.account !== account || row?.id !== item.id || row.state !== 'checking') return;
-            row.state = 'pending'; return value;
-          });
+        if (!claimed || epoch !== generation) {
+          if (!claimed && unsentClaims.get(claimScope) === claim) unsentClaims.delete(claimScope);
           return true;
         }
-        try {
-          const sent = await call(path, {...body, id:item.id, sessionId:route.session});
-          status = sent?.id === item.id ? sent.status : 'unknown';
-        } catch (error) {
-          // Only the gateway's explicit pre-dispatch rejection proves that nothing was sent.
-          if (error.code !== 'offline_delivery_wait' && error.code !== 'offline_delivery_rejected') return true;
-          status = error.code === 'offline_delivery_wait' ? 'retry' : 'failed';
-          failure = error.message;
+        if (!live() || !sameBinding()) {
+          status = 'retry';
+        } else {
+          // POST부터는 별도의 명시적 거절 응답이 와야 미발송으로 판정한다.
+          unsentClaims.delete(claimScope);
+          try {
+            const sent = await call(path, {...body, id:item.id, sessionId:route.session});
+            status = sent?.id === item.id ? sent.status : 'unknown';
+          } catch (error) {
+            if (error.code !== 'offline_delivery_wait' && error.code !== 'offline_delivery_rejected') return true;
+            status = error.code === 'offline_delivery_wait' ? 'retry' : 'failed';
+            failure = error.message;
+            Object.assign(claim, {status, failure});
+            unsentClaims.set(claimScope, claim);
+          }
         }
       }
-      if (!live() || epoch !== generation) return true;
+      const unsent = !!claim && unsentClaims.get(claimScope) === claim && status === claim.status;
+      if (epoch !== generation || !sameBinding() || (!live() && !unsent)) return true;
       const accepted = ['accepted','queued','ready','sent','delivered'].includes(status);
       if (!accepted && !['retry','failed','rejected','withdrawn','cancelled'].includes(status)) {
         if (item.state === 'pending' && status !== 'notFound') {
           await change(id, value => {
             const row = value?.outbox?.[0];
-            if (value?.account !== account || row?.id !== item.id || row.state !== 'pending') return;
+            if (value?.account !== account || value.gateway !== record.gateway || row?.id !== item.id || row.state !== 'pending') return;
             row.state = 'checking'; return value;
           });
         }
         return true;
       }
-      await change(id, value => {
+      const updated = await change(id, value => {
         const row = value?.outbox?.[0];
-        if (value?.account !== account || row?.id !== item.id) return;
+        if (value?.account !== account || value.gateway !== record.gateway || row?.id !== item.id ||
+            claim && row.deliveryClaim !== claim.token) return;
         if (accepted) value.outbox.shift();
         else {
           row.state = status === 'retry' ? 'pending' : 'failed';
+          delete row.deliveryClaim;
           if (row.state === 'failed' && failure) row.error = failure;
         }
         return value;
       });
+      if (claim && unsentClaims.get(claimScope) === claim) unsentClaims.delete(claimScope);
+      if (recovering && updated?.outbox?.[0]?.id === item.id && updated.outbox[0].state === 'pending' && proof.ready) continue;
       if (!accepted) return status === 'retry';
     }
   }

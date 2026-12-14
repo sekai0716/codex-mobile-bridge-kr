@@ -25,6 +25,23 @@ test('Codex history cache preserves saved titles that match the unnamed-chat tra
  }
 });
 
+test('live process and edit detail use valid query fields after clearing an unrelated turn',async()=>{
+ const f=await fixture();
+ f.cache.memory(f.scope).bans.add('removed');
+ const hints=(mode)=>f.cache.onlineKnown(f.scope,mode,{key:'kept'},'live');
+ for(const mode of ['process','body'])assert.equal(hints(mode).has('omitTurn'),false,mode);
+ for(const mode of ['recent','older','range'])assert.deepEqual(hints(mode).getAll('omitTurn'),['removed']);
+ const filtered=f.cache.onlinePage(f.scope,'process',{key:'kept'},{
+   index:[{...f.row,turnId:'removed'}],rows:[{...f.row,turnId:'removed'}],
+ },hints('process'));
+ assert.equal(filtered.rows.length,0);
+ for(let i=0;i<100;i++)f.cache.memory(f.scope).bans.add('removed-'+i);
+ assert.equal(hints('recent').has('omitTurn'),false);
+ assert.equal(f.cache.onlinePage(f.scope,'recent',{},{
+   index:[{...f.row,turnId:'removed'}],rows:[{...f.row,turnId:'removed'}],
+ },hints('recent')).rows.length,0);
+});
+
 test('a pending cache persistence job does not block the next online validation',async()=>{
  const f=await fixture();let release;
  f.cache.pending.set(f.scope,new Promise(resolve=>{release=resolve;}));

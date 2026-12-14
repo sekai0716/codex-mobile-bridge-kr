@@ -25,7 +25,7 @@ function fixture(resetOnly=false){
   const confirmDialog=()=>{advance(5000);confirmButton()?.onclick();};
   const redeem=async(...args)=>{const result=panel.redeem(...args);if(body.children.length){if(confirmed)confirmDialog();else body.children[0].oncancel({preventDefault(){}});}await result;};
   return {panel,button,root,writes,prompts,all,body,advance,confirmButton,confirmDialog,redeem,text:()=>all().map(n=>n.textContent).join('\n'),
-    value:()=>value,setValue:next=>value=next,setRead:next=>read=next,setConsume:next=>consume=next,
+    now:()=>now,value:()=>value,setValue:next=>value=next,setRead:next=>read=next,setConsume:next=>consume=next,
     confirm:next=>confirmed=next,language:()=>{vm.runInContext("BridgeI18n.setLanguage('en')",context);panel.render();}};
 }
 
@@ -176,7 +176,7 @@ test('login subscription dates never claim current expiry and old cached dates s
   ui.setValue({...ui.value(),subscription});await ui.panel.refresh();
   assert.match(ui.text(),/구독 종료 날짜가 확인되지 않았습니다\./);assert.doesNotMatch(ui.text(),/현재 구독 기간|기록 날짜 도달|다음 이후에 종료/);
  }
- ui.setValue({...ui.value(),subscription:{periodEndsAt:Date.now()/1000+86400,source:'login'}});await ui.panel.refresh();
+ ui.setValue({...ui.value(),subscription:{periodEndsAt:ui.now()/1000+86400,source:'login'}});await ui.panel.refresh();
  assert.match(ui.text(),/로그인 기록의 구독 날짜\(실시간 아님\):/);assert.match(ui.text(),/(?:온라인에서 검색된 날짜입니다\. 갱신 및 청구 상태는 ChatGPT 구독 페이지를 확인하세요\.|로그인 기록이 오래되었을 수 있습니다\. ChatGPT 구독 페이지를 참조하세요\.)/);
  assert.doesNotMatch(ui.text(),/현재 구독 기간|다음 이후에 종료/);
  ui.advance(86401000);ui.panel.render();assert.match(ui.text(),/구독 종료 날짜가 확인되지 않았습니다\./);

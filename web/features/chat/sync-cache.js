@@ -170,7 +170,9 @@
       Object.assign(out,{network:true,generation:this.generation,epoch:this.epoch,source,revision:memory.revision,
         clearRevision:this.nativeState?.clearRevision,nativeBinding:this.nativeReady,resident:new Map(memory.rows),bans:new Set(memory.bans)});
       if(!this.active(scope)){out.skip=true;return out;}
-      if(source!=='manual')for(const turn of memory.bans)out.append('omitTurn',turn);
+      // Only history pages accept omitTurn. Filter cleared process rows locally in onlinePage.
+      if(source!=='manual'&&['recent','older','range'].includes(mode)&&memory.bans.size<=100)
+        for(const turn of memory.bans)out.append('omitTurn',turn);
       const page=memory.pages.get(pageKey(mode,params));
       out.cold=!page;
       if(mode==='body'){out.body=page;return out;}

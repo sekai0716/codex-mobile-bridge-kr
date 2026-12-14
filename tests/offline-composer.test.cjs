@@ -111,6 +111,8 @@ test('a send confirmation timeout survives a restart and only GETs the original 
   assert.deepEqual(api.requests.map(({onlineOnly,confirmSend})=>[onlineOnly,confirmSend]),[[true,false],[true,false],[true,true]]);
   await assert.rejects(a.store.edit(route,id,'duplicate'));
   await assert.rejects(a.store.remove(route,id));
+  await a.store.flush();
+  assert.equal(api.posts.length,1,'the same WebView must also keep an uncertain POST in checking');
   const b = device(native); b.store.bind(auth,api.request); b.navigator.onLine = true;
   await b.store.flush();
   assert.deepEqual(api.posts.map(row => row.text),['A']);
@@ -143,6 +145,148 @@ test('native pending discovery retries twice, then a focus event resumes deliver
   assert.equal(discoveryReads,4);
   assert.deepEqual(api.posts.map(row=>row.text),['saved']);
   assert.equal((await a.store.get(route)).outbox.length,0);
+});
+
+test('a rejected pre-dispatch wait can recover after the network and native storage return', async () => {
+  const archiveState = archive(), api = gateway();
+  const attempted = Promise.withResolvers(), finishAttempt = Promise.withResolvers();
+  let storageUnavailable = false;
+  const a = device((action, fields) => {
+    if (action === 'composerWrite' && storageUnavailable) throw Error('Archive not ready');
+    return archiveState(action, fields);
+  });
+  const network = networkAvailable => a.win.dispatchEvent(new CustomEvent('codexbridge-native-offline-state', {
+    detail:{networkAvailable},
+  }));
+  a.store.bind(auth, api.request);
+  await a.store.observe(route, meta);
+  await a.store.enqueue(route, body('saved while the turn is busy'));
+  await a.store.enqueue(route, body('next'));
+  api.send = async () => {
+    attempted.resolve();
+    await finishAttempt.promise;
+    throw Object.assign(Error('Still busy'), {code:'offline_delivery_wait'});
+  };
+  a.navigator.onLine = true;
+  const pending = a.store.flush();
+  await attempted.promise;
+  storageUnavailable = true;
+  network(false);
+  finishAttempt.resolve();
+  await pending;
+  assert.equal(api.receipts.size, 0);
+  assert.equal((await a.store.get(route)).outbox[0].state, 'checking');
+  storageUnavailable = false;
+  api.send = null;
+  network(true);
+  await a.store.flush();
+  assert.deepEqual(api.posts.map(row => row.text), ['saved while the turn is busy','saved while the turn is busy','next']);
+  assert.equal(api.posts[0].id, api.posts[1].id);
+  assert.equal((await a.store.get(route)).outbox.length, 0);
+});
+
+test('a claim committed during logout can be released only by the original WebView and owner', async () => {
+  const archiveState = archive(), api = gateway();
+  const stored = Promise.withResolvers(), release = Promise.withResolvers();
+  let holdFirstClaim = true;
+  const a = device(async (action, fields) => {
+    const result = await archiveState(action, fields);
+    if (holdFirstClaim && action === 'composerWrite' && result.applied && fields.value.outbox?.[0]?.state === 'checking') {
+      holdFirstClaim = false;
+      stored.resolve();
+      await release.promise;
+    }
+    return result;
+  });
+  a.store.bind(auth, api.request);
+  await a.store.observe(route, meta);
+  const saved = await a.store.enqueue(route, body('original'));
+  a.navigator.onLine = true;
+  const pending = a.store.flush();
+  await stored.promise;
+  a.store.suspend();
+  release.resolve();
+  await pending;
+  assert.equal(api.posts.length, 0);
+
+  const other = {...auth, sessionSync:{...auth.sessionSync, identity:'d'.repeat(64)}};
+  a.store.bind(other, api.request);
+  api.auth = other;
+  await a.store.flush();
+  assert.equal(await a.store.get(route), null);
+  assert.equal(api.posts.length, 0);
+
+  api.auth = auth;
+  const nextView = device(archiveState);
+  nextView.store.bind(auth, api.request);
+  nextView.navigator.onLine = true;
+  await nextView.store.flush();
+  assert.equal(api.posts.length, 0, 'a new WebView cannot prove that the old claim never sent');
+  assert.equal((await nextView.store.get(route)).outbox[0].state, 'checking');
+
+  a.store.bind(auth, api.request);
+  await a.store.flush();
+  assert.equal(api.posts.length, 1);
+  assert.equal(api.posts[0].id, saved.outbox[0].id);
+  assert.equal((await a.store.get(route)).outbox.length, 0);
+});
+
+test('a gateway draft binding change cannot dispatch a claim staged under the original binding', async () => {
+  const archiveState = archive(), api = gateway(), claiming = Promise.withResolvers(), release = Promise.withResolvers();
+  let first = true;
+  const a = device(async (action, fields) => {
+    const result = await archiveState(action, fields);
+    if (first && action === 'composerWrite' && result.applied && fields.value.outbox?.[0]?.state === 'checking') {
+      first = false;
+      claiming.resolve();
+      await release.promise;
+    }
+    return result;
+  });
+  a.store.bind(auth, api.request);
+  await a.store.observe(route, meta);
+  const saved = await a.store.enqueue(route, body('original gateway'));
+  a.navigator.onLine = true;
+  const pending = a.store.flush();
+  await claiming.promise;
+  api.auth = {...auth, draftIdentity:'next-gateway'};
+  a.store.bind(api.auth, api.request);
+  release.resolve();
+  await pending;
+  await a.store.flush();
+  assert.equal(api.posts.length, 0);
+
+  api.auth = auth;
+  a.store.bind(auth, api.request);
+  await a.store.flush();
+  assert.equal(api.posts.length, 1);
+  assert.equal(api.posts[0].id, saved.outbox[0].id);
+});
+
+test('account rebinding during the local claim notification prevents the original POST', async () => {
+  const archiveState = archive(), api = gateway(), a = device(archiveState);
+  a.store.bind(auth, api.request);
+  await a.store.observe(route, meta);
+  const saved = await a.store.enqueue(route, body('wait for the original account'));
+  let rebinding;
+  const invalidateAtClaim = () => {
+    if (a.store.peek(route)?.outbox[0]?.state !== 'checking') return;
+    a.win.removeEventListener('bridge-offline-composer-change', invalidateAtClaim);
+    rebinding = a.store.invalidate(route.provider, route.host);
+  };
+  a.win.addEventListener('bridge-offline-composer-change', invalidateAtClaim);
+  a.navigator.onLine = true;
+  await a.store.flush();
+  await rebinding;
+  assert.equal(api.posts.length, 0);
+
+  await a.store.observe(route, {...meta, account:'different-account'});
+  await a.store.flush();
+  assert.equal(api.posts.length, 0);
+  await a.store.observe(route, meta);
+  await a.store.flush();
+  assert.equal(api.posts.length, 1);
+  assert.equal(api.posts[0].id, saved.outbox[0].id);
 });
 
 test('native outage and owner replacement prevent a held readiness proof from sending',async()=>{

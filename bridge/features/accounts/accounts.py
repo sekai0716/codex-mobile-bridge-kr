@@ -41,6 +41,7 @@ from bridge.features.accounts.reset_forecast import ResetForecast
 from bridge.clients.codex.configuration import magpie_managed
 from bridge.clients.codex.transport import connect_stream
 from bridge.features.notifications.channels import read_json
+from bridge.features.sessions.model import ordered_turns
 
 
 def private_bytes(path, content):
@@ -967,9 +968,10 @@ class Accounts:
                 # 비동기 질문 카드는 완료 후에도 보존되므로 실제 승인 대기와 구분한다.
                 requests = view.get('requests') or []
                 approval = any(request.get('method') != 'bridge/requestUserInputAsync' for request in requests)
-                latest_turn = (view.get('turns') or [{}])[-1]
+                # 화면에는 저장된 과거 턴도 있으므로 연결된 원본의 실행 상태를 확인한다.
+                turns = ordered_turns(getattr(session, 'state', view) or {})
                 running = (view.get('status') in ('active', 'running', 'waiting', 'busy') or
-                           bool(requests and latest_turn.get('status') == 'inProgress'))
+                           any(turn.get('status') == 'inProgress' for turn in turns))
                 if approval or running:
                     result.append({'id': identifier, 'host': getattr(bridge, 'host', 'local'),
                                    'title': view.get('title') or identifier,
