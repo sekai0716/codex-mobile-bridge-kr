@@ -73,19 +73,24 @@ test('interrupted session list distinguishes navigation, mobile handoff, lost re
     };
   });
   const errors=page.locator('#host-errors');
-  await page.evaluate(async()=>{
+  const cancelled=await page.evaluate(async()=>{
     listProbe.next='wait';const pending=loadList(true);
     window.dispatchEvent(new PageTransitionEvent('pagehide',{persisted:true}));
-    await pending;
+    // Capture before the regular list timer can refresh the page independently.
+    const result=await pending,complete=listComplete,loading=listLoading,hidden=document.querySelector('#host-errors').hidden;
+    const before=listProbe.reads;
+    window.dispatchEvent(new PageTransitionEvent('pageshow',{persisted:true}));
+    return {result,complete,loading,hidden,resumed:listProbe.reads>before};
   });
-  await expect(errors).toBeHidden();
-  expect(await page.evaluate(()=>[listComplete,listLoading])).toEqual([false,0]);
-  await page.evaluate(()=>window.dispatchEvent(new PageTransitionEvent('pageshow',{persisted:true})));
+  expect(cancelled).toEqual({result:false,complete:false,loading:0,hidden:true,resumed:true});
   await page.waitForFunction(()=>listComplete&&!listLoading);
-  await page.evaluate(()=>{
-    listProbe.next='wait';void loadList(true);
+  const handoff=await page.evaluate(async()=>{
+    listProbe.next='wait';const pending=loadList(true),before=listProbe.reads;
     window.dispatchEvent(new Event('bridge-channel-changed'));
+    const resumed=listProbe.reads>before;
+    return {result:await pending,resumed};
   });
+  expect(handoff).toEqual({result:false,resumed:true});
   await page.waitForFunction(()=>listComplete&&!listLoading);
   await expect(errors).toBeHidden();
   for(const [mode,message] of [['lost','요청이 중단되었습니다. 다시 시도해 주세요.'],['timeout','연결 시간이 초과되었습니다.']]){
