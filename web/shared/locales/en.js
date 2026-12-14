@@ -1784,6 +1784,8 @@ const messages={
   "正在连接，请稍候…": "Connecting, please wait…",
   "正在等待客户端连接，完成后会自动显示聊天。": "Waiting for the client to connect. Chats will appear automatically when ready.",
   "连接超时": "Connection timed out",
+  "The request was interrupted. Please try again.": "The request was interrupted. Please try again.",
+  "The result is unknown. Check before trying again.": "The result is unknown. Check before trying again.",
   "重试连接": "Retry connection",
   "需要完成首次设置": "Initial setup required",
   "需要恢复连接": "Connection recovery required",

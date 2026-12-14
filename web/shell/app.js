@@ -109,15 +109,13 @@ async function api(path,body,signal,authCurrent,onlineOnly=false,{confirmSend=fa
   const observation=route==='/api/activity'||route.endsWith('/browser')&&['status','frame'].includes(body?.op);
   const finiteRead=observation||body===undefined&&!route.endsWith('/sync');
   const navigation=body===undefined||observation?new AbortController():null,upstream=signal;
-  const confirmation=confirmSend?new AbortController():null;
-  const cancel=()=>navigation.abort();
-  if(confirmation)signal=confirmation.signal;
-  if(navigation){
-    signal=navigation.signal;
-    if(upstream?.aborted)cancel();else upstream?.addEventListener('abort',cancel,{once:true});
-    for(const event of ['beforeunload','pagehide'])window.addEventListener(event,cancel,{once:true});
-  }
+  const confirmation=confirmSend&&!navigation?new AbortController():null;
+  const cancelEvents=['beforeunload','pagehide','bridge-channel-changed'];
+  signal=navigation?.signal??confirmation?.signal??upstream;
+  const lostSend='消息可能已送达，请检查聊天记录。再次点击不会重复提交。';
+  let readingBody=false;
   const request=async()=>{
+    if(signal?.aborted)throw signal.reason;
     const options={signal,credentials:'same-origin',cache:'no-store',headers:{}};
     if(body!==undefined){
       options.method='POST';options.headers={'Content-Type':'application/json','X-CSRF-Token':csrf};options.body=JSON.stringify(body);
@@ -138,7 +136,9 @@ async function api(path,body,signal,authCurrent,onlineOnly=false,{confirmSend=fa
       if(path==='/api/auth'||!fallback)globalThis.window?.BridgeMobileHandoff?.unreachable();
     }
     let data;
+    readingBody=true;
     try{data=await response.json();}catch(error){throw Object.assign(error,{status:response.status});}
+    readingBody=false;
     if(signal?.aborted)throw signal.reason;
     if(!response.ok){
       if((response.status===401||data.authStatus==='revoked'||onlineOnly&&response.status===403&&['expired','unknownRejected'].includes(data.authStatus))&&(!authCurrent||authCurrent()))authLost(data.authStatus);
@@ -146,25 +146,46 @@ async function api(path,body,signal,authCurrent,onlineOnly=false,{confirmSend=fa
     }
     return data;
   };
-  let timer;
+  let timer,cancel;
   try{
-    // 동기화 페이지는 진행 중인 스캔이 타이머를 연장하므로 자체 기한을 사용한다.
-    if(!finiteRead&&!confirmation)return await request();
-    const deadline=new Promise((_,reject)=>{timer=setTimeout(()=>{
-      if(confirmation){
-        // A missed acknowledgement leaves the original send ID available for reconciliation.
-        reject(Object.assign(Error(t('消息可能已送达，请检查聊天记录。再次点击不会重复提交。')),{code:'send_unconfirmed'}));
-        confirmation.abort();
-      }else{
-        reject(Object.assign(Error(t('连接超时')),{code:'read_timeout'}));
-        cancel();
+    if(!navigation&&!confirmation)return await request();
+    // 보관함의 대체 조회처럼 신호를 무시하는 작업도 취소 직후부터 이전 결과를 반환하지 않는다.
+    const stopped=new Promise((_,reject)=>{
+      const timeout=()=>{
+        reject(Object.assign(Error(t(confirmation?lostSend:'连接超时')),{code:confirmation?'send_unconfirmed':'read_timeout'}));
+        (confirmation??navigation).abort();
+      };
+      if(navigation){
+        cancel=event=>{
+          if(upstream?.reason?.name==='TimeoutError')return timeout();
+          reject(Object.assign(Error(t('请求已取消')),{name:'AbortError',code:'read_cancelled',channelChanged:event?.type==='bridge-channel-changed'}));
+          navigation.abort();
+        };
+        if(upstream?.aborted)return cancel();
+        upstream?.addEventListener('abort',cancel,{once:true});
+        for(const event of cancelEvents)window.addEventListener(event,cancel,{once:true});
       }
-    },confirmation?60000:30000);});
-    return await Promise.race([deadline,request()]);
+      // 동기화 페이지는 진행 중인 스캔이 타이머를 연장하므로 자체 기한을 사용한다.
+      if(finiteRead||confirmation)timer=setTimeout(timeout,confirmation?60000:30000);
+    });
+    return await Promise.race([stopped,request()]);
+  }catch(error){
+    // fetch와 응답 본문 읽기 양쪽에서 취소될 수 있다. 쓰기는 취소만으로 미전송을 확정할 수 없다.
+    if(error.code==='read_cancelled'||error.code==='read_timeout'||error.code==='send_unconfirmed')throw error;
+    const timeout=error.name==='TimeoutError'||error.message==='Gateway response timed out';
+    const unconfirmed=error.code==='bridge_route_write_unconfirmed';
+    const disconnected=error.name==='TypeError'&&(readingBody||confirmation);
+    if(error.name!=='AbortError'&&!timeout&&!unconfirmed&&!disconnected)throw error;
+    if(navigation){
+      const message=timeout?'连接超时':'The request was interrupted. Please try again.';
+      throw Object.assign(Error(t(message),{cause:error}),{code:timeout?'read_timeout':'read_interrupted'});
+    }
+    const message=confirmation?lostSend:'The result is unknown. Check before trying again.';
+    throw Object.assign(Error(t(message),{cause:error}),{code:unconfirmed?error.code:'send_unconfirmed'});
   }finally{
     if(timer!==undefined)clearTimeout(timer);
     // 본문과 오프라인 대체 조회가 끝날 때까지 취소를 전달한다.
-    if(navigation){upstream?.removeEventListener('abort',cancel);for(const event of ['beforeunload','pagehide'])window.removeEventListener(event,cancel);}
+    if(navigation){upstream?.removeEventListener('abort',cancel);for(const event of cancelEvents)window.removeEventListener(event,cancel);}
   }
 }
 const workbench=window.BridgeWorkbench=new Workbench({chat:$('chat'),request:api,csrf:()=>csrf,notify:toast,onUnauthorized:authLost,openChat,composer:$('message'),onReference:()=>window.BridgePresentation?.openChat()});
@@ -721,6 +742,7 @@ async function loadList(reset=false){
   listComplete=false;listReadFinished=false;renderList();listLoading++;if($('sessions-more'))$('sessions-more').disabled=true;
   const groups=new Map();for(const row of listRows)(groups.get(row.host)||groups.set(row.host,[]).get(row.host)).push(row);
   const sources=new Set(availableSources),freshSources=new Map(),errors=[];
+  let cancelled=false;
   const publish=()=>{
     if(generation!==listGeneration)return [];
     const merged=[...groups.values()].flat().sort((a,b)=>(mode==='recent'?Number(pinRow(b).bridgePinned)-Number(pinRow(a).bridgePinned):0)||(b.recency-a.recency)||b.id.localeCompare(a.id)||b.host.localeCompare(a.host));
@@ -749,14 +771,18 @@ async function loadList(reset=false){
         for(const item of result.availableSources||[])sources.add(item);
       }
       publish();return result;
-    }catch(error){if(generation===listGeneration){errors.push({host,label:host,error:error.message});publish();}return null;}
+    }catch(error){
+      if(error.code==='read_cancelled')cancelled=true;
+      else if(generation===listGeneration){errors.push({host,label:host,error:error.message});publish();}
+      return null;
+    }
   };
   try{
     const entry=selectedCodexEntry,local=await read(entry||'local');
-    if(generation!==listGeneration)return;
+    if(generation!==listGeneration||cancelled)return false;
     if(!entry)await Promise.all(listHostIds.map(read));
-    if(generation!==listGeneration)return;
-    const merged=publish();listReadFinished=true;listComplete=errors.length===0;
+    if(generation!==listGeneration)return false;
+    const merged=publish();listReadFinished=!cancelled;listComplete=!cancelled&&errors.length===0;
     if(listComplete){
       availableSources=[...new Set([...freshSources.values()].flat())].sort();
       listRows=merged.slice(0,targetCount);
@@ -766,7 +792,9 @@ async function loadList(reset=false){
       }));
       saveListSnapshot(filter);clientNavigation.acknowledgeList('codex',{...local,unavailableHosts:[],complete:true});listSync.acknowledgeSuccess();
     }
-    renderHostErrors(errors);renderList();refreshActivity();if(!errors.length)window.BridgeFeatures?.prefetchChat();
+    if(!cancelled||errors.length)renderHostErrors(errors);
+    renderList();if(cancelled)return false;
+    refreshActivity();if(!errors.length)window.BridgeFeatures?.prefetchChat();
     return listComplete;
   }finally{listLoading--;if($('sessions-more'))$('sessions-more').disabled=false;}
 }
@@ -828,6 +856,16 @@ $('session-diagnostics-copy').onclick=()=>window.BridgeClipboard.copyWithFeedbac
 $('session-diagnostics-export').onclick=event=>{if(BridgeHost.isNativeApp()&&window.BridgeMobileCapabilities?.diagnosticsExport!==true){event.preventDefault();return;}event.currentTarget.href=window.BridgeRelayURL?.(diagnosticsPath)||diagnosticsPath;};
 $('archived').onchange=()=>loadList(true).catch(e=>toast(e.message));
 const listSync=window.BridgeListSync=new ListSync({root:$('sessions'),status:$('list-sync'),refresh:()=>loadList(true),visible:()=>!$('app').hidden&&$('sidebar').getBoundingClientRect().width>0,ready:()=>!listLoading&&document.activeElement!==$('search')});
+// 복귀 시 이전 조회가 아직 정리 중이더라도 현재 목록을 다시 읽는다.
+function resumeInterruptedList(event){
+  if(event.type==='pageshow'&&!event.persisted)return;
+  if(event.type==='visibilitychange'&&listLoading)return;
+  if(!listReadFinished&&!document.hidden&&listSync.visible()&&isCodexClient(clientNavigation.provider))
+    loadList(true).catch(error=>toast(error.message));
+}
+window.addEventListener('pageshow',resumeInterruptedList);
+window.addEventListener('bridge-channel-changed',resumeInterruptedList);
+document.addEventListener('visibilitychange',resumeInterruptedList);
 function renderCodexProgress(view=state){if(!view)return;renderChatProgress($('working'),{agentName:'Codex',active:view.status==='active',waiting:!!view.requests.length,connected:!!view.connected,reasoningSummary:view.reasoningSummary,reasoningScope:JSON.stringify([currentHost,view.id,view.reasoningTurnId])});if(!view.connected&&view.status!=='active')$('working').hidden=true;}
 document.addEventListener('bridge-appearance-change',()=>renderCodexProgress());
 document.addEventListener('bridge-language',()=>renderCodexProgress());
@@ -1293,14 +1331,26 @@ async function openChat(id,host="local",sideWorkspace=null){
   chatTimeline?.cancelWatch?.();
   let route, routeAccess;
   const known=listRows.find(row=>row.id===id&&row.host===host);
+  const openingIdentity=listIdentity;
+  let retried=false;
+  // 채널 교체와 겹친 열기 동작은 같은 채팅의 메타데이터만 한 번 더 읽는다.
+  const readOpening=async url=>{
+    try{return await api(url);}
+    catch(error){
+      if(!error.channelChanged||retried||document.hidden||openGeneration!==chatOpenGeneration||
+         clientNavigation.provider!==routeProvider||openingIdentity!==listIdentity)throw error;
+      retried=true;
+      return api(url);
+    }
+  };
   try{
     route=known&&!known.attachedParentId&&!sideWorkspace?{rootId:id,cwd:known.cwd}:await workbench.resolveChat(id,host,async target=>{
       let meta;
       if(window.BridgeChatSyncCache?.supported()){
-        try{meta=(await api(sessionUrl(target,'sync',host)+'&mode=recent&indexOnly=1')).meta;}
+        try{meta=(await readOpening(sessionUrl(target,'sync',host)+'&mode=recent&indexOnly=1')).meta;}
         catch(error){if(![404,405,501].includes(error.status))throw error;}
       }
-      if(!meta)meta=(await api(sessionUrl(target,'timeline',host)+'&limit=1')).meta;
+      if(!meta)meta=(await readOpening(sessionUrl(target,'timeline',host)+'&limit=1')).meta;
       if(target===id)routeAccess=meta.access;
       return meta;
     });
@@ -1308,8 +1358,15 @@ async function openChat(id,host="local",sideWorkspace=null){
     if(sideWorkspace===workbench.current&&sideWorkspace?.host===host&&route.rootId===id&&sideWorkspace.files.some(tab=>tab.chatId===id))
       route={...route,rootId:sideWorkspace.id,cwd:sideWorkspace.cwd};
   }
-  catch(error) {if(openGeneration===chatOpenGeneration){if(chatTimeline)chatTimeline.openGeneration=openGeneration;toast(t(error.message));}return;}
-  if(openGeneration!==chatOpenGeneration||clientNavigation.provider!==routeProvider)return;
+  catch(error){
+    if(openGeneration===chatOpenGeneration&&clientNavigation.provider===routeProvider&&openingIdentity===listIdentity){
+      if(chatTimeline)chatTimeline.openGeneration=openGeneration;
+      if(error.code!=='read_cancelled')toast(t(error.message));
+      else if(error.channelChanged)toast(t('The request was interrupted. Please try again.'));
+    }
+    return;
+  }
+  if(openGeneration!==chatOpenGeneration||clientNavigation.provider!==routeProvider||openingIdentity!==listIdentity)return;
   $('notice').hidden=true;$('notice-text').textContent='';$('reconnect-manager').hidden=true;
   messageActions.dialog.close();workbench.open(id,host,route);saveDraft();chatTimeline?.dispose();codexQuotes?.reset();currentId=id;currentHost=host;refreshEntryAccounts();codexDraftScope=null;codexDraftTouched=false;state=null;catalogStarted=false;workbench.current.access=sessionAccess(listRows.find(row=>row.id===id&&row.host===host)?.access);contextUsageControl.update(null);workModes.open(chatKey(id,host));attachments.open(chatKey(id,host));modelCatalogGeneration++;catalogData={models:null,skills:null};catalogResults={models:null,skills:null};catalogTasks={models:null,skills:null};skillIndex=new Map();skillTotal=0;skillPages=[];skillQuery={q:'',offset:0,limit:200};invalidSkills=new Set();skillRequest++;modelRequest++;modelTarget=null;fastModeControl.reset();$('model-dialog').close();notificationState={available:false,watching:false,notifyOnCompletion:false};notificationRequest++;$('notify-dialog').close();try{selectedSkills=new Set(JSON.parse(!draftGateway?sessionStorage.getItem('skills:'+chatKey(id,host))||'[]':'[]'));}catch{selectedSkills=new Set();}renderSkillPills();approvalStamp='';submittedRequestIds.clear();$('messages').replaceChildren();$('approvals').replaceChildren();$('queued').replaceChildren();$('message').value=!draftGateway?sessionStorage.getItem('draft:'+chatKey(id,host))||'':'';$('send-error').textContent='';renderChatTitle();$('status').textContent=t('连接中');$('welcome').hidden=true;$('chat').hidden=false;$('app').classList.add('chat-open');$('send').disabled=true;if(!browserNavigation.sync({provider:'codex',id,host}))history.replaceState(null,'','#'+id+'~'+encodeURIComponent(host));document.querySelectorAll('.session').forEach(n=>n.classList.toggle('selected',n.dataset.id===id&&n.dataset.host===host));const opening=workbench.current;
 const pending=chatOpenPending={id,host,generation:openGeneration};

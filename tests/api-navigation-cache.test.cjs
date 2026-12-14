@@ -10,8 +10,43 @@ function fixture(){
   setTimeout(fn,ms){timers.set(++nextTimer,{fn,ms});return nextTimer;},clearTimeout(id){timers.delete(id);},
   fetch:(_url,options)=>{state.calls++;state.signal=options.signal;state.body=options.body;return new Promise((ok,no)=>{resolve=ok;reject=no;});}});
  vm.runInContext(apiSource+'\nwindow.fixtureApi=api;',context);
- return {window,state,timers,api:window.fixtureApi,headers(response){resolve(response);},fail(){reject(new TypeError('navigation cancelled'));}};
+ return {window,state,timers,api:window.fixtureApi,headers(response){resolve(response);},fail(error=new TypeError('navigation cancelled')){reject(error);}};
 }
+for(const event of ['beforeunload','pagehide','bridge-channel-changed'])test(event+' marks only cancelled reads as silent',async()=>{
+ const f=fixture(),pending=f.api('/api/sessions?scope=host');
+ f.window.dispatchEvent(new Event(event));
+ f.fail(new DOMException('signal is aborted without reason','AbortError'));
+ await assert.rejects(pending,{name:'AbortError',code:'read_cancelled'});
+ assert.equal(f.state.invalidations,0);assert.equal(f.state.calls,1);
+});
+test('an unexpected read abort and a gateway timeout remain visible and distinct',async()=>{
+ for(const [error,code] of [[new DOMException('signal is aborted without reason','AbortError'),'read_interrupted'],
+                            [new DOMException('deadline','TimeoutError'),'read_timeout'],
+                            [new TypeError('Gateway response timed out'),'read_timeout']]){
+  const f=fixture(),pending=f.api('/api/sessions?scope=host');
+  f.fail(error);
+  await assert.rejects(pending,{code});
+  assert.equal(f.state.calls,1);
+ }
+});
+test('a cancelled response body after a send is unconfirmed, never silently dismissed or retried',async()=>{
+ for(const code of ['send_unconfirmed','bridge_route_write_unconfirmed']){
+  const f=fixture(),pending=f.api('/api/sessions/fixture/send',{id:'original'},undefined,undefined,false,{confirmSend:true});
+  f.window.dispatchEvent(new Event('bridge-channel-changed'));
+  assert.equal(f.state.signal.aborted,false);
+  const error=code==='send_unconfirmed'?new DOMException('signal is aborted without reason','AbortError'):
+   Object.assign(Error('Gateway did not confirm the request'),{code,name:'AbortError'});
+  f.headers({ok:true,status:200,json:async()=>{throw error;}});
+  await assert.rejects(pending,{code,message:'消息可能已送达，请检查聊天记录。再次点击不会重复提交。'});
+  assert.equal(f.state.calls,1);assert.equal(f.timers.size,0);
+ }
+});
+test('a network cut before send headers preserves uncertainty instead of offering a fresh send',async()=>{
+ const f=fixture(),pending=f.api('/api/sessions/fixture/send',{id:'original'},undefined,undefined,false,{confirmSend:true});
+ f.fail(new TypeError('Failed to fetch'));
+ await assert.rejects(pending,{code:'send_unconfirmed',message:'消息可能已送达，请检查聊天记录。再次点击不会重复提交。'});
+ assert.equal(f.state.calls,1);assert.equal(f.timers.size,0);
+});
 for(const [path,body] of [['/api/sessions?scope=host'],['/api/account'],['/api/activity',{hosts:{local:['fixture']}}],
   ['/api/sessions/fixture/browser',{op:'frame'}],['/api/sessions/fixture/changes']])test(path+' has a finite read deadline',async()=>{
  const f=fixture(),pending=f.api(path,body);
@@ -73,6 +108,31 @@ for(const cancel of ['caller','pagehide'])test(cancel+' stops a read while its r
  assert.equal(f.state.signal.aborted,true);assert.equal(f.state.invalidations,0);assert.equal(f.state.calls,1);
 });
 
+test('mobile route replacement discards a late archive response even if it ignores cancellation',async()=>{
+ const f=fixture();let finish,started;
+ const waiting=new Promise(resolve=>started=resolve);
+ f.window.BridgeHotOffline={fallback:()=>new Promise(resolve=>{finish=resolve;started();})};
+ const pending=f.api('/api/sessions?scope=host');f.headers({status:502});
+ await waiting;f.window.dispatchEvent(new Event('bridge-channel-changed'));
+ await assert.rejects(pending,{name:'AbortError',code:'read_cancelled',channelChanged:true});
+ assert.equal(f.timers.size,0);finish({sessions:['old']});await new Promise(setImmediate);
+ assert.equal(f.state.calls,1);
+});
+test('caller deadline is not treated as navigation and an already aborted read never starts',async()=>{
+ const f=fixture(),controller=new AbortController();controller.abort(new DOMException('deadline','TimeoutError'));
+ await assert.rejects(f.api('/api/sessions',undefined,controller.signal),{code:'read_timeout'});
+ assert.equal(f.state.calls,0);assert.equal(f.timers.size,0);
+});
+test('broken response streams are separated from JSON errors and keep write outcomes uncertain',async()=>{
+ for(const [body,code] of [[undefined,'read_interrupted'],[{text:'fixture'},'send_unconfirmed']]){
+  const f=fixture(),pending=f.api('/api/sessions/fixture/send',body,undefined,undefined,false,{confirmSend:!!body});
+  f.headers({status:200,ok:true,json:async()=>{throw new TypeError('terminated');}});
+  await assert.rejects(pending,{code});assert.equal(f.state.calls,1);
+ }
+ const f=fixture(),pending=f.api('/api/sessions');
+ f.headers({status:200,ok:true,json:async()=>{throw new SyntaxError('invalid json');}});
+ await assert.rejects(pending,{name:'SyntaxError',status:200});
+});
 test('a completed read detaches navigation and caller cancellation',async()=>{
  const f=fixture(),upstream=new AbortController(),pending=f.api('/api/sessions/fixture/sync',undefined,upstream.signal);
  f.headers({ok:true,status:200,json:async()=>({rows:[]})});

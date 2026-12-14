@@ -743,7 +743,7 @@ class ChatTimelineSync {
   latest(){
     if(this.needsRefill){
       this.needsRefill=false;
-      this.start('manual').catch(error=>{if(this.active()){this.needsRefill=true;this.host.syncNotice?.();this.host.status(error.message);}});
+      this.start('manual').catch(error=>{if(this.active()){this.needsRefill=true;this.host.syncNotice?.();if(error.code!=='read_cancelled')this.host.status(error.message);}});
     }
     if(this.deferred){
       const page=this.deferred;

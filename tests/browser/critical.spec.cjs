@@ -50,6 +50,53 @@ async function ready(page, scenario = 'success') {
   });
 }
 
+test('interrupted session list distinguishes navigation, mobile handoff, lost reads and timeouts',async({page})=>{
+  await ready(page,'session-menu');
+  await page.waitForFunction(()=>!listLoading&&listReadFinished);
+  await page.evaluate(()=>{
+    BridgeI18n.setLanguage('ko');
+    const original=window.fetch;
+    const probe=window.listProbe={next:'',reads:0};
+    window.fetch=async(input,options)=>{
+      const url=new URL(input,location.href);
+      if(url.pathname!=='/api/sessions'||url.searchParams.get('scope')!=='host')return original(input,options);
+      const mode=probe.next;probe.next='';probe.reads++;
+      if(mode==='wait')return new Promise((resolve,reject)=>{
+        options.signal.addEventListener('abort',()=>reject(options.signal.reason),{once:true});
+      });
+      if(mode==='lost'){
+        const controller=new AbortController();controller.abort();
+        return original(input,{...options,signal:controller.signal});
+      }
+      if(mode==='timeout')throw new TypeError('Gateway response timed out');
+      return original(input,options);
+    };
+  });
+  const errors=page.locator('#host-errors');
+  await page.evaluate(async()=>{
+    listProbe.next='wait';const pending=loadList(true);
+    window.dispatchEvent(new PageTransitionEvent('pagehide',{persisted:true}));
+    await pending;
+  });
+  await expect(errors).toBeHidden();
+  expect(await page.evaluate(()=>[listComplete,listLoading])).toEqual([false,0]);
+  await page.evaluate(()=>window.dispatchEvent(new PageTransitionEvent('pageshow',{persisted:true})));
+  await page.waitForFunction(()=>listComplete&&!listLoading);
+  await page.evaluate(()=>{
+    listProbe.next='wait';void loadList(true);
+    window.dispatchEvent(new Event('bridge-channel-changed'));
+  });
+  await page.waitForFunction(()=>listComplete&&!listLoading);
+  await expect(errors).toBeHidden();
+  for(const [mode,message] of [['lost','요청이 중단되었습니다. 다시 시도해 주세요.'],['timeout','연결 시간이 초과되었습니다.']]){
+    await page.evaluate(async mode=>{listProbe.next=mode;await loadList(true);},mode);
+    await expect(errors).toContainText(message);
+    await expect(errors).not.toContainText('signal is aborted');
+    await errors.getByRole('button',{name:'다시 시도'}).click();
+    await expect(errors).toBeHidden();
+  }
+});
+
 test('expanded Codex image details render their previews without replacing newer images',async({page})=>{
   await ready(page,'session-menu');
   const png=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a8XcAAAAASUVORK5CYII=','base64');

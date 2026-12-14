@@ -1,6 +1,17 @@
 'use strict';
 const test=require('node:test'),assert=require('node:assert/strict');
 const i18n=require('../web/shared/i18n.js'),desktop=require('../desktop/shared/i18n.js');
+test('browser interruption and timeout messages use UI language without rewriting unrelated text',()=>{
+ for(const input of ['signal is aborted without reason','AbortError: signal is aborted without reason','The operation was aborted.','Channel changed']){
+  assert.equal(i18n.translateTo(input,'ko'),'요청이 중단되었습니다. 다시 시도해 주세요.');
+  assert.equal(i18n.translateTo(input,'en'),'The request was interrupted. Please try again.');
+  assert.equal(i18n.translateTo(input,'zh'),'请求已中断，请重试。');
+ }
+ for(const input of ['Chat sync read timed out','Gateway response timed out','Startup read timed out'])
+  assert.equal(i18n.translateTo(input,'ko'),'연결 시간이 초과되었습니다.');
+ const raw='Example: signal is aborted without reason';
+ assert.equal(i18n.translateTo(raw,'ko'),raw);
+});
 test('English operation failures and dynamic channel feedback are translated',()=>{
  i18n.setLanguage('en');
  for(const source of ['먼저 연결 설정을 저장하세요.','계정이 더 이상 존재하지 않습니다. 목록을 새로 고칩니다.','계정 ID가 변경되었습니다.','데스크톱 앱의 Codex 런타임을 찾을 수 없습니다.','저장된 계정에 다시 로그인하세요.','PushPlus 테스트가 실패했습니다. 서비스 주소, 인증, 네트워크를 확인하세요.','일부 채널에서 전송하지 못했습니다.：ntfy, pushplus；다른 채널에서 수신 여부를 휴대폰에서 확인해주세요.。']){

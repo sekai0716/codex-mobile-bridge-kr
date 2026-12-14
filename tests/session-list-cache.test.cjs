@@ -3,7 +3,8 @@ const test=require('node:test'),assert=require('node:assert/strict'),fs=require(
 const source=fs.readFileSync(require.resolve('../web/shell/app.js'),'utf8');
 const functions=source.slice(source.indexOf('function listSnapshotKey('),source.indexOf("$('list-mode').value="))+
   source.slice(source.indexOf('function renderHostErrors('),source.indexOf('function clearListSnapshot('))+
-  source.slice(source.indexOf('async function loadList('),source.indexOf('function loadMoreSessions('));
+  source.slice(source.indexOf('async function loadList('),source.indexOf('function loadMoreSessions('))+
+  source.slice(source.indexOf('function resumeInterruptedList('),source.indexOf("window.addEventListener('pageshow',resumeInterruptedList"));
 const tick=()=>new Promise(setImmediate);
 const row=(id,host='local')=>({id,host,title:id,recency:10});
 const reply=(sessions,remoteHosts=[])=>({sessions,remoteHosts,availableSources:['desktop'],complete:true});
@@ -27,6 +28,48 @@ function fixture(read,cache=storage()){
   return {context,cache,refresh,saved,nodes};
 }
 
+test('cancelled local reads keep the snapshot, do not start remote reads, and never report success or failure',async()=>{
+  const hosts=[];
+  let cancel=false;
+  const ui=fixture(async host=>{
+    hosts.push(host);
+    if(cancel)throw Object.assign(Error('signal is aborted without reason'),{name:'AbortError',code:'read_cancelled'});
+    return host==='local'?reply([row('local')],['remote']):reply([row('other','remote')]);
+  });
+  await ui.refresh();const saved=ui.saved();cancel=true;
+  assert.equal(await ui.context.loadList(true),false);
+  assert.deepEqual(hosts,['local','remote','local']);assert.deepEqual(ui.saved(),saved);
+  assert.equal(ui.context.listComplete,false);assert.equal(ui.context.acknowledged,1);
+  assert.equal(ui.nodes['host-errors'].children.length,0);assert.equal(ui.context.listLoading,0);
+  cancel=false;assert.equal(await ui.context.loadList(true),true);assert.equal(ui.context.acknowledged,2);
+});
+for(const type of ['pageshow','visibilitychange'])test(type+' after only a remote host was cancelled refreshes the partial snapshot',async()=>{
+  let cancel=true;
+  const ui=fixture(async host=>{
+    if(host==='local')return reply([row('local')],['remote']);
+    if(cancel)throw Object.assign(Error('cancelled'),{name:'AbortError',code:'read_cancelled'});
+    return reply([row('other','remote')]);
+  });
+  assert.equal(await ui.context.loadList(true),false);
+  assert.equal(ui.context.listLoading,0);assert.equal(ui.context.listReadFinished,false);
+  assert.equal(ui.nodes['host-errors'].children.length,0);
+  cancel=false;
+  ui.context.document={hidden:false};ui.context.isCodexClient=()=>true;ui.context.listSync.visible=()=>true;
+  ui.context.resumeInterruptedList({type,persisted:true});
+  await tick();
+  assert.equal(ui.context.listComplete,true);assert.equal(ui.context.acknowledged,1);
+  assert.deepEqual(Array.from(ui.context.listRows,value=>value.id).sort(),['local','other']);
+});
+test('one cancelled remote read cannot mask a second host failure or acknowledge a partial list',async()=>{
+  const ui=fixture(async host=>{
+    if(host==='local')return reply([row('local')],['a','b']);
+    if(host==='a')throw Object.assign(Error('cancelled'),{name:'AbortError',code:'read_cancelled'});
+    throw Object.assign(Error('connection interrupted'),{name:'AbortError',code:'read_interrupted'});
+  });
+  assert.equal(await ui.context.loadList(true),false);
+  assert.equal(ui.context.acknowledged,0);
+  assert.deepEqual(Array.from(ui.context.errors,error=>error.host),['b']);
+});
 test('a successful local page is cached before a slow remote host finishes',async()=>{
   let finish;
   const ui=fixture(host=>host==='local'?Promise.resolve(reply([row('local-chat')],['remote'])):new Promise(resolve=>finish=resolve));
@@ -57,7 +100,7 @@ test('a late host result cannot replace a different list generation cache',async
   let finish;
   const ui=fixture(()=>new Promise(resolve=>finish=resolve));
   const pending=ui.refresh();await tick();ui.context.listGeneration++;
-  finish(reply([row('stale')]));await pending;assert.equal(ui.saved(),null);
+  finish(reply([row('stale')]));assert.equal(await pending,false);assert.equal(ui.saved(),null);
 });
 
 test('repeated host failures stay inline without rejecting navigation or claiming a full refresh',async()=>{

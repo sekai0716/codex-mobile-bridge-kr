@@ -29,8 +29,27 @@ function routeController(overrides={}){
  const source=fs.readFileSync('web/shell/app.js','utf8'),start=source.indexOf('async function openChat('),end=source.indexOf('  messageActions.dialog.close();workbench.open',start);
  assert.ok(start>=0&&end>start,'Exercise the real chat route selection');
  const c=vm.createContext({clientNavigation:{provider:'codex'},sharedSessionMenu:null,messageActions:{pending:false},chatOpenGeneration:0,chatOpenPending:null,currentId:'parent',currentHost:'local',chatTimeline:{abort:{signal:{aborted:false}}},workbench:{current:{id:'parent',chatId:'parent'},select(){}},listRows:[],api:async()=>({meta:{}}),sessionUrl:id=>id,toast(){},t:x=>x,$:()=>({classList:{add(){}}}),window:{BridgePresentation:{openChat(){}}},browserNavigation:{sync(){}},reportVisibleChat(){},renderChatTitle(){},refreshComposerSendControl(){},...overrides});
+ c.listIdentity='fixture';c.document={hidden:false};
  vm.runInContext(source.slice(start,end)+'return route;}',c);return c;
 }
+test('a route switch only retries metadata for the same active chat and identity',async()=>{
+ for(const mode of ['same','account','newer','twice']){
+  const reads=[],toasts=[];
+  const c=routeController({workbench:{resolveChat:async(id,host,read)=>read(id)},toast:text=>toasts.push(text),
+    api:async(...args)=>{
+      reads.push(args);
+      if(mode==='account')c.listIdentity='other';
+      if(mode==='newer')c.chatOpenGeneration++;
+      if(reads.length===1||mode==='twice')throw Object.assign(Error('cancel'),{channelChanged:true,code:'read_cancelled'});
+      return {meta:{rootId:'parent'}};
+    }});
+  const result=await c.openChat('child','local');
+  assert.equal(result?.rootId,mode==='same'?'parent':undefined);
+  assert.equal(reads.length,['same','twice'].includes(mode)?2:1);
+  assert.ok(reads.every(args=>args.length===1&&args[0]==='child&limit=1'));
+  assert.equal(toasts.length,mode==='twice'?1:0);
+ }
+});
 test('selecting the current parent cancels a pending child notification route',async()=>{
  let release;const pending=new Promise(resolve=>release=resolve),{wb}=fixture();
  const c=routeController({workbench:{...wb,current:{id:'parent',chatId:'parent'},select(){},resolveChat:()=>pending}});

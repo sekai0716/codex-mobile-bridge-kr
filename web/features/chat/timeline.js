@@ -432,7 +432,7 @@ class ChatTimeline {
   async start(){
     if(this.sync){
       const sync=this.sync;this.historyStatus();
-      try{await sync.start();}catch(error){if(sync.unavailable(error))return this.syncUnavailable();this.status(error.message);}
+      try{await sync.start();}catch(error){if(sync.unavailable(error))return this.syncUnavailable();if(error.code!=='read_cancelled')this.status(error.message);}
       if(!this.abort.signal.aborted&&this.sync===sync&&!this.syncTarget.offline)this.syncUpdates();
       return;
     }
@@ -451,7 +451,7 @@ class ChatTimeline {
       if(this.abort.signal.aborted)return;
       this.apply(page,true);this.confirmSubmissionSnapshot(page.meta,revision);this.updates();
       if(this.hasMore&&page.rows.length&&page.rows.every(row=>chatActivityKind(row)))this.loadOlder(100);
-    }catch(e){if(this.abort.signal.aborted)return;this.older.disabled=false;this.older.textContent=timelineText('读取失败，点击重试');this.status(e.message);this.startRetry=setTimeout(()=>this.start(),3000);}
+    }catch(e){if(this.abort.signal.aborted)return;this.older.disabled=false;this.older.textContent=timelineText('读取失败，点击重试');if(e.code!=='read_cancelled')this.status(e.message);this.startRetry=setTimeout(()=>this.start(),3000);}
     finally{this.starting=false;}
   }
   historyStatus(){this.older.hidden=!this.hasMore&&!(this.sync&&this.sequence<0);this.older.disabled=this.busy;this.older.textContent=this.sync&&this.sequence<0?timelineText('正在读取最近内容…'):this.busy?timelineText('正在读取更早内容…'):this.retryCount?timelineText('历史加载失败，点击重试'):timelineText('查看更早内容');}

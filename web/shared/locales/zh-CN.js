@@ -1785,6 +1785,8 @@ const messages={
   "正在连接，请稍候…": "正在连接，请稍候…",
   "正在等待客户端连接，完成后会自动显示聊天。": "正在等待客户端连接，完成后会自动显示聊天。",
   "连接超时": "连接超时",
+  "The request was interrupted. Please try again.": "请求已中断，请重试。",
+  "The result is unknown. Check before trying again.": "无法确认处理结果，请先确认是否已完成再重试。",
   "重试连接": "重试连接",
   "需要完成首次设置": "需要完成首次设置",
   "需要恢复连接": "需要恢复连接",
