@@ -72,17 +72,20 @@ class NativeGoalStateTests(unittest.TestCase):
         for runtime in ('desktop', 'cli'):
             with self.subTest(runtime=runtime):
                 calls = []
-                bridge = SimpleNamespace(
-                    uploads=SimpleNamespace(resolve=lambda *_: files),
-                    _call=lambda _session, method, params, timeout: calls.append((method, params)) or {},
-                    submit_lock=threading.RLock(), submissions={}, _save_ledger=lambda: None)
+                bridge = object.__new__(support.Bridge)
+                bridge.uploads = SimpleNamespace(resolve=lambda *_: files)
+                bridge._call = lambda _session, method, params, timeout: calls.append((method, params)) or {}
+                bridge.submit_lock, bridge.submissions = threading.RLock(), {}
+                bridge._save_ledger = lambda: None
+                notices = []
                 session = SimpleNamespace(id=THREAD, runtime=runtime,
-                                          condition=threading.Condition(), changed=lambda: None)
+                                          condition=threading.Condition(), changed=lambda *, watch: notices.append(watch))
                 identifier = str(uuid.uuid4())
                 key = THREAD + ':' + identifier
                 bridge.submissions[key] = {'status': 'unknown'}
                 entry = {'text': 'Read both', 'attachments': ['file', 'image'], 'mode': 'send'}
-                self.assertEqual(support.Bridge._dispatch(bridge, session, key, entry)['status'], 'accepted')
+                self.assertEqual(bridge._dispatch(session, key, entry)['status'], 'accepted')
+                self.assertEqual(notices, [False])
                 request = calls[0][1]['turnStart']['request']
                 text = request['input'][0]['text']
                 self.assertEqual(text.count('# Files mentioned by the user:'), int(runtime == 'desktop'))

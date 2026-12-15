@@ -154,7 +154,8 @@ test('one confirmed opening replaces the placeholder and hides only its own unkn
       {id:'unrelated',status:'unknown',text:'Other receipt'},
       {id:'queued',status:'queued',text:'Other queued'},
     ]};
-    f.confirmed={...opening,key:'confirmed-input',version:'confirmed',requestId:'matched',openingSource:'confirmed'};
+    f.confirmed={...opening,key:'confirmed-input',version:'confirmed',requestId:'matched',openingSource:'confirmed',
+      turnStartedAt:1700000000000,timestamp:1700000001011};
     f.paint=extra=>{
       const snapshot=f.page(),rows=[...snapshot.rows.slice(0,2),...extra];
       chatTimeline.sync.mergeRecent({...snapshot,rows,index:rows,sourceVersion:'next'});
@@ -168,6 +169,16 @@ test('one confirmed opening replaces the placeholder and hides only its own unkn
   await expect(cards).toHaveCount(2);
   await expect(cards.nth(0)).toContainText('Other receipt');
   await expect(cards.nth(1)).toContainText('Other queued');
+  const counts=await page.evaluate(()=>{
+    const f=sendControlsFixture;
+    const saved={...f.confirmed,key:'legacy-input',requestId:undefined,version:'saved',
+      timestamp:'2023-11-14T22:13:21.007Z',turnStartedAt:'2023-11-14T22:13:20.300Z'};
+    return [saved,saved,f.confirmed].map(row=>{
+      f.paint([row]);
+      return Array.from(document.querySelectorAll('#queued .queue-card')).filter(n=>!n.hidden).length;
+    });
+  });
+  expect(counts).toEqual([2,2,2]);
   await page.evaluate(()=>{
     const f=sendControlsFixture;
     f.paint([f.confirmed,{...f.confirmed,key:'another',turnId:'another',requestId:'distinct',order:4}]);
@@ -1343,6 +1354,82 @@ for(const mode of ['range','older'])test('a delayed '+mode+' response keeps the 
   for(const body of await messages.all())await expect(body).toBeVisible();
 });
 
+for(const mode of ['normal','partial','legacy','steering'])test('every chat paint keeps both turns in native order - '+mode,async({page})=>{
+  await prepare(page,[],true);
+  await page.waitForFunction(()=>sendControlsFixture.watching&&chatTimeline.sync.watch);
+  const frames=await page.evaluate(async mode=>{
+    const host=chatTimeline,sync=host.sync,fixture=sendControlsFixture,frames=[];
+    const first={key:'first',turnId:'a',role:'user',kind:'userMessage',originalQuestion:true,
+      openingSource:'confirmed',requestId:'first-request',turnStartedAt:1700000000000,timestamp:1700000001011,text:'확인해 주세요.'};
+    const question={key:'ask',turnId:'a',role:'assistant',kind:'agentMessage',phase:'final_answer',
+      timestamp:1700000010000,text:'어떤 방식으로 확인할까요?'};
+    const answer={...question,key:'answer',timestamp:1700000067000,text:'첫 번째 답변입니다.'};
+    const process={key:'work',turnId:'a',role:'activity',kind:'commandExecution',title:'Work',text:'pwd'};
+    const next={...first,key:'next',turnId:'b',requestId:'next-request',turnStartedAt:1700000100000,timestamp:1700000101011};
+    const final={...answer,key:'final',turnId:'b',timestamp:1700000110000,text:'두 번째 답변입니다.'};
+    const saved=row=>({...row,key:row.key+'-saved',requestId:undefined,
+      timestamp:new Date(row.timestamp-5).toISOString(),turnStartedAt:new Date(row.turnStartedAt+300).toISOString()});
+    const guide={key:'guide',turnId:'a',role:'user',kind:'steeringUserMessage',text:'여기부터 확인해 주세요.',
+      timestamp:'2023-11-14T22:13:27.800Z'};
+    const steering=mode==='steering'?[guide]:[];
+    const native=[first,process,...steering,question,answer,next];
+    // 정상 대화와 중간 응답이 생략된 대화에서 똑같은 화면 순서를 요구한다.
+    const stages=[[first],[first,process,question],
+      mode==='normal'?native:mode==='legacy'?[saved(first),answer,saved(next)]:[first,...steering,answer,next],
+      native,[...native,final]];
+    sync.clearWindow();
+    let stage=0;
+    const render=host.renderSync;
+    function snapshot(){
+      const rows=Array.from(host.container.children).filter(n=>n.getClientRects().length&&getComputedStyle(n).visibility!=='hidden');
+      const bodies=rows.filter(n=>n.querySelector('.message-body'));
+      const bounds=bodies.map(n=>n.getBoundingClientRect());
+      const badges=rows.filter(n=>n.dataset.key==='turn-completion:a');
+      frames.push({stage,text:bodies.map(n=>n.querySelector('.message-body').innerText.trim()),
+        fits:bounds.every((b,i)=>b.width>0&&b.height>0&&b.left>=-1&&b.right<=innerWidth+1&&(!i||b.top>=bounds[i-1].bottom-1)),
+        // 완료 표시는 접힌 작업 묶음 앞에 놓이고, 그 사이에 중간 질문이 있을 수 있다.
+        badges:badges.map(n=>({answer:n.__chatAnswer,beforeAnswer:rows.indexOf(n)<rows.findIndex(el=>el.dataset.key==='answer')}))});
+    }
+    host.renderSync=function(p){
+      render.call(this,p);
+      snapshot();
+      frames.at(-1).order=p.rows.map(row=>row.key.replace(/-saved$/,''));
+    };
+    try{
+      for(const input of stages){
+        const turns=[{id:'a',status:stage<2?'inProgress':'completed',startedAt:first.turnStartedAt,processes:[],
+          ...(stage>=2?{completedAt:answer.timestamp}:{})}];
+        if(stage>=2)turns.push({id:'b',status:stage===4?'completed':'inProgress',startedAt:next.turnStartedAt,processes:[]});
+        const rows=input.map((row,order)=>({...row,order,version:row.key+'-'+stage,
+          turnStatus:turns.find(t=>t.id===row.turnId).status}));
+        await sync.mergeRecent({...fixture.page(),rows,index:rows,turns,sourceVersion:'step-'+stage,
+          meta:{...fixture.meta,status:stage===4?'idle':'active',latestUserTurnId:turns.at(-1).id}});
+        if(stage===2&&mode!=='normal')sync.accept({rows:[],reset:true,deleted:['ask']},{history:true,range:true});
+        await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+        snapshot();
+        stage++;
+      }
+    }finally{host.renderSync=render;}
+    return frames;
+  },mode);
+  const start=['확인해 주세요.','어떤 방식으로 확인할까요?'];
+  const conversation=[...start,'첫 번째 답변입니다.','확인해 주세요.'];
+  if(mode==='steering')conversation.splice(1,0,'여기부터 확인해 주세요.');
+  for(const [stage,expected] of [[start[0]],start,conversation,conversation,[...conversation,'두 번째 답변입니다.']].entries()){
+    const paints=frames.filter(frame=>frame.stage===stage);
+    expect(paints.length).toBeGreaterThanOrEqual(2);
+    for(const paint of paints){
+      expect(paint.text,'stage '+stage).toEqual(expected);
+      expect(paint.fits).toBe(true);
+      if(paint.order){
+        const keys=['first','work',...(mode==='steering'&&stage>=2?['guide']:[]),'ask','answer','next','final'];
+        expect(paint.order).toEqual(stage===0?['first']:stage===1?['first','work','ask']:stage===4?keys:keys.slice(0,-1));
+      }
+      if(stage>=2)expect(paint.badges).toEqual([{answer:'answer',beforeAnswer:true}]);
+    }
+  }
+});
+
 test('received Codex activity is shown while a newer process version is still loading',async({page})=>{
   await prepare(page,[],true);
   await page.evaluate(()=>{
@@ -1380,6 +1467,150 @@ test('received Codex activity is shown while a newer process version is still lo
   await page.waitForFunction(()=>sendControlsFixture.pendingProcessPages.length===2);
   await page.evaluate(()=>sendControlsFixture.pendingProcessPages[1]());
   await expect(page.getByText('Latest progress has arrived',{exact:true})).toBeVisible();
+});
+
+test('slow process retry restarts only the missing page and ignores the original response',async({page})=>{
+  await prepare(page,[],true);
+  await page.waitForFunction(()=>sendControlsFixture.watching&&chatTimeline.sync.watch);
+  await page.evaluate(()=>{
+    const f=sendControlsFixture,prior=window.fetch,turnId='slow-turn';
+    const input={turnId,key:'input',role:'user',kind:'userMessage',text:'Review progress',order:0,version:'i'};
+    const marker={turnId,key:'group',kind:'processPage',role:'activity',order:1,processCursor:'slow-cursor',version:'p'};
+    const progress=(key,order,text)=>({turnId,key,order,text,role:'assistant',kind:'agentMessage',phase:'commentary',version:key});
+    const response=data=>new Response(JSON.stringify(data),{headers:{'Content-Type':'application/json'}});
+    f.processQueries=[];
+    window.fetch=async(url,options={})=>{
+      const q=new URL(url,location.href).searchParams;
+      if(q.get('mode')!=='process'||q.get('key')!==marker.processCursor)return prior(url,options);
+      f.processQueries.push(q.get('before')||q.get('after'));
+      if(!q.has('before'))return response({rows:[progress('current',2,'Current work')],previous:'previous'});
+      if(f.processQueries.length===2){
+        f.slowSignal=options.signal;
+        return new Promise(resolve=>{f.releaseStale=()=>resolve(response({rows:[progress('old',1,'Stale work')]}));});
+      }
+      return new Promise(resolve=>{f.releaseNew=()=>resolve(response({rows:[progress('recovered',1,'Recovered work')]}));});
+    };
+    chatTimeline.sync.clearWindow();
+    const rows=[input,marker];
+    chatTimeline.sync.mergeRecent({...f.page(),meta:{...f.meta,status:'active'},rows,index:rows,
+      turns:[{id:turnId,status:'inProgress',processes:[marker]}],sourceVersion:'slow'});
+  });
+  const retry=page.locator('#messages button.chat-process-page:visible');
+  await expect(page.getByText('Current work',{exact:true})).toBeVisible();
+  await expect(retry).toBeVisible({timeout:10000});
+  await retry.click();
+  await page.waitForFunction(()=>sendControlsFixture.releaseNew&&sendControlsFixture.slowSignal.aborted);
+  await expect(retry).toHaveCount(0,{timeout:2000});
+  await page.evaluate(()=>sendControlsFixture.releaseNew());
+  await expect(page.getByText('Recovered work',{exact:true})).toBeVisible();
+  await page.evaluate(()=>sendControlsFixture.releaseStale());
+  await expect(page.locator('#messages .chat-process-page:visible')).toHaveCount(0);
+  await expect(page.getByText('Stale work',{exact:true})).toHaveCount(0);
+  await expect(page.locator('#messages [data-key]:visible').filter({hasText:/Recovered work|Current work/}))
+    .toHaveText([/Recovered work/,/Current work/]);
+  expect(await page.evaluate(()=>sendControlsFixture.processQueries)).toEqual(['latest','previous','previous']);
+  expect(await page.evaluate(()=>sendControlsFixture.writes.length)).toBe(0);
+});
+
+test('closing a process or cancelling its reads stops pending image retries',async({page})=>{
+  await prepare(page,[],true);
+  await page.waitForFunction(()=>sendControlsFixture.watching&&chatTimeline.sync.watch);
+  const reads=await page.evaluate(async()=>{
+    const f=sendControlsFixture,host=chatTimeline,sync=host.sync,first=f.page().rows[0];
+    const rows=[first,...['fold','cancel'].map((key,i)=>({kind:'imageView',key,turnId:first.turnId,role:'activity',
+      title:key,order:i+1,status:'completed',version:'v1',text:'',truncated:true}))];
+    const counts={fold:0,cancel:0};
+    const original=window.BridgeChatSync.read;
+    window.BridgeChatSync.read=async(target,mode,params,...rest)=>{
+      if(mode!=='body'||!Object.hasOwn(counts,params.key))return original(target,mode,params,...rest);
+      counts[params.key]++;
+      throw Object.assign(Error('temporary'),{status:503});
+    };
+    sync.clearWindow();
+    sync.mergeRecent({...f.page(),rows,index:rows,sourceVersion:'cancel-images',
+      turns:[{id:first.turnId,status:'inProgress',processes:[]}]});
+    for(const key of ['fold','cancel']){
+      const node=document.querySelector('#messages [data-key="'+key+'"]');
+      node.open=true;
+      const pending=node.querySelector('.detail-more').onclick();
+      await new Promise(resolve=>setTimeout(resolve,0));
+      if(key==='fold')node.classList.add('chat-process-collapsed');
+      else sync.cancelReads();
+      await pending;
+    }
+    return counts;
+  });
+  expect(reads).toEqual({fold:1,cancel:1});
+});
+
+test('empty image rows recover their own detail once and never auto-retry denied reads',async({page})=>{
+  await prepare(page,[],true);
+  await page.waitForFunction(()=>sendControlsFixture.watching&&chatTimeline.sync.watch);
+  const png=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a8XcAAAAASUVORK5CYII=','base64');
+  await page.route('**/desktop-images/*',route=>route.fulfill({contentType:'image/png',body:png}));
+  await page.evaluate(async()=>{
+    const sync=chatTimeline.sync,f=sendControlsFixture,cache=window.BridgeChatSyncCache;
+    const first=f.page().rows[0];
+    const rows=[first,...['imageView','imageGeneration','imageView','imageGeneration','imageGeneration','imageGeneration'].map((kind,i)=>({
+      kind,order:i+1,key:'preview-'+i,turnId:first.turnId,role:'activity',version:'v1',
+      status:'completed',title:'Image '+i,text:'',truncated:i!==0,
+    }))];
+    f.detailReads=[0,0,0,0,0,0];
+    f.offsets=[];
+    f.allowed=false;
+    await cache.bind({sessionSync:{version:1,gatewayId:'a'.repeat(32),identity:'b'.repeat(64)},listCacheIdentity:'images'});
+    const scope=sync.target.scope=cache.scope('codex','local',f.meta.id);
+    if(!scope)throw Error('Missing history cache scope');
+    const page={...f.page(),rows,index:rows,sourceVersion:'preview-v1',
+      turns:[{id:first.turnId,status:'inProgress',processes:[]}]};
+    await cache.write(scope,'recent',{},page);
+    const read=sync.target.request;
+    sync.target.request=async(url,...args)=>{
+      const q=new URL(url,location.href).searchParams,key=q.get('key');
+      if(q.get('mode')!=='body'||!key?.startsWith('preview-'))return read(url,...args);
+      const i=Number(key.at(-1)),attempt=++f.detailReads[i];
+      if(i===1&&attempt===1)throw Object.assign(Error('gateway temporarily unavailable'),{status:503});
+      if(i===2&&!f.allowed)throw Object.assign(Error('denied'),{status:403});
+      const detail={key,version:q.get('version'),offset:Number(q.get('offset')),next:null,text:'',files:[],attachments:[]};
+      if(i===5){
+        f.offsets.push(detail.offset);
+        if(attempt===1)return {...detail,text:'x'.repeat(16000),next:16000};
+        if(attempt===2)return {...detail,text:'the end'};
+      }
+      if(i===3&&attempt===1)return detail;
+      if(i===4&&attempt===1)return {...detail,text:'Image description'};
+      return {...detail,attachments:[{type:'localImage',name:'image.png',desktopId:'abcdef'[i].repeat(64)}]};
+    };
+    sync.clearWindow();sync.mergeRecent(page);
+  });
+  const row=i=>page.locator('#messages [data-key="preview-'+i+'"]');
+  expect(await page.evaluate(()=>sendControlsFixture.detailReads)).toEqual([0,0,0,0,0,0]);
+  for(const i of [0,1,2,3,4])await row(i).locator('summary').first().click();
+  for(const i of [0,1])await expect.poll(()=>row(i).evaluate(n=>n.querySelector('img')?.naturalWidth||0)).toBe(1);
+  for(const i of [2,3,4]){
+    await expect(row(i).locator('.detail-more')).toBeVisible();
+    await expect(row(i).locator('.detail-more')).toBeEnabled();
+  }
+  await expect(row(4)).toContainText('Image description');
+  expect(await page.evaluate(()=>sendControlsFixture.detailReads)).toEqual([1,2,1,1,1,0]);
+  await row(5).locator('summary').first().click();
+  const description=row(5).locator('.activity-body'),more=row(5).locator('.detail-more');
+  await expect.poll(()=>description.evaluate(n=>n.textContent.length)).toBe(16000);
+  await more.click();
+  await expect(description).toContainText('the end');
+  await more.click();
+  await expect.poll(()=>row(5).evaluate(n=>n.querySelector('img')?.naturalWidth||0)).toBe(1);
+  expect(await description.textContent()).toBe('x'.repeat(16000)+'the end');
+  expect(await page.evaluate(()=>sendControlsFixture.offsets)).toEqual([0,16000,0]);
+  await page.evaluate(()=>{sendControlsFixture.allowed=true;});
+  for(const i of [2,3,4]){
+    await row(i).locator('.detail-more').click();
+    await expect.poll(()=>row(i).evaluate(n=>n.querySelector('img')?.naturalWidth||0)).toBe(1);
+    await expect(row(i).locator('.detail-more')).toBeHidden();
+  }
+  await expect(row(4)).toContainText('Image description');
+  expect(await page.evaluate(()=>sendControlsFixture.detailReads)).toEqual([1,2,2,2,2,3]);
+  expect(await page.evaluate(()=>sendControlsFixture.writes.length)).toBe(0);
 });
 
 test('a live chat retries an answer when its first render fails',async({page})=>{

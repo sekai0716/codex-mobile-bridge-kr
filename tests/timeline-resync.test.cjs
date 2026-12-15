@@ -55,6 +55,7 @@ function syncProjection({preview,native=false}={}){
   window.top=window;window.prompt=()=>'';
   vm.runInContext(fs.readFileSync('mobile/shared/web/mobile-offline.js','utf8'),context);
  }
+ context.chatMessageDate=vm.runInNewContext(fs.readFileSync('web/features/chat/activity.js','utf8')+'\nchatMessageDate');
  vm.runInContext(fs.readFileSync('web/features/chat/timeline-sync.js','utf8'),context);
  return vm.runInContext('({window,mergeChatSyncRows,carryChatSyncContext,ChatTimelineSync})',context);
 }
@@ -300,6 +301,27 @@ test('transient range failure retries with a stable watch version and stops afte
  sync.dispose();
 });
 
+test('older history retries the same read once and stops on cancellation or denial',async t=>{
+ t.mock.timers.enable({apis:['setTimeout']});
+ for(const [status,cancel,expected] of [[503,false,2],[403,false,1],[503,true,1]]){
+  const {ChatTimelineSync}=syncProjection(),calls=[];
+  const sync=new ChatTimelineSync({target:{},host:{abort:new AbortController(),active:()=>true,renderSync(){}}});
+  sync.read=async(mode,query)=>{
+   calls.push([mode,query.before,query.limit]);
+   if(calls.length===1)throw Object.assign(Error('read'),{status});
+   return {rows:[{key:'older',turnId:'turn',role:'assistant'}],before:'older'};
+  };
+  const outcome=sync.readOlder('anchor',30).then(()=>true,()=>false);
+  await new Promise(setImmediate);
+  if(cancel)sync.cancelHistory();
+  t.mock.timers.tick(1000);await new Promise(setImmediate);
+  assert.equal(await outcome,status!==403);
+  assert.deepEqual(calls,Array(expected).fill(['older','anchor',30]));
+  assert.equal(sync.rows.length,expected-1);
+  sync.dispose();
+ }
+});
+
 test('a stale older cursor is rebased without replacing loaded rows or acknowledging a new recent revision',async()=>{
  const {ChatTimelineSync}=syncProjection(),abort=new AbortController(),calls=[];
  const sync=new ChatTimelineSync({target:{},host:{abort,active:()=>true,following:false,renderSync(){}}});
@@ -324,6 +346,24 @@ test('a stale older cursor is rebased without replacing loaded rows or acknowled
  assert.equal(sync.before,'earliest');assert.equal(sync.version,'displayed');assert.equal(sync.host.following,false);
  assert.deepEqual(Array.from(sync.rows,row=>row.key),['older','retained','latest']);
  assert.deepEqual(calls,Array.from({length:3},()=>[['older','stale'],['recent',undefined],['older','current']]).flat());
+ sync.dispose();
+});
+
+test('discarding the first process page leaves a visible retry instead of an empty disclosure',async()=>{
+ const {ChatTimelineSync}=syncProjection(),frames=[];
+ const sync=new ChatTimelineSync({target:{},host:{abort:new AbortController(),active:()=>true,renderSync:f=>frames.push(f)}});
+ const marker={key:'p',turnId:'a',kind:'processPage',role:'activity',processCursor:'p',version:'p1'};
+ const answer={key:'answer',turnId:'a',role:'assistant',phase:'final_answer',text:'Final answer'};
+ let calls=0;
+ sync.read=async()=>++calls===1?null:{rows:[{key:'work',turnId:'a',role:'activity'}]};
+ sync.mergeRecent({sourceVersion:'one',index:[marker,answer],rows:[marker,answer],turns:[{id:'a',status:'completed',processes:[marker]}]});
+ sync.disclosure('a',true);await new Promise(setImmediate);
+ assert.ok(frames.at(-1).rows.some(row=>row.pageVisible&&row.pageError&&!row.pageLoading));
+ assert.equal(calls,1);
+ sync.processAction('p','later');await new Promise(setImmediate);
+ assert.equal(calls,2);
+ assert.ok(frames.at(-1).rows.some(row=>row.key==='work'));
+ assert.ok(!frames.at(-1).rows.some(row=>row.pageVisible));
  sync.dispose();
 });
 
@@ -474,6 +514,141 @@ test('late history restores missing rows without undoing the latest steering pos
   assert.deepEqual(frames.at(-1),frames.at(-2),'a disjoint range has no insertion anchor');
   sync.dispose();
  });
+});
+
+test('a partial completion never pushes earlier questions or activity past the next turn',()=>{
+ const {ChatTimelineSync}=syncProjection(),frames=[];
+ const sync=new ChatTimelineSync({target:{},host:{abort:new AbortController(),active:()=>true,following:true,
+  renderSync:page=>frames.push(Array.from(page.rows,row=>row.key))}});
+ const first={turnId:'a',key:'first',role:'user',kind:'userMessage',originalQuestion:true};
+ const activity={turnId:'a',key:'activity',role:'activity',kind:'commandExecution'};
+ const question={turnId:'a',key:'question',role:'assistant',kind:'agentMessage',phase:'final_answer',timestamp:1000,text:'Which?'};
+ const answer={...question,key:'answer',timestamp:2000,text:'Done',turnStatus:'completed'};
+ const next={...first,turnId:'b',key:'next'};
+ sync.mergeRecent(liveRecent('ask',[first,activity,question]));
+ sync.mergeRecent(liveRecent('partial',[first,answer,next]));
+ sync.accept({rows:[],reset:true,deleted:['question']},{history:true,range:true});
+ sync.mergeRecent(liveRecent('full',[first,activity,question,answer,next]));
+ const correct=['first','activity','question','answer','next'];
+ assert.deepEqual(frames,[correct.slice(0,3),correct,correct,correct]);
+ // 실제 범위에서 삭제가 확인된 메시지는 이후에도 계속 살려 두지 않는다.
+ sync.mergeRecent(liveRecent('replaced',[first,answer,next]));
+ sync.accept({rows:[first,answer],range:{complete:true},deleted:['question']},{history:true,range:true});
+ assert.deepEqual(frames.at(-1),['first','activity','answer','next']);
+ sync.dispose();
+});
+
+test('a late partial question stays before the final even across a cursor reset',()=>{
+ for(const [early,late] of [[1000,2000],['1970-01-01T00:00:01Z',2000],[1000,'1970-01-01T01:00:02+01:00']]){
+  const {ChatTimelineSync}=syncProjection();
+  const sync=new ChatTimelineSync({target:{},host:{abort:new AbortController(),active:()=>true,following:true,renderSync(){}}});
+  const input={turnId:'a',key:'input',role:'user'},next={turnId:'b',key:'next',role:'user'};
+  const question={turnId:'a',key:'ask',role:'assistant',kind:'agentMessage',phase:'final_answer',timestamp:early};
+  const answer={...question,key:'final',timestamp:late,turnStatus:'completed'};
+  const work={turnId:'a',key:'activity',role:'activity',kind:'processPage'};
+  const complete=[input,answer,next],partial=[input,work,question];
+  sync.mergeRecent(liveRecent('complete',complete));
+  sync.mergeRecent(liveRecent('partial',partial));
+  assert.deepEqual(Array.from(sync.rows,r=>r.key),['input','activity','ask','final','next']);
+  sync.mergeRecent(liveRecent('complete-again',complete));
+  sync.accept({rows:[],reset:true,deleted:['ask']},{history:true,range:true});
+  assert.deepEqual(Array.from(sync.rows,r=>r.key),['input','activity','ask','final','next']);
+  sync.dispose();
+ }
+});
+
+test('partial windows interleave messages without detaching untimed process rows',()=>{
+ const {ChatTimelineSync}=syncProjection();
+ const input={turnId:'a',key:'input',role:'user'},next={turnId:'b',key:'next',role:'user'};
+ const ask={turnId:'a',key:'ask',role:'assistant',kind:'agentMessage',phase:'final_answer',timestamp:10000};
+ const final={...ask,key:'final',timestamp:67000,turnStatus:'completed'};
+ const guide={turnId:'a',key:'guide',role:'user',kind:'steeringUserMessage',timestamp:'1970-01-01T00:00:07.800Z'};
+ const p1={turnId:'a',key:'p1',role:'activity',kind:'processPage'},p2={...p1,key:'p2'};
+ for(const [left,right,expected] of [
+  [[input,guide,ask,final,next],[input,guide,p1],[input,guide,p1,ask,final,next]],
+  [[input,guide,ask],[input,guide,p1,final],[input,guide,p1,ask,final]],
+  [[input,p1,ask],[input,guide,final,next],[input,p1,guide,ask,final,next]],
+  [[input,final,next],[input,p1,ask,p2],[input,p1,ask,p2,final,next]],
+  [[input,ask],[input,guide,final,next],[input,guide,ask,final,next]],
+  [[input,guide,p1,final,next],[input,ask,p2],[input,guide,p1,ask,p2,final,next]],
+ ]){
+  for(const [a,b] of [[left,right],[right,left]]){
+   const frames=[];
+   const sync=new ChatTimelineSync({target:{},host:{abort:new AbortController(),active:()=>true,following:true,
+    renderSync:page=>frames.push(Array.from(page.rows,r=>r.key))}});
+   for(const [i,rows] of [a,b,a,b,expected].entries()){
+    const processes=rows.filter(row=>row.kind==='processPage').map(row=>({...row,processCursor:'c-'+row.key}));
+    sync.mergeRecent({...liveRecent('step-'+i,rows),turns:[{id:'a',status:'completed',processes}]});
+    assert.deepEqual(Array.from(sync.rows,row=>row.key),(i?expected:a).map(row=>row.key));
+   }
+   const rendered=rows=>rows.flatMap(row=>row.kind==='processPage'?
+    ['process-earlier:'+row.key,'process-later:'+row.key]:[row.key]);
+   assert.deepEqual(frames,[a,expected,expected,expected,expected].map(rendered));
+   for(const [key,group] of sync.processes)group.rows=[{turnId:'a',key:'step-'+key,role:'activity'}];
+   assert.deepEqual(Array.from(sync.project(),r=>r.key).filter(key=>!key.startsWith('process-')),
+    expected.map(row=>row.kind==='processPage'?'step-'+row.key:row.key));
+   sync.dispose();
+  }
+ }
+});
+
+test('a partial completion fills its own turn without crossing a loaded newer turn',()=>{
+ const {mergeChatSyncRows:merge}=syncProjection();
+ const row=(key,turnId)=>({key,turnId});
+ const input=row('input','a'),ask=row('ask','a'),answer=row('answer','a'),next=row('next','b');
+ for(const [before,after] of [[[input,ask],[input,answer,next]],[[input,ask,next],[input,answer]],
+                             [[input,ask],[input,next]],[[input,ask,next],[input,answer,next]]]){
+  assert.deepEqual(Array.from(merge(before,after),r=>r.key),['input','ask',...(after.includes(answer)?['answer']:[]),'next']);
+ }
+});
+
+test('native and legacy rollout openings share a slot only with matching source evidence',()=>{
+ const {ChatTimelineSync}=syncProjection();
+ const native={turnId:'a',key:'native',role:'user',kind:'userMessage',originalQuestion:true,openingSource:'confirmed',
+  requestId:'request',text:'same',timestamp:1700000001011,turnStartedAt:1700000000000};
+ const saved={...native,key:'saved',requestId:undefined,timestamp:'2023-11-14T22:13:21.007Z',turnStartedAt:'2023-11-14T22:13:20.200Z'};
+ const process=key=>({key,role:'activity',turnId:'a',kind:'processPage'});
+ for(const [first,second] of [[native,saved],[saved,native]]){
+  const sync=new ChatTimelineSync({target:{},host:{abort:new AbortController(),active:()=>true,following:true,renderSync(){}}});
+  const a=[first,process('one')],b=[second,process('two')];
+  sync.mergeRecent(liveRecent('first',a));
+  sync.mergeRecent(liveRecent('second',b));
+  sync.accept({rows:a},{history:true,range:true});
+  assert.deepEqual(Array.from(sync.rows,r=>r.key),[second.key,'two']);
+  sync.dispose();
+ }
+ for(const patch of [{text:'edited'},{timestamp:'2023-11-14T22:13:30Z'},{turnStartedAt:null},
+                     {requestId:'different'},{originalQuestion:false},{truncated:true},{turnId:'b'},
+                     {timestamp:native.timestamp,turnStartedAt:native.turnStartedAt}]){
+  const sync=new ChatTimelineSync({target:{},host:{abort:new AbortController(),active:()=>true,following:true,renderSync(){}}});
+  sync.mergeRecent(liveRecent('first',[native]));
+  sync.mergeRecent(liveRecent('second',[{...saved,...patch}]));
+  assert.deepEqual(Array.from(sync.rows,r=>r.key),['native','saved']);
+  sync.dispose();
+ }
+});
+
+test('rekeying an opening reloads exactly its expanded process and respects explicit close',async()=>{
+ for(const open of [false,true]){
+  const {ChatTimelineSync}=syncProjection(),calls=[];
+  const sync=new ChatTimelineSync({target:{},host:{abort:new AbortController(),active:()=>true,following:true,renderSync(){}}});
+  const page=(key,openingSource)=>{
+   const user={turnId:'a',key,openingSource,originalQuestion:true,role:'user',kind:'userMessage'};
+   const process={turnId:'a',key:'p-'+key,kind:'processPage',processCursor:'c-'+key,version:key};
+   const answer={key:'answer',turnId:'a',role:'assistant',phase:'final_answer',text:'Done'};
+   return {...liveRecent(key,[user,process,answer]),turns:[{id:'a',status:'completed',processes:[process]}]};
+  };
+  sync.read=async(_mode,params)=>{calls.push(params.key);return {rows:[{key:'step',turnId:'a',role:'activity'}]};};
+  sync.mergeRecent(page('old','placeholder'));
+  sync.disclosure('a',true);
+  await new Promise(setImmediate);
+  if(!open)sync.disclosure('a',false);
+  sync.mergeRecent(page('new','confirmed'));
+  await new Promise(setImmediate);
+  assert.equal(sync.processes.get('p-new').open,open);
+  assert.deepEqual(calls,open?['c-old','c-new']:['c-old']);
+  sync.dispose();
+ }
 });
 
 test('a single recent anchor keeps delayed history on its original side',()=>{
@@ -823,6 +998,118 @@ test('a history request cannot hold an unbounded set of later observations',asyn
  await new Promise(setImmediate);
  assert.equal(sync.rows.some(item=>item.key==='stale'),false);
 });
+test('a denied process waits for explicit retry across watch ticks and foreground recovery',async()=>{
+ for(const status of ['completed','interrupted','failed','inProgress']){
+  const {ChatTimelineSync}=syncProjection(),group={turnId:'a',rows:[],open:true,version:'v',cursor:'process'};
+  const sync=new ChatTimelineSync({target:{},host:{abort:new AbortController(),active:()=>true,renderSync(){}}});
+  sync.processes.set('p',group);sync.turns.set('a',{status});
+  let calls=0;
+  sync.read=async()=>{
+   if(++calls===1)throw Object.assign(Error('denied'),{status:403});
+   return {rows:[{key:'visible'}]};
+  };
+  for(let i=0;i<4;i++){
+   if(i===2)sync.resume();
+   sync.refreshRunning();await new Promise(setImmediate);
+  }
+  assert.equal(calls,1,status);
+  sync.processAction('p','later');await new Promise(setImmediate);
+  assert.equal(calls,2);assert.equal(group.rows[0].key,'visible');
+  sync.dispose();
+ }
+});
+
+test('a denied current cursor survives a newer version arriving during its first read',async t=>{
+ for(const status of [401,403]){
+  const f=scrollingProcess();t.after(()=>f.sync.dispose());
+  let deny,calls=0;
+  f.sync.read=async()=>{
+   if(++calls===1)return new Promise((_,reject)=>{deny=reject;});
+   return {rows:[{key:'retried'}]};
+  };
+  await f.publish();await f.publish(1);
+  deny(Object.assign(Error('denied'),{status}));await new Promise(setImmediate);
+  assert.equal(calls,1);
+  assert.equal(f.pager().pageError,true);
+  f.sync.processAction('group','later');await new Promise(setImmediate);
+  assert.equal(calls,2);assert.equal(f.group().rows[0].key,'retried');
+ }
+});
+
+test('a simultaneous cursor reset never hides an access denial for the same process',async t=>{
+ for(const denied of ['recent','earlier']){
+  const f=scrollingProcess();t.after(()=>f.sync.dispose());
+  await f.publish();
+  let rejectLatest;
+  f.sync.read=()=>new Promise((_,reject)=>{rejectLatest=reject;});
+  await f.publish(1);
+  for(const direction of [denied==='earlier'?'recent':'earlier',denied]){
+   const reject=direction==='earlier'?f.pending[0].reject:rejectLatest;
+   reject(Object.assign(Error('error'),direction===denied?{status:403}:{code:'sync_cursor_changed'}));
+   await new Promise(setImmediate);
+  }
+  await f.publish(1);
+  assert.equal(f.pager().pageError,true);
+  assert.equal(f.pager().pageVisible,true);
+  const retained=Array.from(f.group().rows,row=>row.key);
+  f.sync.read=async()=>({rows:[{key:'retried',order:241}]});
+  f.sync.processAction('group','later');await new Promise(setImmediate);
+  assert.deepEqual(Array.from(f.group().rows,row=>row.key),[...retained,'retried']);
+  assert.equal(f.pager().pageError,false);
+ }
+});
+
+test('a cyclic process cursor stops automatic filling without losing visible work',async()=>{
+ const {ChatTimelineSync}=syncProjection();
+ const sync=new ChatTimelineSync({target:{},host:{abort:new AbortController(),active:()=>true,renderSync(){}}});
+ const group={turnId:'a',rows:[],open:true,version:'v',cursor:'process'};
+ sync.processes.set('p',group);
+ sync.turns.set('a',{status:'completed'});
+ let calls=0;
+ sync.read=async()=>({rows:[{key:'visible'}],next:['a','b','a',null][calls++]});
+ await sync.fillProcess('p');
+ assert.equal(calls,3);
+ assert.equal(group.error,'later');
+ assert.equal(group.rows.length,1);
+ sync.dispose();
+});
+
+test('opening a process after its first slow read still offers a retry',async t=>{
+ t.mock.timers.enable({apis:['setTimeout']});
+ const {ChatTimelineSync}=syncProjection(),frames=[];
+ const sync=new ChatTimelineSync({target:{},host:{abort:new AbortController(),active:()=>true,renderSync:f=>frames.push(f)}});
+ const group={turnId:'a',rows:[],open:false,version:'v',cursor:'process'};
+ sync.rows=[{key:'p',turnId:'a',kind:'processPage'}];
+ sync.processes.set('p',group);
+ sync.turns.set('a',{status:'interrupted'});
+ let finish;
+ sync.read=()=>new Promise(resolve=>{finish=resolve;});
+ sync.refreshRunning();t.mock.timers.tick(4100);
+ sync.disclosure('a',true);
+ await new Promise(setImmediate);
+ assert.ok(frames.at(-1)?.rows.some(row=>row.pageSlow&&row.pageVisible));
+ finish({rows:[]});await new Promise(setImmediate);
+ assert.ok(!frames.at(-1).rows.some(row=>row.pageVisible));
+ sync.dispose();
+});
+
+test('a completed process uses the full first page without a second round trip',async()=>{
+ const {ChatTimelineSync}=syncProjection(),calls=[];
+ const sync=new ChatTimelineSync({target:{},host:{abort:new AbortController(),active:()=>true,renderSync(){}}});
+ const group={turnId:'a',rows:[],open:true,version:'v',cursor:'process'};
+ sync.processes.set('p',group);
+ sync.turns.set('a',{status:'completed'});
+ sync.read=async(_mode,query)=>{
+  calls.push(query);
+  const offset=Number(query.after||0),end=Math.min(offset+(query.limit||20),83);
+  return {rows:Array.from({length:end-offset},(_,i)=>({key:String(i+offset+1)})),next:end<83?String(end):null};
+ };
+ await sync.fillProcess('p');
+ assert.equal(group.rows.length,83);
+ assert.equal(calls.length,1);
+ sync.dispose();
+});
+
 test('a visible running process drains its older pages without waiting for a disclosure click',async()=>{
  const {ChatTimelineSync}=syncProjection(),calls=[];
  const group={cursor:'process',version:'v1',rows:[],turnId:'turn'};
@@ -940,6 +1227,80 @@ test('a mismatched earlier page is rejected before writing to the process cache'
  read.resolve();await new Promise(setImmediate);
  assert.equal(f.pager().pageLoading,false);
  assert.equal(f.group().rows.length,20);
+});
+
+test('slow backfill keeps the current page and can be restarted without a late overwrite',async t=>{
+ t.mock.timers.enable({apis:['setTimeout']});
+ const f=scrollingProcess();t.after(()=>f.sync.dispose());
+ await f.publish();
+ assert.equal(f.pager().pageLoading,true);
+ t.mock.timers.tick(4000);await new Promise(setImmediate);
+ assert.equal(f.pager().pageSlow,true);
+ assert.equal(f.group().rows.length,20);
+ assert.equal(f.pending[0].signal.aborted,false);
+ f.sync.processAction('group','later');
+ assert.equal(f.pending[0].signal.aborted,true);
+ assert.equal(f.pending.length,2);
+ assert.equal(f.pager().pageSlow,false);
+ assert.equal(f.pager().pageLoading,true);
+ f.sync.processAction('group','later');
+ assert.equal(f.reads.length,3);
+ f.pending[0].resolve();await new Promise(setImmediate);
+ assert.equal(f.group().rows.length,20);
+ f.pending[1].resolve();await new Promise(setImmediate);
+ assert.equal(f.group().rows[0].key,'k120');
+ assert.ok(!f.pager().pageSlow);
+});
+
+test('concurrent process failures retain a denial even if the other read is transient',async t=>{
+ t.mock.timers.enable({apis:['setTimeout']});
+ for(const denied of ['recent','earlier']){
+  const f=scrollingProcess();t.after(()=>f.sync.dispose());
+  await f.publish();
+  const read=f.sync.read;
+  let rejectLatest;
+  f.sync.read=(mode,query,...args)=>{
+   if(rejectLatest)return read(mode,query,...args);
+   return new Promise((_,reject)=>{rejectLatest=reject;});
+  };
+  await f.publish(1);
+  for(const direction of [denied,denied==='earlier'?'recent':'earlier']){
+   const reject=direction==='earlier'?f.pending[0].reject:rejectLatest;
+   reject(Object.assign(Error('error'),{status:direction===denied?403:503}));
+   await new Promise(setImmediate);
+  }
+  t.mock.timers.tick(1200);await new Promise(setImmediate);
+  assert.equal(f.group().error,denied);
+  assert.equal(f.reads.length,2);
+  assert.equal(f.pager().pageError,true);
+ }
+});
+
+test('one retry recovers a transient backfill and never repeats a denial or a cancelled read',async t=>{
+ t.mock.timers.enable({apis:['setTimeout']});
+ for(const [error,retry,close] of [[{status:503},true],[{code:'sync_read_timeout'},true],
+  [{status:401},false],[{status:403},false],[{code:'read_cancelled'},false],[{status:502},false,true]]){
+  const f=scrollingProcess();
+  try{
+   await f.publish();
+   f.pending[0].reject(Object.assign(Error('failed'),error));await new Promise(setImmediate);
+   if(close)f.sync.disclosure('run',false);
+   t.mock.timers.tick(1200);await new Promise(setImmediate);
+   assert.equal(f.pending.length,retry?2:1,JSON.stringify(error));
+   if(!retry)continue;
+   assert.equal(f.reads.at(-1).before,'k220');
+   if(error.status===503){
+    f.pending[1].resolve();await new Promise(setImmediate);
+    assert.equal(f.group().rows[0].key,'k120');
+    assert.equal(f.pager().pageError,false);
+   }else{
+    f.pending[1].reject(Object.assign(Error('failed again'),error));await new Promise(setImmediate);
+    t.mock.timers.tick(60000);await new Promise(setImmediate);
+    assert.equal(f.pending.length,2);
+    assert.equal(f.pager().pageError,true);
+   }
+  }finally{f.sync.dispose();}
+ }
 });
 
 test('a failed earlier page stays retryable across live updates',async t=>{

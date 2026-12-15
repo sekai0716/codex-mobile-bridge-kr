@@ -37,9 +37,36 @@ function renderChatAttachments(node,items,{url,fileUrl,showToolImages=true,offli
     if(deferOriginals&&(!item.thumb||source.preview===source.original)){
       link.textContent=link.dataset.imageName;originalLinks.set(item,link);continue;
     }
-    const image=document.createElement('img');image.className='attachment-image';image.alt=item.name||t('图片附件');
-    image.loading=loading;image.decoding='async';image.src=source.preview;
-    image.onerror=()=>link.remove();link.append(image);attachments.append(link);
+    const makePreview=mode=>{
+      const image=document.createElement('img');image.className='attachment-image';image.alt=link.dataset.imageName;
+      image.loading=mode;image.decoding='async';return image;
+    };
+    const image=makePreview(loading);
+    image.onerror=()=>{
+      // img 오류에서는 권한 거부와 일시 장애를 구분할 수 없다. 원본은 직접 열 때만
+      // 요청하고, 재시도도 선택한 미리보기의 기존 주소로만 보낸다.
+      const failed=document.createElement('div'),notice=document.createElement('small');
+      notice.className='muted';notice.dataset.i18n='Image preview unavailable';notice.textContent=t(notice.dataset.i18n);
+      const retry=document.createElement('button');
+      retry.type='button';retry.className='plain attachment-retry';retry.dataset.i18n='重试';retry.textContent=t(retry.dataset.i18n);
+      link.replaceWith(failed);
+      link.dataset.i18n='查看原图';link.textContent=t(link.dataset.i18n);
+      failed.append(link.dataset.imageName+' · ',notice,' ',link,' ',retry);
+      if(offlineTurnId)openOffline(retry,item);
+      retry.onclick=()=>{
+        if(!retry.isConnected||retry.disabled||offline())return;
+        retry.disabled=true;retry.dataset.i18n='正在加载图片…';retry.textContent=t(retry.dataset.i18n);
+        // WebKit은 실패한 img에 같은 src를 다시 주면 재요청 없이 이전 오류를 반환한다.
+        const replacement=makePreview('eager');
+        replacement.onerror=()=>{retry.disabled=false;retry.dataset.i18n='重试';retry.textContent=t(retry.dataset.i18n);};
+        replacement.onload=()=>{
+          replacement.onload=replacement.onerror=null;
+          delete link.dataset.i18n;link.replaceChildren(replacement);failed.replaceWith(link);
+        };
+        replacement.src=source.preview;
+      };
+    };
+    link.append(image);attachments.append(link);image.src=source.preview;
   }
   const label=document.createElement('small');label.className='muted';
   const prefix=document.createElement('span');prefix.className='attachment-caption-prefix';prefix.textContent=t('附件：');label.append(prefix);

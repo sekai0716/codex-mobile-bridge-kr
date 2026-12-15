@@ -118,6 +118,60 @@ test('expanded Codex image details render their previews without replacing newer
   const checks=await page.evaluate(ids=>runDeferredToolImageTests(ids),imageIds);
   expect(checks).toHaveLength(15);
   expect([...requested].sort()).toEqual([imageIds.view,imageIds.generated,imageIds.tool,imageIds.revised]);
+  await test.step('Computer use screenshots expand, zoom and follow visibility preferences',async()=>{
+    const controls=await page.evaluate(id=>runToolImageTests(id),'f'.repeat(64));
+    expect(controls).toHaveLength(56);
+  });
+});
+
+test('failed chat previews keep their original link and retry only the chosen image',async({page})=>{
+  await ready(page,'session-menu');
+  const png=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a8XcAAAAASUVORK5CYII=','base64');
+  const session='/api/sessions/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee/';
+  const sources=[session+'desktop-images/'+'a'.repeat(64),session+'desktop-images/'+'b'.repeat(64),
+    session+'uploads/cccccccc-1111-2222-3333-dddddddddddd/preview'].map(path=>path+'?host=local');
+  const calls=[0,0,0];
+  let originals=0;
+  await page.route('**'+session+'**',route=>{
+    const url=new URL(route.request().url()),path=url.pathname+url.search;
+    if(path===sources[2]+'&variant=original')originals++;
+    else{
+      const index=sources.indexOf(path);
+      if(index===-1)return route.abort();
+      calls[index]++;
+      if(index===1&&calls[index]===1)return route.fulfill({status:503});
+      if(index===2)return route.fulfill({status:403});
+    }
+    return route.fulfill({status:200,contentType:'image/png',body:png});
+  });
+  await page.evaluate(async sources=>{
+    await BridgeFeatures.load('chat');
+    const host=document.createElement('div');host.id='preview-recovery';host.className='timeline';
+    host.style.cssText='position:fixed;inset:0;z-index:20;overflow:auto;background:var(--bg)';document.body.append(host);
+    const items=['localImage','toolImage','image'].map((type,index)=>({type,name:index+'.png',index}));
+    renderChatAttachments(host,items,{loading:'eager',url:({index})=>({
+      preview:sources[index],original:sources[index]+(index===2?'&variant=original':''),
+    })});
+  },sources);
+  const gallery=page.locator('#preview-recovery .timeline-attachments');
+  const retries=gallery.locator('.attachment-retry'),links=gallery.locator('a[data-image-preview]');
+  await expect(retries).toHaveCount(2);
+  await expect(retries.first()).toBeVisible();
+  await expect(links).toHaveCount(3);
+  await expect(links.nth(1)).toHaveAttribute('href',sources[1]);
+  await expect(links.nth(2)).toHaveAttribute('href',sources[2]+'&variant=original');
+  await expect(links.nth(2)).toBeVisible();
+  expect(calls).toEqual([1,1,1]);expect(originals).toBe(0);
+  await retries.first().click();
+  await expect(retries).toHaveCount(1);
+  await expect.poll(()=>gallery.locator('img').evaluateAll(nodes=>nodes.filter(img=>img.naturalWidth).length)).toBe(2);
+  await expect(links.nth(1).locator('img')).toHaveAttribute('src',sources[1]);
+  await links.nth(2).click();
+  const viewer=page.locator('#image-preview-dialog[open] img');
+  await expect(viewer).toHaveAttribute('src',new URL(sources[2]+'&variant=original',page.url()).href);
+  await expect.poll(()=>viewer.evaluate(img=>img.naturalWidth)).toBeGreaterThan(0);
+  await expect.poll(()=>originals).toBe(1);
+  expect(calls).toEqual([1,2,1]);
 });
 
 test('Git diff reading controls change rendered text and persist in historical diffs',async({page})=>{

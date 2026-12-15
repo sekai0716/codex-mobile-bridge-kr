@@ -82,6 +82,7 @@ function chatMessageHeading(row,agent){
 }
 function chatProcessPagerLabel(row){
   const t=source=>typeof BridgeI18n==='undefined'?source:BridgeI18n.t(source);
+  if(row.pageSlow)return t('正在读取中间过程…')+' · '+t('重试');
   return t(row.pageLoading?'正在读取中间过程…':row.pageError?'读取失败，点击重试':row.pageDirection==='earlier'?'加载更早过程':'加载后续过程');
 }
 function renderChatPartialOfflineNote(){
@@ -89,9 +90,10 @@ function renderChatPartialOfflineNote(){
   return node;
 }
 function renderChatProcessPager(row,activate){
-  const node=document.createElement(row.pageLoading?'span':'button');
+  const waiting=row.pageLoading&&!row.pageSlow;
+  const node=document.createElement(waiting?'span':'button');
   node.textContent=chatProcessPagerLabel(row);
-  if(row.pageLoading){node.className='muted timeline-row chat-process-page';node.setAttribute('role','status');return node;}
+  if(waiting){node.className='muted timeline-row chat-process-page';node.setAttribute('role','status');return node;}
   node.type='button';node.className='plain timeline-row chat-process-page';
   node.onclick=()=>activate(row.processKey,row.pageDirection);
   return node;

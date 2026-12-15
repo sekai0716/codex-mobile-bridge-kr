@@ -5662,8 +5662,6 @@ class Bridge:
             start = 0
         visible = {turn['id']: turn for turn in view['turns']}
         live = visible.get(anchor)
-        fill_answer = bool(live and view['turns'][-1] is live and not any(
-            row.get('role') == 'assistant' and row.get('phase') != 'commentary' for row in live['messages']))
         terminal = ('completed', 'interrupted', 'failed', 'cancelled', 'aborted')
         candidates = []
         for turn in saved_turns[start:]:
@@ -5696,6 +5694,20 @@ class Bridge:
                 continue
             if not live or not turns or turns[-1] is not live:
                 continue
+            # 비동기 질문도 final_answer로 온다. 동일한 질문들 뒤에 저장된 마지막 답변만
+            # 추가한다. 교체된 답변이나 다른 턴의 질문을 기준점으로 쓰지 않는다.
+            replies = [m.get('id') for m in live['messages']
+                       if m.get('role') == 'assistant' and m.get('phase') != 'commentary']
+            fill_answer = not replies
+            if replies and turn.get('status') == 'completed':
+                questions = {item['id'] for item in items_array(native_turns[-1].get('items'))
+                             if item.get('type') == 'agentMessage' and item.get('id')
+                             and (item.get('questions') or item.get('_historicalQuestion') is True)}
+                recorded = [m for m in turn['messages']
+                            if m.get('role') == 'assistant' and m.get('phase') != 'commentary']
+                fill_answer = (all(key in questions for key in replies) and len(recorded) == len(replies) + 1
+                               and [m.get('id') for m in recorded[:-1]] == replies
+                               and recorded[-1].get('phase') == 'final_answer')
             messages = merge_saved_turn_messages(live['messages'], turn,
                                                 include_answer=fill_answer and turn.get('status') in terminal)
             if messages is not live['messages']:

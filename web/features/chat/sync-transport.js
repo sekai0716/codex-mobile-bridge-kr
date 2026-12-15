@@ -70,14 +70,19 @@ async function readChatSyncPage(target,mode,params,source,isActive,signal,cache,
   const saved=independent&&target.scope&&!window.CodexBridgeNativeOffline&&(source==='manual'||mode==='process'&&known.cold)
     ?await chatSyncSaved(cache,target.scope,mode,params,source,target.legacyScope):null;
   if(saved?.known)known=Object.assign(saved.known,{network:true,revision:known.revision,body:known.body});
-  const cached=mode==='body'&&target.scope?(independent?saved?.body||known?.body:await cache?.read(target.scope,mode,params)):null;
+  const reusable=body=>body?.version===params.version&&body.offset===params.offset&&Array.isArray(body.files)&&
+    storage.canStore?.(body)!==false;
+  // 직전 복구 결과가 아직 디스크에 기록되는 중이면 메모리의 유효한 본문을 사용한다.
+  const cached=mode==='body'&&target.scope?(independent?[saved?.body,known?.body].find(reusable):
+    await cache?.read(target.scope,mode,params)):null;
   if(!active()||target.authorized&&!target.authorized())return null;
-  if(mode==='body'&&cached?.version===params.version&&cached.offset===params.offset&&Array.isArray(cached.files)){
+  if(mode==='body'&&cached&&(independent||reusable(cached))){
     const page=independent?cache.onlinePage(target.scope,mode,params,cached,known):cached;
     return page?.discarded?null:page;
   }
   const fetchPage=async known=>{
     let scan='',restarted=false;
+    const seen=new Set();
     while(active()&&(!target.authorized||target.authorized())){
       const query=new URLSearchParams({mode,...params});
       for(const [key,value] of known||[])query.append(key,value);
@@ -85,9 +90,10 @@ async function readChatSyncPage(target,mode,params,source,isActive,signal,cache,
       const value=await target.request(target.url+(target.url.includes('?')?'&':'?')+query,undefined,signal,target.authorized);
       if(!active())return null;
       if(!value?.pending)return value;
-      if(value.scanReset&&!restarted){scan='';restarted=true;continue;}
-      if(!value.scan||value.scan===scan)throw Error(BridgeI18n.t('读取失败，点击重试'));
+      if(value.scanReset&&!restarted){scan='';seen.clear();restarted=true;continue;}
+      if(!value.scan||seen.has(value.scan))throw Error(BridgeI18n.t('读取失败，点击重试'));
       scan=value.scan;
+      seen.add(scan);
       // Each continuation advances the server's history scan. Only a stalled
       // read should expire, even if a complete scan takes several requests.
       onScanProgress?.();
@@ -99,11 +105,14 @@ async function readChatSyncPage(target,mode,params,source,isActive,signal,cache,
     if(known?.skip)return null;
   }
   if(!active())return null;
+  // 미완성 이미지가 디스크에 남아 있어도 같은 버전의 본문을 다시 받을 수 있어야 한다.
+  if(mode==='body'&&storage.canStore)known?.delete('ifVersion');
   let wire=await fetchPage(known);
   if(!wire)return null;
   // A body edit resets the server's chunk offset/version. Let the renderer
   // refresh its row, but never persist that reply against the old row preview.
   if(mode==='body'&&(wire.key!==params.key||wire.version!==params.version||wire.offset!==params.offset))return wire;
+  if(mode==='body'&&storage.canStore?.(wire)===false)throw Error(BridgeI18n.t('Image preview unavailable'));
   // A network read can finish from the offline archive when its connection drops.
   if(window.OfflineChatReader?.enabled)return source==='manual'?wire:null;
   if(known?.probe){

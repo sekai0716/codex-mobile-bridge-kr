@@ -634,9 +634,9 @@ class ChatTimeline {
       if(!this.abort.signal.aborted)this.resolveAgentNames([...this.rows.values()].map(entry=>entry.row));
     }
   }
-  readDetails(row,offset,file){
+  readDetails(row,offset,file,canStore){
     const options={offset,version:row.version,...(file===undefined?{}:{file})};
-    if(this.sync)return this.sync.read('body',{...options,key:row.detailCursor||row.key});
+    if(this.sync)return this.sync.read('body',{...options,key:row.detailCursor||row.key},'manual',undefined,canStore);
     return this.read('detail',{...options,key:this.epoch+'.'+row.key});
   }
   renderRow(row,open){
@@ -710,7 +710,13 @@ class ChatTimeline {
     const more=document.createElement('button');more.className='plain detail-more';more.type='button';
     const cached=this.details.get(row.key);
     if(cached&&cached.version!==row.version)this.details.delete(row.key);
-    const previewNote=!row.appView&&row.kind==='imageGeneration'&&row.status==='completed'?document.createElement('p'):null;
+    const imageRow=!row.appView&&(['imageView','ImageView'].includes(row.kind)||
+      row.kind==='imageGeneration'&&row.status==='completed');
+    const visibleActivity=()=>content.open&&(!computerUse||node.open)&&!node.closest('.activity-group:not([open])')&&
+      !node.closest('.chat-process-collapsed')&&this.rowVisible(row);
+    const needsPreview=imageRow&&!row.attachments?.length;
+    const missingPreview=detail=>needsPreview&&detail?.next===null&&!detail.attachments?.length;
+    const previewNote=imageRow?document.createElement('p'):null;
     if(previewNote){
       previewNote.dataset.i18n='Image preview unavailable';
       previewNote.textContent=timelineText(previewNote.dataset.i18n);
@@ -756,27 +762,52 @@ class ChatTimeline {
       }else if(activity)body.textContent=text;
       else this.renderText(body,text,[...this.files.values()],()=>this.fullText(row));
       if(activity)body.hidden=!text;
-      more.hidden=detail?detail.next===null:!row.truncated||this.syncTarget?.offline&&row.offlinePartial===true;
-      more.textContent=detail?timelineText('继续加载正文'):timelineText('展开完整内容');
+      // 생성 결과의 설명이 먼저 도착해도 이미지를 다시 받을 수 있게 한다.
+      const retryImage=missingPreview(detail)&&!this.syncTarget?.offline&&!this.cached;
+      more.hidden=detail?detail.next===null&&!retryImage:!row.truncated||this.syncTarget?.offline&&row.offlinePartial===true;
+      more.dataset.i18n=retryImage?'重试':detail?'继续加载正文':'展开完整内容';
+      more.textContent=timelineText(more.dataset.i18n);
       restoreChatActivityState(node,reading);paintAttachments();
     };
     if(!activity)node.__refreshFileLinks=paint;
     const load=async()=>{
       if(more.disabled||this.abort.signal.aborted)return;
-      const prior=this.details.get(row.key);if(prior?.next===null)return;
+      const prior=this.details.get(row.key);
+      const retryImage=missingPreview(prior);
+      if(prior?.next===null&&!retryImage)return;
       const offset=prior?.next||0;
-      const current=()=>!this.abort.signal.aborted&&this.rows.get(row.key)?.row.version===row.version;
+      const sync=this.sync,target=this.syncTarget;
+      const current=()=>!this.abort.signal.aborted&&sync===this.sync&&target===this.syncTarget&&this.rows.get(row.key)?.row.version===row.version;
+      // 설명을 모두 읽은 뒤에는 이미지가 없는 첫 조각으로 되돌아가지 않는다.
+      const usablePreview=detail=>retryImage?!!detail.attachments?.length:!missingPreview(detail)||!!detail.text;
+      const request=()=>this.readDetails(row,offset,undefined,needsPreview&&!offset?usablePreview:undefined);
       more.disabled=true;more.textContent=timelineText('로드 중…');
       try{
-        const detail=await this.readDetails(row,offset);
+        const initial=request(),signal=sync?.bodyReads?.signal;
+        let detail;
+        try{detail=await initial;}
+        catch(error){
+          // 본문 읽기만 한 번 더 요청한다. 그 사이 닫힌 도구나 교체된 대화는 건드리지 않는다.
+          if(!transientChatRead(error)||this.syncTarget?.offline||window.OfflineChatReader?.enabled)throw error;
+          await new Promise(resolve=>setTimeout(resolve,500));
+          if(!current()||signal?.aborted||!node.isConnected||!this.active()||target?.authorized?.()===false||
+             this.cached||window.OfflineChatReader?.enabled||activity&&!visibleActivity())throw error;
+          detail=await request();
+        }
         if(!current())return;
         // 폐기된 응답도 로딩을 끝내고, 마지막으로 표시한 본문에서 다시 시도한다.
         if(!node.isConnected||!detail||detail.key!==row.key||detail.version!==row.version||detail.offset!==offset||typeof detail.text!=='string'||
           detail.next!==null&&(!Number.isInteger(detail.next)||detail.next<=offset))throw Error(timelineText('读取失败，点击重试'));
+        if(needsPreview&&!offset&&!usablePreview(detail))
+          throw Error(timelineText('Image preview unavailable'));
         for(const file of detail.files||[])this.files.set(file.id,file);
-        this.details.set(row.key,{version:detail.version,text:(offset?prior?.text||'':'')+detail.text,
-          next:detail.next,attachments:detail.attachments??prior?.attachments});paint();
-      }catch{if(current()){more.hidden=false;more.textContent=timelineText('로드할 수 없습니다. 다시 시도하려면 클릭하세요.');}}
+        this.details.set(row.key,retryImage?{...prior,attachments:detail.attachments}:
+          {version:detail.version,text:(offset?prior?.text||'':'')+detail.text,
+            next:detail.next,attachments:detail.attachments??prior?.attachments});
+        paint();
+      }catch{if(current()){
+        more.hidden=false;more.dataset.i18n='读取失败，点击重试';more.textContent=timelineText(more.dataset.i18n);
+      }}
       finally{more.disabled=false;}
     };
     if(row.commandLabelLines)body.relabelCommand=paint;
@@ -806,10 +837,9 @@ class ChatTimeline {
       // 기본값을 바꿔도 이 대화에서 직접 펼치거나 접은 선택은 유지한다.
       // 숨겨진 항목과 이미 온전한 요약은 기본 펼침 때문에 다시 조회하지 않는다.
       content.ontoggle=()=>{
-        const group=node.closest('.activity-group');
-        if(content.open&&(!computerUse||node.open)&&(!group||group.open)&&!node.closest('.chat-process-collapsed')&&
-          this.rowVisible(row)&&!this.details.has(row.key)&&
-          (row.truncated||!this.sync&&!row.computerUse))load();
+        if(visibleActivity()&&!this.details.has(row.key)&&
+          (row.truncated||!this.sync&&!row.computerUse||
+           needsPreview&&!this.cached&&!this.syncTarget?.offline))load();
       };
     }
     return node;
@@ -873,7 +903,7 @@ class ChatTimeline {
         if(activity)decorateChatActivity(heading.parentElement,row,heading);
       }
       const more=node.querySelector('.detail-more');
-      if(more&&!more.disabled)more.textContent=timelineText(this.details.has(key)?'继续加载正文':'展开完整内容');
+      if(more&&!more.disabled)more.textContent=timelineText(more.dataset.i18n||(this.details.has(key)?'继续加载正文':'展开完整内容'));
       const attachment=node.querySelector('.attachment-caption-prefix');
       if(attachment)attachment.textContent=timelineText('附件：');
     }

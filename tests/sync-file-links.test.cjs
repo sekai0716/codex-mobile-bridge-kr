@@ -89,6 +89,29 @@ test('body reuse retains file metadata and upgrades older cached chunks once',as
  assert.equal(requests,1);
 });
 
+test('retry of an empty image detail bypasses incomplete resident and saved bodies without a conditional header',async()=>{
+ for(const seeded of [false,true]){
+  const f=await fixture(),queries=[];
+  const params={key:f.row.key,version:f.row.version,offset:0};
+  const empty={...params,files:[],text:'',next:null,attachments:[]};
+  const image={...empty,attachments:[{type:'localImage',desktopId:'a'.repeat(64)}]};
+  const target={scope:f.scope,url:'/sync',authorized:()=>true,request:async url=>{
+   queries.push(new URL(url,'http://fixture').searchParams);
+   return queries.length===1?empty:image;
+  }};
+  if(seeded){
+   await f.cache.write(f.scope,'body',params,empty);
+   await f.read(target,'body',params,'manual',()=>true);
+  }
+  const read=()=>f.read(target,'body',params,'manual',()=>true,undefined,body=>!!body.attachments?.length);
+  await assert.rejects(read());
+  assert.equal((await read()).attachments.length,1);
+  assert.equal((await read()).attachments.length,1);
+  assert.equal(queries.length,2);
+  assert.ok(queries.every(query=>!query.has('ifVersion')));
+ }
+});
+
 test('a changed body version cannot persist new chunks with the old cached row preview',async()=>{
  const f=await fixture();let writes=0;
  f.cache.write=async()=>{writes++;};
@@ -414,6 +437,14 @@ for(const mode of ['watch','recent','older','range','process','body','fileDiff']
   assert.equal(signal.aborted,false);
  });
 }
+
+test('process scans stop on a repeated continuation even when the last two differ',async()=>{
+ const f=await fixture(),sequence=['alpha','beta','alpha'];
+ let calls=0;
+ const target={url:'/sync',request:async()=>++calls<=3?{pending:true,scan:sequence.shift()}:f.page};
+ await assert.rejects(f.read(target,'process',{key:'p'},'manual',()=>true));
+ assert.equal(calls,3);
+});
 
 test('an advancing process scan keeps its deadline until its last page',async t=>{
  t.mock.timers.enable({apis:['setTimeout']});

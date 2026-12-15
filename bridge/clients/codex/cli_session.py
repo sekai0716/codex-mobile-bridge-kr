@@ -26,7 +26,7 @@ from bridge.platforms.codex_daemon_env import read_daemon_environment, DaemonEnv
 from bridge.features.sessions.goal import GoalError, GoalUnavailable, GoalUnsupported, normalize_goal_result
 from bridge.features.sessions import linux_permissions
 from bridge.features.sessions.activity import preserve_turn_plan, update_turn_plan
-from bridge.features.sessions.store import SessionStore, StoreUnavailable, chat_title_fields
+from bridge.features.sessions.store import SessionStore, StoreUnavailable, chat_title_fields, request_id as user_request_id
 
 MAX_REASONING_PARTS = 1024
 
@@ -1146,12 +1146,64 @@ class CliSessions:
             prior = previous.get(field)
             if isinstance(prior, str) and prior and not item.get(field):
                 item[field] = prior
+        if (item.get('type') == 'agentMessage' and item.get('id') and not item.get('questions')
+                and (previous.get('questions') or previous.get('_historicalQuestion') is True)
+                and item.get('text') and item['text'] == previous.get('text')):
+            # 동일한 질문이 본문만 남겨 재수신돼도 과거 질문으로 식별할 수 있어야 한다.
+            item['_historicalQuestion'] = True
         if incoming.get('type') == 'reasoning' and not item.get('summary') and not item.get('content'):
             for field in ('summary', 'content'):
                 prior = previous.get(field)
                 if isinstance(prior, list) and not item.get(field):
                     item[field] = copy.deepcopy(prior)
         return item
+
+    @staticmethod
+    def _completed_items(turn_id, previous, incoming):
+        """부분 완료 알림에서 생략된 대화만 원래 위치에 남긴다."""
+        def unique_inputs(items):
+            by_receipt = {}
+            for item in items:
+                if item.get('type') not in ('userMessage', 'steeringUserMessage'):
+                    continue
+                receipt = user_request_id(item)
+                if isinstance(receipt, str) and receipt:
+                    by_receipt[receipt] = None if receipt in by_receipt else item
+            return by_receipt
+
+        # 앞선 사용자 입력을 모두 맨 앞으로 옮기면 중간 답장과 스티어링의 순서가 바뀐다.
+        # 알림에 다시 온 항목은 최신 순서를 따르고, 생략된 메시지는 직전 공통 항목 뒤에 둔다.
+        positions = {item['id']: index for index, item in enumerate(incoming) if item.get('id')}
+        previous_ids = {item.get('id') for item in previous}
+        updated = unique_inputs(incoming)
+        for receipt, prior in unique_inputs(previous).items():
+            # 스티어링이 저장된 일반 입력으로 바뀌어도 한 번만 표시한다.
+            current = updated.get(receipt)
+            if (prior and current and prior['type'] != current['type'] and prior.get('id')
+                    and prior['id'] not in positions and current.get('id') in positions
+                    and current['id'] not in previous_ids):
+                positions[prior['id']] = positions[current['id']]
+        missing = {}
+        boundary = 0
+        for item in previous:
+            key = item.get('id')
+            if key in positions:
+                boundary = max(boundary, positions[key] + 1)
+            elif (item.get('type') == 'userMessage' or
+                  key and item.get('type') in ('agentMessage', 'assistantMessage', 'steeringUserMessage')):
+                # 복구된 질문은 과거 본문이다. 완료 알림에 명시된 질문만 답변 요청을 유지한다.
+                if item.get('type') == 'agentMessage' and item.get('questions'):
+                    item = dict(item, _historicalQuestion=True)
+                    del item['questions']
+                missing.setdefault(boundary, []).append(item)
+        if missing:
+            merged = []
+            for index, item in enumerate(incoming):
+                merged.extend(missing.get(index, ()))
+                merged.append(item)
+            merged.extend(missing.get(len(incoming), ()))
+            incoming = merged
+        return preserve_turn_plan(turn_id, previous, incoming)
 
     def _event(self, event, *, publish=True):
         method = event.get('method')
@@ -1239,11 +1291,7 @@ class CliSessions:
                     items = [{**item, 'timestamp': previous_times[item.get('id')]} if item.get('timestamp') is None and item.get('id') in previous_times else item for item in turn['items']]
                     items = [self._merge_streamed_item(previous_items.get(item.get('id')), item) for item in items]
                     if method == 'turn/completed':
-                        incoming_ids = {item.get('id') for item in items}
-                        # Completed event items can omit user messages still present in thread/read.
-                        items = preserve_turn_plan(row['turnId'], row['items'], items)
-                        items = [item for item in row['items'] if item.get('type') == 'userMessage'
-                                 and item.get('id') not in incoming_ids] + items
+                        items = self._completed_items(row['turnId'], row['items'], items)
                     row['items'] = items
                 if method == 'turn/completed':
                     pending = self.requests.get(thread_id, {})

@@ -418,6 +418,48 @@ def request_id(item):
     return item.get('clientId') or item.get('clientUserMessageId') or item.get('client_id')
 
 
+def _match_rollout_user(response, completed):
+    """같은 턴에서 바로 이어진 사용자 본문과 수신 이벤트 한 쌍만 연결한다."""
+    identifier, client = completed.get('id'), request_id(completed)
+    if not isinstance(identifier, str) or not identifier or not isinstance(client, str) or not client:
+        return
+    # 기록의 response_item과 UserMessage는 서로 다른 ID를 쓴다. 모호한 입력에는
+    # 영수증을 붙이지 않고 파일과 표시 원문은 항상 response_item에서 가져온다.
+    body, content = response.get('content'), completed.get('content')
+    if not isinstance(body, list) or not isinstance(content, list):
+        return
+    original = [p.get('text') for p in body if isinstance(p, dict) and p.get('type') in ('input_text', 'text')]
+    accepted = [p.get('text') for p in content if isinstance(p, dict) and p.get('type') == 'text']
+    if (original and len(body) == len(original) and len(content) == len(accepted)
+            and all(type(text) is str and text for text in original + accepted) and original == accepted):
+        response.update(id=identifier, client_id=client, _syntheticId=False)
+
+
+def _merge_rollout_questions(items):
+    """같은 턴의 비동기 질문만 원본 ID로 합친다. 본문과 완료 이벤트 순서는 보장되지 않는다."""
+    questions = {row['id'] for row in items if row.get('_historicalQuestion')}
+    if not questions:
+        return items
+    merged, by_id = [], {}
+    for row in items:
+        key = row.get('id')
+        if row.get('type') != 'agentMessage' or row.get('_syntheticId') or key not in questions:
+            merged.append(row)
+            continue
+        if key not in by_id:
+            by_id[key] = row
+            merged.append(row)
+        else:
+            previous = by_id[key]
+            text, old_text = row.get('text'), previous.get('text')
+            if (isinstance(text, str) and text.strip()
+                    and (not row.get('_historicalQuestion') or not isinstance(old_text, str) or not old_text.strip())):
+                previous.update(row)
+        if not by_id[key].get('phase'):
+            by_id[key]['phase'] = 'final_answer'
+    return merged
+
+
 def items_array(items):
     if isinstance(items, list):
         return items
@@ -1681,11 +1723,13 @@ class SessionStore:
                 completed.add(key)
 
         persisted_user_ids = []
+        pending_user = None
         token_usage = None
         saved_citations = {}
         clocks = _RolloutClocks(thread_id)
         for record in records:
             clocks.observe(record)
+            previous_user, pending_user = pending_user, None
             payload = record.get("payload", {})
             if record.get("type") == "event_msg" and payload.get("type") == "task_started":
                 current = {"turnId": payload.get("turn_id"), "status": "inProgress", "items": [],
@@ -1736,6 +1780,16 @@ class SessionStore:
                         citation = item.get('memoryCitation', item.get('memory_citation'))
                         if isinstance(citation, dict):
                             saved_citations[(current['turnId'], item['id'])] = citation
+                        # 비동기 질문은 별도 응답 본문 없이 도구 호출과 완료 메시지만 남기도 한다.
+                        # 과거 질문의 표시만 복원하고 대기 중인 요청을 만들지 않는다.
+                        if (item['id'] and item.get('phase') == 'final_answer' and item.get('questions')
+                                and isinstance(item.get('content'), list)):
+                            parts = [p['text'] for p in item['content'] if isinstance(p, dict)
+                                     and p.get('type') in ('Text', 'text') and isinstance(p.get('text'), str)]
+                            if parts:
+                                typed_calls.add((current['turnId'], item['id']))
+                                items.append({'type': 'agentMessage', 'id': item['id'], 'phase': item['phase'],
+                                              'text': (join_text or '\n'.join)(parts), '_historicalQuestion': True})
                     elif item.get('type') not in ('UserMessage', 'AgentMessage', 'FileChange', 'fileChange', 'ImageView', 'imageView'):
                         entry = rollout_activity(item)
                         if entry:
@@ -1750,6 +1804,8 @@ class SessionStore:
                     # The response_item supplies display text; this separate
                     # persisted event supplies the native acceptance identity.
                     persisted_user_ids.append(item.get('client_id'))
+                    if previous_user is not None and clocks.turn_id == current['turnId']:
+                        _match_rollout_user(previous_user, item)
                 if (isinstance(item, dict) and item.get('type') in ('ImageView', 'imageView', 'FileChange', 'fileChange')
                         and payload.get('thread_id', thread_id) == thread_id):
                     if current is None and item.get('type') in ('ImageView', 'imageView') and not payload.get('turn_id'):
@@ -1772,6 +1828,10 @@ class SessionStore:
                                 '_timestampSource': 'rollout-response-item'}
                     if role == "user":
                         items.append({**identity, "type": "userMessage", "content": payload.get("content", []), "timestamp": record.get("timestamp")})
+                        if (current['turnId'] and current['turnId'] != 'history'
+                                and payload.get('thread_id', thread_id) == thread_id
+                                and payload.get('turn_id', current['turnId']) == current['turnId']):
+                            pending_user = items[-1]
                     else:
                         texts = [x.get('text', '') for x in payload.get('content', []) if isinstance(x, dict)]
                         text = (join_text or '\n'.join)(texts)
@@ -1813,6 +1873,7 @@ class SessionStore:
                 turn['items'] = [item for item in turn['items'] if not (item.get('type') in
                                  ('function_call', 'custom_tool_call', 'function_call_output', 'custom_tool_call_output')
                                  and (turn['turnId'], item.get('call_id')) in typed_calls)]
+                turn['items'] = _merge_rollout_questions(turn['items'])
         if saved_citations:
             for turn in turns:
                 for item in turn['items']:

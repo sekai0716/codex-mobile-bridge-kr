@@ -1,24 +1,63 @@
 'use strict';
 
+// 읽기 전용 요청에만 사용한다. 인증 실패, 취소, 변경된 커서는 재전송하지 않는다.
+function transientChatRead(error){
+  if(!error||error.name==='AbortError'||error.code==='read_cancelled')return false;
+  if(error.status)return [408,502,503,504,522,523,524,530].includes(error.status);
+  return ['sync_read_timeout','read_timeout','read_interrupted'].includes(error.code)||
+    !error.code&&error.name==='TypeError'&&/fetch|network|load failed/i.test(error.message);
+}
+
+// 같은 턴에서 두 창에 각각 빠진 대화만 병합한다. 작업 묶음은 바로 앞의 대화에
+// 귀속된다. 두 창의 공통 메시지 직후에 온 작업도 다음 대화 전에 붙인다.
+function appendTurnGap(merged,held,added){
+  const process=row=>row.kind==='processPage'||row.role==='activity'||row.role==='reasoning';
+  let i=0,j=0;
+  while(i<held.length&&j<added.length){
+    const left=held[i],right=added[j];
+    // 시각이 같거나 모호하면 기존 순서를 유지한다. 어느 창의 내부 순서도 바꾸지 않는다.
+    if(!process(left)&&(process(right)||chatMessageDate(right.timestamp)?.getTime()<chatMessageDate(left.timestamp)?.getTime()))
+      merged.push(added[j++]);
+    else merged.push(held[i++]);
+  }
+  merged.push(...held.slice(i),...added.slice(j));
+}
+
 // Sync pages have native order within one window. Rejoin windows by stable row
 // identity so a changed process length cannot move older rows past a live turn.
-function mergeChatSyncRows(loaded,incoming,{older=false,range=false,current}={}){
+function mergeChatSyncRows(loaded,incoming,{older=false,range=false,current,process=false}={}){
   const positions=new Map(loaded.map((row,index)=>[row.key,index]));
   const keys=new Set(incoming.map(row=>row.key));
   const retained=(start,end)=>loaded.slice(start,end).filter(row=>!keys.has(row.key));
   const merged=[];
   let boundary=0,pending=[];
+  // 부분 완료 응답은 기존 질문과 작업을 생략할 수 있다. 공통 행 다음의 같은 턴을
+  // 먼저 마무리한 뒤 다음 턴으로 넘어간다. 과거 페이지와 작업 내부의 커서는 별개다.
+  function appendGap(end){
+    const turn=loaded[boundary-1]?.turnId;
+    if(!older&&!process&&turn&&turn!=='history'&&pending.length&&boundary<end){
+      let split=boundary,continuation=0;
+      while(split<end&&loaded[split].turnId===turn)split++;
+      while(continuation<pending.length&&pending[continuation].turnId===turn)continuation++;
+      appendTurnGap(merged,retained(boundary,split),pending.slice(0,continuation));
+      merged.push(...retained(split,end),...pending.slice(continuation));
+    }else if(end===loaded.length)merged.push(...pending,...retained(boundary));
+    else merged.push(...retained(boundary,end),...pending);
+    pending=[];
+  }
   for(const row of incoming){
     const position=positions.get(row.key);
     if(position===undefined){pending.push(row);continue;}
     if(position>=boundary){
-      merged.push(...retained(boundary,position));boundary=position+1;
+      appendGap(position);boundary=position+1;
+    }else{
+      merged.push(...pending);pending=[];
     }
-    merged.push(...pending,row);pending=[];
+    merged.push(row);
   }
   if(!boundary&&range&&loaded.length)return loaded;
   if(!boundary&&!older)merged.push(...loaded,...pending);
-  else merged.push(...pending,...retained(boundary));
+  else appendGap(loaded.length);
   if(!current?.size)return merged;
   // 늦은 기록은 새 행을 보충하되, 이미 표시한 행을 최신 창의 기준점 너머로 옮기지 않는다.
   let lastLoaded=-1,lastCurrent=-1;
@@ -61,20 +100,36 @@ function insertChatSyncHistory(loaded,incoming,positions){
 
 // 전송 ID와 턴의 첫 질문을 따로 색인한다. 각 창에서 유일한 항목만 연결할 수 있다.
 function chatSyncUserIndex(rows){
-  const requests=new Map(),openings=new Map();
+  const requests=new Map(),openings=new Map(),processes=new Map();
   const add=(map,key,row)=>map.set(key,map.has(key)?null:row);
-  for(const row of rows){
+  for(const [index,row] of rows.entries()){
     if(row.role!=='user'||!['userMessage','steeringUserMessage'].includes(row.kind)||
       typeof row.turnId!=='string'||!row.turnId)continue;
     if(typeof row.requestId==='string'&&row.requestId)add(requests,JSON.stringify([row.turnId,row.requestId]),row);
     if(['placeholder','confirmed'].includes(row.openingSource)&&row.originalQuestion===true&&row.kind==='userMessage'&&row.interaction!=='response'&&
-      row.turnId!=='history')add(openings,row.turnId,row);
+      row.turnId!=='history'){
+      add(openings,row.turnId,row);
+      const next=rows[index+1];
+      if(next?.kind==='processPage'&&next.turnId===row.turnId)processes.set(row.key,next);
+    }
   }
-  return {requests,openings};
+  return {requests,openings,processes};
+}
+
+// 구버전 기록은 ISO 시각과 응답 ID를, 원본 인덱스는 밀리초와 접수 ID를 보낸다.
+// 같은 턴의 유일한 첫 입력끼리 두 시각의 초 단위와 전체 본문까지 일치할 때만 연결한다.
+function legacyChatOpeningPair(a,b){
+  if(a.openingSource!=='confirmed'||b.openingSource!=='confirmed'||!!a.requestId===!!b.requestId)return false;
+  const [native,saved]=a.requestId?[a,b]:[b,a];
+  const matches=(ms,iso)=>Number.isFinite(ms)&&ms>0&&typeof iso==='string'&&
+    Math.floor(ms/1000)===Math.floor(chatMessageDate(iso)?.getTime()/1000);
+  return matches(native.turnStartedAt,saved.turnStartedAt)&&matches(native.timestamp,saved.timestamp)&&
+    !a.truncated&&!b.truncated&&!a.attachments?.length&&!b.attachments?.length&&
+    typeof a.text==='string'&&a.text.length>0&&a.text===b.text;
 }
 
 // 저장 입력과 스티어링은 전송 ID로, ID가 없는 임시 입력과 확정 입력은 첫 질문으로 연결한다.
-// 본문 일치 여부는 사용하지 않으며 같은 창에 공존하는 두 행은 그대로 보존한다.
+// 같은 창에 공존하는 두 행은 그대로 보존한다.
 function chatSyncUserAliases(previous,incoming){
   const next=chatSyncUserIndex(incoming),aliases=new Map();
   if(!previous.length||!next.requests.size&&!next.openings.size)return aliases;
@@ -90,7 +145,8 @@ function chatSyncUserAliases(previous,incoming){
     if(!distinct(oldRow,newRow)||oldRow.requestId&&newRow.requestId&&oldRow.requestId!==newRow.requestId)continue;
     // 일부 기록에서 같은 턴의 다른 입력도 첫 행으로 표시될 수 있다. 서버가 확인한 한 쌍만 교체한다.
     if(!(oldRow.openingSource==='placeholder'&&newRow.openingSource==='confirmed'||
-         oldRow.openingSource==='confirmed'&&newRow.openingSource==='placeholder'))continue;
+         oldRow.openingSource==='confirmed'&&newRow.openingSource==='placeholder'||
+         legacyChatOpeningPair(oldRow,newRow)))continue;
     // 명시된 전송 ID가 다른 입력에도 연결되면 첫 질문이라는 정보보다 우선한다.
     const request=oldRow.requestId||newRow.requestId;
     if(request){
@@ -98,6 +154,9 @@ function chatSyncUserAliases(previous,incoming){
       if(prior.requests.has(id)&&prior.requests.get(id)!==oldRow||next.requests.has(id)&&next.requests.get(id)!==newRow)continue;
     }
     aliases.set(oldRow.key,newRow);
+    // 첫 질문의 키가 바뀌면 그 질문 직후의 작업 묶음 키도 함께 바뀐다.
+    const before=prior.processes.get(oldRow.key),after=next.processes.get(newRow.key);
+    if(distinct(before,after))aliases.set(before.key,after);
   }
   return aliases;
 }
@@ -417,15 +476,25 @@ class ChatTimelineSync {
     const read=this.olderRead={controller:new AbortController(),observed:new Map()};
     const {signal}=read.controller;
     const current=()=>!signal.aborted&&this.active()&&this.olderRead===read;
+    const older=async cursor=>{
+      const request=()=>this.read('older',{before:cursor,limit},'manual',signal);
+      try{return await request();}
+      catch(error){
+        if(!current()||!transientChatRead(error)||this.target.offline||window.OfflineChatReader?.enabled)throw error;
+        await new Promise(resolve=>setTimeout(resolve,500));
+        if(!current()||window.OfflineChatReader?.enabled)throw error;
+        return request();
+      }
+    };
     try{
-      let page=await this.read('older',{before,limit},'manual',signal);
+      let page=await older(before);
       if(!current())return;
       if(page?.reset){
         // 무효 커서는 기록의 끝이 아니다. 최신 응답의 커서만 사용해 읽던 범위를 유지한다.
         const recent=await this.read('recent',{},'manual',signal);
         if(!current())return;
         if(recent?.before){
-          page=await this.read('older',{before:recent.before,limit},'manual',signal);
+          page=await older(recent.before);
           // 서로 겹치지 않는 새 창을 과거 기록 앞에 잘못 붙이지 않는다.
           if(recent.before!==this.rows[0]?.key){
             const keys=new Set(this.rows.map(row=>row.key));
@@ -499,6 +568,19 @@ class ChatTimelineSync {
     let current=latest.size||observed?.size?new Map(this.rows.filter(row=>keepCurrent(row.key)).map(row=>[row.key,row])):null;
     // 늦은 기록이 최신 창과 겹치면 현재 행의 내용과 삭제 여부를 유지한다.
     for(const key of deleted)if(keepCurrent(key))deleted.delete(key);
+    // 범위의 끝점이 사라져 초기화된 응답에는 질문과 최종 답변 사이의 구간이 없다.
+    // 같은 턴에 후속 답변이 있으면 기존 질문은 실제 범위에서 삭제가 확인될 때까지 보존한다.
+    if(history&&range&&page.reset&&deleted.size){
+      const answers=new Map();
+      for(const row of this.recent||[])if(row.role==='assistant'&&row.phase==='final_answer'&&row.turnId)
+        answers.set(row.turnId,row);
+      for(const row of this.rows){
+        if(!deleted.has(row.key)||row.role!=='assistant'||row.phase!=='final_answer')continue;
+        const answer=answers.get(row.turnId);
+        if(answer?.turnStatus==='completed'&&chatMessageDate(row.timestamp)?.getTime()<
+           chatMessageDate(answer.timestamp)?.getTime())deleted.delete(row.key);
+      }
+    }
     // A local archive has its own range cursors. Its rows may still have the
     // same native identities, which are sufficient to preserve on-screen order.
     const keepRow=key=>!deleted.has(key)&&(!observed?.has(key)||current?.has(key)&&observed.get(key));
@@ -513,11 +595,22 @@ class ChatTimelineSync {
       }
       input.sort((a,b)=>a.order-b.order);
     }
-    const prior=[];
+    const prior=[],displayReceipts=new Map();
     for(const row of this.rows){
       const original=aliases?.get(row.key)||row;
       if(!deleted.has(original.key))prior.push(original);
+      // 구형 창으로 바뀌어도 표시 중인 입력의 확인 카드를 다시 띄우지 않는다.
+      // 실제 영수증과 구분해 이후 ID 대조, 편집, 전송 결과 판정에는 쓰지 않는다.
+      if(!history&&!cached&&row.openingSource==='confirmed'&&original.openingSource==='confirmed'&&
+         !original.requestId&&(row.requestId||row.displayRequestId))
+        displayReceipts.set(original.key,row);
     }
+    if(displayReceipts.size)input=input.map(row=>{
+      const previous=displayReceipts.get(row.key);
+      if(!previous||row.requestId||row.turnId!==previous.turnId||row.text!==previous.text||
+         row.originalQuestion!==true||row.openingSource!=='confirmed')return row;
+      return {...row,displayRequestId:previous.requestId||previous.displayRequestId};
+    });
     if(history){
       // 삭제가 확인된 행은 기준점에서 제외하고, 남아 있는 최신 행에만 저장 키를 연결한다.
       const original=chatSyncUserAliases(input,prior);
@@ -530,9 +623,11 @@ class ChatTimelineSync {
     const overlap=input.some(row=>prior.some(previous=>previous.key===row.key));
     this.rows=mergeChatSyncRows(prior,input,{older:history,range,current});
     const activeKeys=new Set(this.rows.map(row=>row.key));
-    const openReplacements=new Set();
+    const openReplacements=new Set(),expandedAliases=new Set();
     for(const [key,group] of this.processes)if(!activeKeys.has(key)){
       const status=this.turns.get(group.turnId)?.status;
+      // 입력이 확정되면 직후 작업만 새 커서에서 다시 연다. 다른 묶음은 펼치지 않는다.
+      if(group.open&&aliases?.has(key))expandedAliases.add(aliases.get(key).key);
       if(!cached&&(!history||range)&&deleted.has(key)&&group.open&&(status==='completed'||chatTurnStopped(status)))
         openReplacements.add(group.turnId);
       this.cancelProcess(group);this.processes.delete(key);
@@ -545,12 +640,12 @@ class ChatTimelineSync {
       }
       for(const descriptor of turn.processes||[]){
         if(!activeKeys.has(descriptor.key))continue;
-        const group=this.processes.get(descriptor.key)||{rows:[],turnId:turn.id,open:false};
+        const group=this.processes.get(descriptor.key)||{rows:[],turnId:turn.id,open:expandedAliases.has(descriptor.key)};
         if(!history||!group.cursor||!keepCurrent(descriptor.key)){
           if(group.cursor&&group.cursor!==descriptor.processCursor){
             this.cancelProcess(group);group.previous=null;group.next=null;group.loadedVersion=null;
             group.latestPrefixes=null;group.edgePrefix=null;
-            group.recoveredAt=null;group.error=null;group.recovering=false;
+            group.recoveredAt=null;group.error=null;group.recovering=false;group.denied=false;
             group.rows=group.rows.filter(row=>!group.provisional?.has(row.key));
             group.provisional=null;
           }
@@ -598,14 +693,16 @@ class ChatTimelineSync {
       const group=this.processes.get(row.key);
       if(!group)continue;
       const marker={...row,role:'activity',kind:'syncProcessPage',id:undefined,processKey:row.key};
-      const filling=this.processLoading(group);
+      const filling=this.processLoading(group),slow=!!(group.backfill?.slow||group.loading?.slow);
       append({...marker,key:'process-earlier:'+row.key,pageDirection:'earlier',pageVisible:!!group.previous&&!filling});
       for(const step of group.rows)append(step);
-      append({...marker,key:'process-later:'+row.key,pageDirection:'later',pageVisible:!!group.next||!!group.error||!!filling,pageError:!!group.error,pageLoading:!!filling});
+      append({...marker,key:'process-later:'+row.key,pageDirection:'later',pageVisible:!!group.next||!!group.error||!!filling,
+        pageError:!!group.error,pageLoading:!!filling,pageSlow:!!filling&&slow});
     }
     return rows;
   }
-  processLoading(group){return !!(group.open&&!group.error&&(group.loading||group.backfill||group.filling)&&(group.previous||group.next));}
+  processLoading(group){return !!(group.open&&!group.error&&(group.loading||group.backfill||group.filling)&&
+    (group.previous||group.next||group.loading?.slow||group.backfill?.slow));}
   settleProcessProjection(key,group,wasLoading){
     if(!wasLoading||this.processLoading(group)||this.processes.get(key)!==group)return;
     // 백그라운드나 목록에서 완료되면 다음에 같은 채팅을 표시할 때 로딩 표시를 정리한다.
@@ -620,6 +717,7 @@ class ChatTimelineSync {
     for(const [key,group] of this.processes){
       const turn=this.turns.get(group.turnId),status=turn?.completionKnown===false&&turn.status==='completed'?undefined:turn?.status;
       if(status==='inProgress')group.open=true;
+      if(group.denied||group.error==='recent'&&group.failedVersion===group.version)continue;
       if((status==='inProgress'||chatTurnStopped(status)&&group.runningWindow)&&group.loadedVersion!==group.version){
         this.readProcess(key,'recent',this.target.offline?'manual':'live');
       }else if(status!=='inProgress'&&!group.loadedVersion&&(status!=='completed'||!this.rows.some(row=>
@@ -647,9 +745,9 @@ class ChatTimelineSync {
     if(prior&&prefixes)group.rows=[];
     return false;
   }
-  async readProcess(key,direction,source='manual'){
+  async readProcess(key,direction,source='manual',retry=false){
     const group=this.processes.get(key);
-    if(!group?.cursor||group.recovering&&group.error||this.host.cached&&!this.target.offline||!this.active())return;
+    if(!group?.cursor||group.denied||group.recovering&&group.error||this.host.cached&&!this.target.offline||!this.active())return;
     // 이전 경계를 검증할 수 있을 때만 최신 요청과 이전 요청을 하나씩 병행한다.
     const backfill=direction==='earlier'&&!!group.edgePrefix&&!this.target.offline;
     const slot=backfill?'backfill':'loading',previous=group[slot],version=group.version;
@@ -660,14 +758,29 @@ class ChatTimelineSync {
     previous?.controller.abort();
     const status=this.turns.get(group.turnId)?.status;
     const query={key:group.cursor,...(direction==='earlier'?{before:group.previous,limit:100}:direction==='later'?{after:group.next,limit:100}:
-      status==='inProgress'||chatTurnStopped(status)&&group.runningWindow?{after:'latest'}:{})};
+      status==='inProgress'||chatTurnStopped(status)&&group.runningWindow?{after:'latest'}:
+      status==='completed'&&group.open&&!this.target.offline?{limit:100}:{})};
     const current=()=>!controller.signal.aborted&&this.active()&&group[slot]===loading&&
       group.cursor===query.key&&this.processes.get(key)===group;
     const sameEdge=page=>!backfill||group.previous===query.before&&page?.processPrefixes?.[query.before]===group.edgePrefix;
+    // 느린 조회도 계속 받을 수 있게 둔다. 사용자가 직접 다시 시도할 때만 해당 조회를 교체한다.
+    const slow=setTimeout(()=>{
+      if(!current())return;
+      loading.slow=true;
+      if(group.open)this.paint({process:true});
+    },4000);
     try{
       const page=await this.read('process',query,source,controller.signal,
         result=>current()&&group.version===version&&sameEdge(result));
-      if(!page||!current())return;
+      if(!current())return;
+      if(!page){
+        // 첫 페이지가 폐기되면 이전·다음 커서도 없다. 빈 묶음 안에 다시 읽을 경로를 남긴다.
+        if(direction==='recent'&&group.version===version&&!group.error&&!group.previous&&!group.next){
+          group.error=direction;group.failedVersion=version;
+          this.paint({process:true});
+        }
+        return;
+      }
       const currentVersion=group.version===version;
       if(!sameEdge(page))
         throw Object.assign(Error('Process history changed'),{code:'sync_cursor_changed'});
@@ -696,7 +809,7 @@ class ChatTimelineSync {
         for(const key of group.provisional)deleted.add(key);
         group.provisional=null;
       }
-      group.rows=mergeChatSyncRows(group.rows.filter(row=>!deleted.has(row.key)),incoming,{older:direction==='earlier'});
+      group.rows=mergeChatSyncRows(group.rows.filter(row=>!deleted.has(row.key)),incoming,{older:direction==='earlier',process:true});
       if(currentVersion||backfill){
         if(direction==='recent'&&!joined||direction==='earlier'){
           group.previous=page.previous;
@@ -707,21 +820,39 @@ class ChatTimelineSync {
       }
       if(direction==='recent')group.loadedVersion=version;
       group.runningWindow||=query.after==='latest';
-      if(group.error===direction||currentVersion&&direction==='recent'&&!joined)group.error=null;
+      if(!group.denied&&(group.error===direction||currentVersion&&direction==='recent'&&!joined))group.error=null;
       this.paint({process:true});
     }catch(error){
-      if(current()&&(group.version===version||backfill)){
+      const denied=error.status===401||error.status===403;
+      if(current()&&!group.denied&&(denied||group.version===version||backfill)){
         group.error=direction;
-        if(error.code==='sync_cursor_changed'){
+        group.failedVersion=version;
+        // 최신 페이지와 이전 페이지가 병행돼도 권한 거부는 다른 요청의 복구로 지우지 않는다.
+        if(denied){
+          group.denied=true;group.recovering=false;
+          clearTimeout(group.retryTimer);
+        }else if(error.code==='sync_cursor_changed'){
           group.previous=null;group.next=null;group.loadedVersion=null;group.recovering=true;
           group.edgePrefix=null;group.latestPrefixes=null;
           if(group.recoveredAt!==(this.version||group.version)){
             this.needsRefresh=true;this.cancelWatch();this.wake?.();
           }
+        }else if(!retry&&group.open&&!this.target.offline&&!window.OfflineChatReader?.enabled&&transientChatRead(error)){
+          clearTimeout(group.retryTimer);
+          group.retryTimer=setTimeout(()=>{
+            group.retryTimer=null;
+            if(!group.open||group.denied||!this.active()||this.processes.get(key)!==group||group.cursor!==query.key||
+               group.error!==direction||group[slot]||window.OfflineChatReader?.enabled)return;
+            if(direction==='earlier'&&group.previous!==query.before||direction==='later'&&group.next!==query.after)return;
+            group.error=null;
+            void this.readProcess(key,direction,'manual',true);
+            this.paint({process:true});
+          },800);
         }
         this.paint({process:true});
       }
     }finally{
+      clearTimeout(slow);
       if(group[slot]===loading){
         const wasLoading=this.processLoading(group);
         group[slot]=null;
@@ -733,12 +864,17 @@ class ChatTimelineSync {
   async fillProcess(key){
     const group=this.processes.get(key);
     if(!group||group.filling||group.loading||group.backfill||group.error)return;
-    const filling=group.filling={};
+    const filling=group.filling={},seen=new Set();
     try{
       while(group.open&&group.filling===filling&&this.processes.get(key)===group&&this.active()&&(!this.host.cached||this.target.offline)){
         const direction=group.loadedVersion!==group.version?'recent':group.previous?'earlier':group.next?'later':null;
         if(!direction||group.error||group.loading||group.backfill)break;
         const before=JSON.stringify([group.version,group.loadedVersion,group.previous,group.next]);
+        if(seen.has(before)){
+          group.error=direction;group.failedVersion=group.version;
+          this.paint({process:true});break;
+        }
+        seen.add(before);
         await this.readProcess(key,direction);
         if(before===JSON.stringify([group.version,group.loadedVersion,group.previous,group.next]))break;
       }
@@ -752,10 +888,20 @@ class ChatTimelineSync {
   }
   processAction(key,direction){
     const group=this.processes.get(key);if(!group)return;
-    const requested=group.error||direction;
+    const slot=group.backfill?.slow?'backfill':group.loading?.slow?'loading':null;
+    if(!slot&&!group.error&&(group.backfill||group.loading||group.filling))return;
+    clearTimeout(group.retryTimer);
+    const requested=group.error||(slot?group[slot].direction:direction);
+    if(slot&&!group.error){
+      const stalled=group[slot];
+      group[slot]=null;group.filling=null;
+      stalled.controller.abort();
+    }
     const lostCursor=requested==='earlier'&&!group.previous||requested==='later'&&!group.next;
     group.open=true;group.recovering=false;group.recoveredAt=null;
+    group.error=null;group.denied=false;
     this.readProcess(key,lostCursor?'recent':requested);
+    this.paint({process:true});
   }
   disclosure(turnId,open){
     const status=this.turns.get(turnId)?.status;
@@ -763,6 +909,7 @@ class ChatTimelineSync {
     for(const [key,group] of this.processes){
       if(group.turnId!==turnId)continue;
       if(!open&&this.processLoading(group))reset=true;
+      if(open&&!group.open&&(group.loading?.slow||group.backfill?.slow))reset=true;
       group.open=open;
       if(!open&&status==='completed'&&(group.runningWindow||group.loading||group.backfill)){
         group.rows=[];group.previous=null;group.next=null;group.runningWindow=false;group.loadedVersion=null;
@@ -804,6 +951,7 @@ class ChatTimelineSync {
     history?.controller.abort();older?.controller.abort();
   }
   cancelProcess(group){
+    clearTimeout(group.retryTimer);
     const {loading,backfill}=group;
     group.loading=null;group.backfill=null;group.filling=null;
     loading?.controller.abort();backfill?.controller.abort();
@@ -835,7 +983,7 @@ class ChatTimelineSync {
     history?.controller.abort();this.wake?.();
   }
   resume(){
-    for(const group of this.processes.values())if(group.open&&group.error){
+    for(const group of this.processes.values())if(group.open&&group.error&&!group.denied){
       group.error=null;group.loadedVersion=null;group.previous=null;group.next=null;group.recoveredAt=null;
       group.edgePrefix=null;group.latestPrefixes=null;
     }

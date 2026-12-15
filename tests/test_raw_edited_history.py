@@ -61,6 +61,78 @@ class RawEditedHistoryTests(unittest.TestCase):
         return patch.object(self.store, 'get',
                             return_value={'id': THREAD, 'cwd': '/fixture', 'rollout_path': str(path or self.path)})
 
+    def test_saved_opening_and_question_share_native_keys_with_the_live_turn(self):
+        prompt = record('response_item', type='message', role='user', id='response-id',
+                        content=[{'type': 'input_text', 'text': 'Start'}])
+        user = {'type': 'UserMessage', 'id': 'native-id', 'client_id': OLD_RECEIPT,
+                'content': [{'type': 'text', 'text': 'Start'}]}
+        question = {'type': 'AgentMessage', 'id': 'ask', 'phase': 'final_answer',
+                    'questions': [{'question': 'Which?'}], 'content': [{'type': 'Text', 'text': 'Which?'}]}
+        records = [event('task_started', turn_id='a'), prompt,
+                   event('item_completed', turn_id='a', completed_at_ms=1234567890000, item=user),
+                   record('response_item', type='function_call', name='request_user_input_async', call_id='ask'),
+                   event('item_completed', turn_id='a', item=question),
+                   record('event_msg', type='item_completed', turn_id='a', item={**question, 'id': 'other'}, thread_id=SEGMENT),
+                   record('response_item', type='message', id='final', role='assistant', phase='final_answer',
+                          content=[{'type': 'output_text', 'text': 'Done'}])]
+        self.path.write_bytes(jsonl(records))
+        with self.metadata():
+            state = self.store.history(THREAD)
+        items = state['turns'][0]['items']
+        self.assertEqual([row['id'] for row in items], ['native-id', 'ask', 'final'])
+        self.assertEqual(items[0]['client_id'], OLD_RECEIPT)
+        self.assertEqual(items[0]['timestamp'], 1234567890000)
+        self.assertEqual(items[0]['content'], prompt['payload']['content'])
+        self.assertEqual((items[1]['type'], items[1]['phase'], items[1]['text']),
+                         ('agentMessage', 'final_answer', 'Which?'))
+        self.assertEqual(state['requests'], [])
+
+    def test_question_survives_a_blank_response_in_either_record_order(self):
+        question = event('item_completed', turn_id='a', item={'type': 'AgentMessage', 'id': 'ask',
+                         'questions': [{'title': 'Which?'}], 'phase': 'final_answer',
+                         'content': [{'type': 'Text', 'text': 'Which?'}]})
+        for text in ('', 'Updated'):
+            response = record('response_item', type='message', id='ask', role='assistant',
+                              content=[{'type': 'output_text', 'text': text}])
+            blank = record('response_item', type='agent_message', id='ask', text='')
+            for pair in ([response, question], [question, response], [question, question, response],
+                         [question, blank, response], [response, question, blank, question],
+                         [response, blank, question], [response, response, question]):
+                with self.subTest(text=text, order=[row['payload']['type'] for row in pair]):
+                    state = SessionStore._decode_history(THREAD, {'cwd': '/fixture'},
+                                                         [event('task_started', turn_id='a'), *pair], True)
+                    self.assertEqual([(row['text'], row['phase']) for row in state['turns'][0]['items']],
+                                     [(text or 'Which?', 'final_answer')])
+
+    def test_repeated_question_id_is_scoped_to_its_turn_and_preserves_other_replies(self):
+        answer = record('response_item', type='agent_message', id='same', text='Progress', phase='commentary')
+        question = event('item_completed', turn_id='a', item={'type': 'AgentMessage', 'id': 'same',
+                         'questions': [{'title': 'Which?'}], 'phase': 'final_answer',
+                         'content': [{'type': 'Text', 'text': 'Which?'}]})
+        records = [event('task_started', turn_id='a'), question, question, event('task_started', turn_id='b'),
+                   answer, answer, record('response_item', type='agent_message', text='Progress')]
+        state = SessionStore._decode_history(THREAD, {'cwd': '/fixture'}, records, True)
+        self.assertEqual([[item['text'] for item in turn['items']] for turn in state['turns']],
+                         [['Which?'], ['Progress', 'Progress', 'Progress']])
+
+    def test_unrelated_completions_cannot_rekey_a_saved_input(self):
+        user = {'type': 'UserMessage', 'id': 'native', 'client_id': OLD_RECEIPT,
+                'content': [{'type': 'text', 'text': 'Same'}]}
+        prompt = record('response_item', type='message', role='user', id='original',
+                        content=[{'type': 'input_text', 'text': 'Same'}])
+        for followup in ([event('item_completed', turn_id='b', item=user)],
+                         [record('event_msg', type='item_completed', turn_id='a', item=user, thread_id=SEGMENT)],
+                         [event('item_completed', turn_id='a', item={**user, 'content': []})],
+                         [event('item_completed', turn_id='a', item={**user, 'content': [
+                             *user['content'], {'type': 'image', 'url': 'file:///fixture/other.png'}]})],
+                         [event('token_count'), event('item_completed', turn_id='a', item=user)]):
+            with self.subTest(followup=followup):
+                state = SessionStore._decode_history(THREAD, {'cwd': '/fixture'},
+                                                     [event('task_started', turn_id='a'), prompt, *followup], True)
+                first = state['turns'][0]['items'][0]
+                self.assertEqual(first['id'], 'original')
+                self.assertNotIn('client_id', first)
+
     def test_raw_rollback_replaces_only_its_suffix_in_full_and_bounded_history(self):
         old_stamp, new_stamp = '2026-01-01T01:00:00Z', '2026-01-01T02:00:00Z'
         self.path.write_bytes(jsonl([

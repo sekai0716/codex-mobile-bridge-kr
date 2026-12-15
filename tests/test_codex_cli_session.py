@@ -1252,6 +1252,44 @@ class CliSessionTests(unittest.TestCase):
         self.assertEqual(view['turns'][0]['messages'][0]['role'], 'error')
         self.assertEqual(view['turns'][0]['messages'][0]['text'], 'Tool failed')
 
+    def test_partial_completion_keeps_question_and_steering_in_stream_order(self):
+        user = {'id': 'first', 'type': 'userMessage', 'clientId': 'client', 'content': []}
+        question = {'id': 'ask', 'type': 'agentMessage', 'phase': 'final_answer', 'text': 'Which?'}
+        guide = {'id': 'guide', 'type': 'steeringUserMessage', 'status': 'accepted', 'input': []}
+        answer = {'id': 'answer', 'type': 'agentMessage', 'phase': 'final_answer', 'text': 'Done'}
+        self.fake.thread['turns'] = [{'id': 'turn-1', 'status': 'inProgress',
+                                      'items': [user, question, guide, {**answer, 'text': 'Do'}]}]
+        self.sessions.attach('thread-a', explicit=True)
+        for incoming in ([answer], [user, answer], [user, question, guide, answer]):
+            self.sessions._event({'method': 'turn/completed', 'params': {
+                'threadId': 'thread-a', 'turn': {'id': 'turn-1', 'status': 'completed', 'items': incoming}}})
+            self.assertEqual(self.states[-1][1]['turns'][0]['items'], [user, question, guide, answer])
+
+    def test_omitted_question_stays_visible_without_reopening_a_request(self):
+        question = {'id': 'ask', 'type': 'agentMessage', 'phase': 'final_answer', 'text': 'Which?',
+                    'questions': [{'title': 'Which?', 'options': ['A', 'B']}]}
+        answer = {'id': 'answer', 'type': 'agentMessage', 'text': 'Done', 'phase': 'final_answer'}
+        self.fake.thread['turns'] = [{'id': 'turn-1', 'status': 'inProgress', 'items': [question]}]
+        self.sessions.attach('thread-a', explicit=True)
+        self.sessions._event({'method': 'turn/completed', 'params': {
+            'threadId': 'thread-a', 'turn': {'id': 'turn-1', 'status': 'completed', 'items': [answer]}}})
+        view = normalize_state(self.states[-1][1])
+        self.assertEqual([row['text'] for row in view['turns'][0]['messages']], ['Which?', 'Done'])
+        self.assertEqual(view['requests'], [])
+        self.assertIn('questions', question)
+
+    def test_completion_reconciles_unique_steering_receipts_without_merging_other_inputs(self):
+        user = {'id': 'open', 'type': 'userMessage', 'content': []}
+        guide = {'id': 'guide', 'type': 'steeringUserMessage', 'clientId': 'request', 'status': 'accepted', 'input': []}
+        saved = {'id': 'saved', 'type': 'userMessage', 'client_id': 'request', 'content': []}
+        answer = {'id': 'answer', 'type': 'agentMessage', 'text': 'Done'}
+        for previous, incoming in [(guide, saved), (saved, guide)]:
+            merged = self.sessions._completed_items('turn', [user, previous], [user, incoming, answer])
+            self.assertEqual(merged, [user, incoming, answer])
+            another = {**incoming, 'id': 'another'}
+            ambiguous = self.sessions._completed_items('turn', [user, previous], [user, incoming, another, answer])
+            self.assertEqual(ambiguous, [user, previous, incoming, another, answer])
+
     def test_completed_turn_keeps_user_item_omitted_from_event(self):
         self.fake.thread['turns'] = [{'id': 'turn-1', 'status': 'inProgress', 'items': [
             {'id': 'user-1', 'type': 'userMessage', 'content': [{'type': 'text', 'text': 'Hello'}]},

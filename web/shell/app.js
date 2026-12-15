@@ -2029,7 +2029,8 @@ function renderQueue(rows){
     const visible=new Set();
     if(!timeline.cached&&state?.connected&&!state.loadingHistory&&state.draftAccountIdentity===timeline.meta?.draftAccountIdentity){
       for(const item of messages){
-        if(item.role==='user'&&item.requestId&&['userMessage','steeringUserMessage'].includes(item.kind))visible.add(item.requestId);
+        const receipt=item.requestId||item.displayRequestId;
+        if(item.role==='user'&&receipt&&['userMessage','steeringUserMessage'].includes(item.kind))visible.add(receipt);
       }
     }
     for(const [id,card] of uncertain)card.hidden=visible.has(id);

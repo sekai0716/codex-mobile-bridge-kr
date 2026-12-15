@@ -146,6 +146,57 @@ class TimelineSyncTests(unittest.TestCase):
         self.assertEqual(warm['unchanged'], [question['key']])
         self.assertEqual(warm['index'][0]['requestId'], 'submitted-once')
 
+    def test_saved_tail_fills_an_answer_after_a_known_question_before_next_input(self):
+        from bridge.app.service import LiveSession
+        from bridge.features.sessions.model import normalize_state
+
+        thread = test_bridge.THREAD
+        session = LiveSession(thread)
+        user = {'type': 'userMessage', 'id': 'open', 'content': [{'type': 'text', 'text': 'Start'}]}
+        ask = {'type': 'agentMessage', 'id': 'ask', 'phase': 'final_answer', 'text': 'Which?',
+               'questions': [{'title': 'Which?'}]}
+        final = {'type': 'agentMessage', 'id': 'final', 'phase': 'final_answer', 'text': 'Done'}
+        native = {'id': thread, 'turns': [{'turnId': 'a', 'status': 'inProgress', 'items': [user, ask]}]}
+        view = normalize_state(native)
+        for messages, expected in [([user, ask, final], ['Start', 'Which?', 'Done']),
+                                   ([user, final], ['Start', 'Which?']),
+                                   ([user, final, ask], ['Start', 'Which?'])]:
+            saved = {'id': thread, 'turns': [
+                {'turnId': 'a', 'status': 'completed', 'items': messages},
+                {'turnId': 'b', 'status': 'inProgress', 'items': [{**user, 'id': 'next'}]}]}
+            projected = Bridge._project_saved_tail(object(), session, view, native, saved, set())
+            self.assertEqual([[m['text'] for m in turn['messages']] for turn in projected['turns']], [expected, ['Start']])
+            self.assertEqual(projected['turns'][0]['status'], 'inProgress')
+            self.assertEqual(projected['requests'], view['requests'])
+        self.assertEqual(len(view['turns'][0]['messages']), 2)
+
+    def test_omitted_question_stays_inactive_and_allows_the_saved_final(self):
+        from bridge.app.service import LiveSession
+        from bridge.clients.codex.cli_session import CliSessions
+        from bridge.features.sessions.model import normalize_state
+
+        thread = test_bridge.THREAD
+        user = {'type': 'userMessage', 'id': 'open', 'content': [{'type': 'text', 'text': 'Start'}]}
+        ask = {'type': 'agentMessage', 'id': 'ask', 'phase': 'final_answer', 'text': 'Which?',
+               'questions': [{'title': 'Which?'}]}
+        final = {'type': 'agentMessage', 'id': 'final', 'phase': 'final_answer', 'text': 'Done'}
+        plain = {key: value for key, value in ask.items() if key != 'questions'}
+        saved = {'id': thread, 'turns': [
+            {'turnId': 'a', 'status': 'completed', 'items': [user, ask, final]},
+            {'turnId': 'b', 'status': 'inProgress', 'items': [{**user, 'id': 'next'}]}]}
+        restored = CliSessions._completed_items('a', [user, ask], [user])
+        for previous in ([user, ask], restored):
+            for incoming in ([], [plain], [dict(plain, questions=[])], [dict(plain, text='Changed')]):
+                with self.subTest(restored=previous is restored, incoming=incoming):
+                    updated = [CliSessions._merge_streamed_item(previous[1], row) for row in incoming]
+                    items = CliSessions._completed_items('a', previous, [user, *updated])
+                    native = {'id': thread, 'turns': [{'turnId': 'a', 'status': 'completed', 'items': items}]}
+                    projected = Bridge._project_saved_tail(object(), LiveSession(thread), normalize_state(native),
+                                                           native, saved, set())
+                    self.assertEqual(projected['requests'], [])
+                    expected = ['Start', 'Changed'] if items[1]['text'] == 'Changed' else ['Start', 'Which?', 'Done']
+                    self.assertEqual([[m['text'] for m in t['messages']] for t in projected['turns']], [expected, ['Start']])
+
     def test_saved_final_follows_native_only_progress(self):
         question = {'id': 'question', 'role': 'user', 'kind': 'userMessage'}
         progress = {'id': 'progress', 'role': 'assistant', 'kind': 'agentMessage', 'phase': 'commentary'}
