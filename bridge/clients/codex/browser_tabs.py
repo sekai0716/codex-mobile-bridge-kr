@@ -1,5 +1,6 @@
 """같은 채팅의 Codex 인앱 브라우저만 조회한다. 클라이언트의 코드나 URL은 받지 않는다."""
 import base64
+import hashlib
 import json
 import re
 import secrets
@@ -10,6 +11,7 @@ from uuid import UUID
 
 from .app_server import AppServerError, response_result
 from .ipc import DesktopIPC, IPCError
+from .ipc_json import StoredString
 
 
 def validate(thread_id, body):
@@ -81,6 +83,13 @@ def browser_call(send, thread_id, body, timeout):
     method = 'mcpServer/tool/call'
     try:
         result = response_result(method, params, send(method, params, timeout))
+        # 공식 CUA는 작업 밖에서 요청된 직접 조회를 거부한다. 거부 사유를
+        # 구분하되 실행 권한을 합성하거나 원본 도구 출력을 보내지 않는다.
+        if (isinstance(result, dict) and result.get('isError') is True and
+                isinstance(result.get('content'), list) and result['content'] and
+                isinstance(result['content'][0], dict) and
+                result['content'][0].get('text') == 'Cannot verify browser access without the current turn'):
+            return {'requiresTurn': True}
         if not isinstance(result, dict) or result.get('isError') or not isinstance(result.get('content'), list):
             raise ValueError()
         parts = result['content']
@@ -118,6 +127,93 @@ def browser_call(send, thread_id, body, timeout):
         raise AppServerError('Codex browser unavailable.') from exc
 
 
+def _captured_tabs(state, thread_id, wanted):
+    """공식 도구 완료 이벤트에서 확인한 목록과 그 탭의 마지막 화면만 사용한다."""
+    from bridge.features.sessions.model import ordered_turns
+    unavailable = IPCError('Codex browser unavailable.')
+    if not isinstance(state, dict) or state.get('id') != thread_id or state.get('hostId', 'local') != 'local':
+        raise unavailable
+    # 짧은 탭 번호는 다음 작업이나 브라우저에서 재사용된다. 같은 작업 안에서도
+    # 중간에 닫힌 탭의 이미지를 다시 열린 탭에 붙이지 않는다.
+    rows = None
+    turns = ordered_turns(state)
+    if not isinstance(turns, list):
+        raise unavailable
+    for turn in reversed(turns):
+        if (not isinstance(turn, dict) or not isinstance(turn.get('turnId'), str) or not turn['turnId']
+                or not isinstance(turn.get('items'), list)):
+            raise unavailable
+        for item in reversed(turn['items']):
+            if (not isinstance(item, dict) or item.get('type') != 'mcpToolCall' or
+                    item.get('server') != 'cua_repl' or item.get('tool') != 'js' or
+                    item.get('status') != 'completed' or item.get('error')):
+                continue
+            result = item.get('result')
+            if not isinstance(result, dict) or result.get('isError'):
+                continue
+            meta = result.get('_meta')
+            surface = meta.get('codex/toolSurface') if isinstance(meta, dict) else None
+            if (not isinstance(surface, dict) or surface.get('kind') != 'browserUse' or
+                    surface.get('backend') != 'iab' or 'openTabIds' not in surface):
+                continue
+            ids, browser = surface['openTabIds'], surface.get('browserId')
+            if (not valid_tab(browser) or not isinstance(ids, list) or len(ids) > 256 or
+                    not all(isinstance(tab, str) and re.fullmatch(r'[0-9]{1,16}', tab) for tab in ids)
+                    or len(set(ids)) != len(ids)):
+                raise unavailable
+            if rows is None:
+                owner = browser
+                scope = json.dumps([thread_id, turn['turnId'], browser]).encode()
+                prefix = 'capture:' + hashlib.sha256(scope).hexdigest()[:32] + ':'
+                rows = {tab: {'id': prefix + tab, 'number': tab} for tab in ids}
+                pending = set(ids)
+                images = {}
+            if browser != owner:
+                break
+            pending.intersection_update(ids)
+            if not pending:
+                break
+            shot = surface.get('screenshot')
+            if not isinstance(shot, dict) or not isinstance(shot.get('tabId'), str) or shot['tabId'] not in pending:
+                continue
+            tab = shot['tabId']
+            pending.remove(tab)
+            url = shot.get('url')
+            if (not isinstance(url, str) or not url.startswith(('data:image/jpeg;base64,', 'data:image/png;base64,'))
+                    or not isinstance(item.get('id'), str) or not item['id']):
+                continue
+            row = rows[tab]
+            when = item.get('completedAtMs')
+            if type(when) is int and 0 < when < 8640000000000000:
+                row['capturedAt'] = when
+            row['captureId'] = hashlib.sha256(item['id'].encode()).hexdigest()
+            images[row['id']] = url
+        if rows is not None:
+            break
+    if rows is None:
+        return {'tabs': [], 'captureOnly': True, 'noInventory': True}
+    payload = {'tabs': list(rows.values()), 'captureOnly': True}
+    if wanted not in images:
+        return payload
+    # 대형 IPC 문자열의 일반 표현은 잘린 미리보기다. 선택한 탭만 원본을 읽는다.
+    url = images[wanted]
+    if isinstance(url, StoredString):
+        url = url.read(16 * 1024 * 1024 + 32)
+    if not url:
+        raise unavailable
+    header, _, data = url.partition(',')
+    if header not in ('data:image/jpeg;base64', 'data:image/png;base64') or len(data) > 16 * 1024 * 1024:
+        raise unavailable
+    mime = header[5:-7]
+    try:
+        raw = base64.b64decode(data, validate=True)
+    except ValueError as exc:
+        raise unavailable from exc
+    if not raw.startswith(b'\x89PNG\r\n\x1a\n' if mime == 'image/png' else b'\xff\xd8\xff'):
+        raise unavailable
+    return {**payload, 'tabId': wanted, 'mime': mime, 'data': data}
+
+
 class BrowserTabs:
     """화면 조회가 채팅의 전송·승인 응답을 가로막지 않도록 별도 연결을 사용한다."""
     def __init__(self):
@@ -145,6 +241,7 @@ class BrowserTabs:
                 raise PermissionError('Select a local Codex desktop chat.')
             if not live.connected or live.runtime != 'desktop' or not bridge.ipc.is_shared_owner(owner):
                 raise IPCError('Codex browser unavailable.')
+            capture_only = getattr(live, 'browser_capture_owner', None) == owner
         with self.lock:
             if thread_id in self.pending:
                 raise IPCError('Codex browser busy.')
@@ -154,13 +251,37 @@ class BrowserTabs:
                 channel.connect(shared_only=True, deadline=time.monotonic()+4)
                 if not channel.is_shared_owner(owner):
                     raise IPCError('Codex browser unavailable.')
-                response = channel.request('native-browser', {'threadId': thread_id, 'body': body},
-                                           target=owner, timeout=25)
-                with live.condition:
-                    if (response.get('handledByClientId') != owner or live.owner != owner or
-                            not live.connected or not bridge.ipc.is_shared_owner(owner)):
+                # 같은 공유 연결에서 작업 정보가 필요한 경우 별도 도구 실행을
+                # 반복하지 않는다. 새 탭 요청은 이전 조회와 관계없이 한 번만 보낸다.
+                if op == 'open' or not capture_only:
+                    response = channel.request('native-browser', {'threadId': thread_id, 'body': body},
+                                               target=owner, timeout=25)
+                    if response.get('handledByClientId') != owner:
                         raise IPCError('Codex browser unavailable.')
-                return response['result']
+                    result = response['result']
+                    if not isinstance(result, dict):
+                        raise IPCError('Codex browser unavailable.')
+                    capture_only = result.get('requiresTurn') is True
+                with live.condition:
+                    if (live.owner != owner or not live.connected or live.runtime != 'desktop' or
+                            not bridge.ipc.is_shared_owner(owner)):
+                        raise IPCError('Codex browser unavailable.')
+                    live.browser_capture_owner = owner if capture_only else None
+                    if not capture_only:
+                        return result
+                    if op == 'open':
+                        return {'requiresTurn': True}
+                    state = live.state
+                captured = _captured_tabs(state, thread_id, body.get('tabId'))
+                with live.condition:
+                    if (live.owner != owner or not live.connected or live.runtime != 'desktop' or
+                            not bridge.ipc.is_shared_owner(owner)):
+                        raise IPCError('Codex browser unavailable.')
+                    if live.state is not state and 'data' in captured:
+                        latest = _captured_tabs(live.state, thread_id, None)
+                        if latest['tabs'] != captured['tabs']:
+                            return latest
+                return captured
         except (IPCError, OSError, KeyError, ValueError) as exc:
             # 열기 요청의 응답이 유실되어도 두 번째 쓰기로 대체하지 않는다.
             raise IPCError('Check the Codex browser tabs.' if op == 'open' else 'Codex browser unavailable.') from exc

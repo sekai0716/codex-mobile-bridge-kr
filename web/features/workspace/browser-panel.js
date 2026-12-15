@@ -98,7 +98,8 @@ class CodexBrowserTabs {
     for(const entry of rows){
       if(this.dismissed.has(entry.id))continue;
       const id='browser:'+entry.id;
-      const name=entry.title&&entry.title!=='about:blank'?entry.title:BridgeI18n.t('Browser');
+      const name=entry.number?BridgeI18n.t('Browser')+' · '+entry.number:
+        entry.title&&entry.title!=='about:blank'?entry.title:BridgeI18n.t('Browser');
       let tab=session.files.find(t=>t.id===id);
       if(!tab){
         tab={id,name,body:this.wb.node('div','wb-browser-share')};
@@ -123,7 +124,7 @@ class CodexBrowserTabs {
     const current=()=>this.active()&&revision===this.revision&&!controller.signal.aborted;
     const request=body=>this.wb.request(this.url,body,controller.signal,current,true);
     const panel=this.wb.activeBrowser, opening=this.opening, finding=this.finding;
-    const frame=panel&&!opening&&!finding&&!this.listNext;
+    const frame=panel&&!opening&&!finding&&!this.listNext&&!panel.captureId;
     let delay=panel?1600:8000;
     const timer=setTimeout(()=>controller.abort(),30000);
     try{
@@ -132,14 +133,22 @@ class CodexBrowserTabs {
       if(create)opening.sent=true;
       const result=await request(create?{op:'open'}:frame?{op:'frame',tabId:panel.id}:{op:'list'});
       if(!current())return;
+      if(create&&result.requiresTurn){
+        this.opening=null;
+        this.wb.notify(BridgeI18n.t('Codex could not verify the active turn. No tab was opened.'));
+        delay=0;
+        return;
+      }
       if(!Array.isArray(result.tabs))throw Error();
+      if(result.captureOnly)delay=panel?2000:5000;
       if(finding){
         this.finding=false;
         this.dismissed.clear();
         this.reconcile(result.tabs);
         if(!current())return;
         if(result.tabs.length===1)this.wb.select('browser:'+result.tabs[0].id);
-        else this.wb.notify(BridgeI18n.t(result.tabs.length?'Choose a browser tab above.':'No browser tabs in this chat.'));
+        else this.wb.notify(BridgeI18n.t(result.tabs.length?'Choose a browser tab above.':
+          result.noInventory?'No browser activity recorded by Codex in this chat.':'No browser tabs in this chat.'));
         delay=0;
         return;
       }
@@ -147,7 +156,7 @@ class CodexBrowserTabs {
       // 제목이나 주소가 같은 다른 탭을 선택하거나 새 창을 중복 요청하지 않는다.
       if(panel&&!opening&&panel===this.wb.activeBrowser){
         const found=result.tabs.some(t=>t.id===panel.id);
-        if(!found&&this.missingLists<2){
+        if(!found&&!result.captureOnly&&this.missingLists<2){
           this.missingLists++;
           panel.clear('Reconnecting to the same Codex tab…');
           this.listNext=true;
@@ -164,8 +173,18 @@ class CodexBrowserTabs {
         this.opening=null;
         if(create&&result.opened&&result.tabs.some(t=>t.id===result.opened))this.wb.select('browser:'+result.opened);
         else this.wb.notify(BridgeI18n.t('Check the Codex browser tabs.'));
-      }else if(frame&&panel===this.wb.activeBrowser){
-        await panel.render(result,current);
+      }else if(panel&&panel===this.wb.activeBrowser){
+        const entry=result.tabs.find(t=>t.id===panel.id);
+        if(result.captureOnly&&!entry?.captureId){
+          panel.clear('Waiting for Codex to capture this tab.');
+          this.listNext=true;
+        }else if(frame){
+          await panel.render(result,current,result.captureOnly?entry:null);
+        }else if(result.captureOnly?panel.captureId!==entry.captureId:panel.captureId){
+          // 첫 캡처가 도착했을 때도 다음 목록 주기까지 기다리지 않는다.
+          panel.clear();
+          delay=0;
+        }
       }
     }catch{
       if(revision!==this.revision||!this.active())return;
@@ -202,11 +221,15 @@ class BrowserPanel {
       wb.button('Reconnect to this tab',()=>wb.browserTabs.reconnect(this)));
     this.status=wb.node('p','wb-status');
     this.status.setAttribute('role','status');
+    this.caption=wb.node('small','wb-browser-capture');
+    const label=wb.node('span','','Last capture');
+    this.time=wb.node('time');
+    this.caption.append(label,this.time);
     this.stage=wb.node('div','wb-browser-stage');
     this.picture=new Image();
     this.picture.alt=BridgeI18n.t('Shared browser page');
     this.stage.append(this.picture);
-    body.append(head,this.status,this.stage);
+    body.append(head,this.caption,this.status,this.stage);
     this.clear();
   }
   resize(){this.picture.style.width=this.zoom?this.width*this.zoom+'px':'100%';}
@@ -215,6 +238,9 @@ class BrowserPanel {
     this.resize();
   }
   clear(message='Loading Codex browser…'){
+    this.captureId=null;
+    this.caption.hidden=true;
+    this.time.textContent='';
     this.picture.removeAttribute('src');
     this.stage.hidden=true;
     this.status.hidden=false;
@@ -224,13 +250,16 @@ class BrowserPanel {
   unavailable(){
     this.clear('Codex browser unavailable.');
   }
-  async render(result,current){
+  async render(result,current,entry){
     if(result.tabId!==this.id||!['image/png','image/jpeg'].includes(result.mime)||!result.data)throw Error();
     const image=new Image();
     image.src='data:'+result.mime+';base64,'+result.data;
     await image.decode();
     if(!current())return;
     this.picture.src=image.src;
+    this.captureId=entry?.captureId;
+    this.caption.hidden=!this.captureId;
+    this.time.textContent=entry?.capturedAt?' · '+new Date(entry.capturedAt).toLocaleString():'';
     this.width=image.naturalWidth;
     this.resize();
     this.stage.hidden=false;

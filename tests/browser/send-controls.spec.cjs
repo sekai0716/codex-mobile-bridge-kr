@@ -285,23 +285,69 @@ async function prepareBrowserTabs(page){
       if(!url.includes('/browser?'))return request(url,body,...args);
       fixture.ops.push({...body,url});
       if(body.op==='open'){
+        if(fixture.captureOnly)return {requiresTurn:true};
         fixture.tabs.push({id:'new',title:'New tab'});
         if(fixture.lost)throw Error('response lost');
         return {opened:'new',tabs:structuredClone(fixture.tabs)};
       }
       const tabs=structuredClone(fixture.tabs);
+      const captureOnly=fixture.captureOnly;
+      if(captureOnly&&(body.op==='list'||!tabs.find(t=>t.id===body.tabId)?.captureId))return {tabs,captureOnly};
       if(body.op==='list')return {tabs};
       if(body.op!=='frame')throw Error('unexpected operation');
       if(!tabs.some(t=>t.id===body.tabId))throw Error('Browser tab closed');
       canvas.width=body.tabId==='a'?1440:1200;canvas.height=863;
       const data=canvas.toDataURL('image/jpeg').split(',')[1];
       if(fixture.hold)await new Promise(resolve=>{fixture.release=resolve;});
-      return {tabs,tabId:body.tabId,mime:'image/jpeg',data};
+      return {tabs,tabId:body.tabId,mime:'image/jpeg',data,captureOnly};
     };
     window.dispatchEvent(new Event('bridge-channel-changed'));
   });
   await expect(page.getByRole('tab',{name:'Same page',exact:true})).toHaveCount(2);
 }
+
+test('attached browser follows captured tabs, avoids duplicate pixels and clears closed tabs',async({page})=>{
+  await prepareBrowserTabs(page);
+  await page.evaluate(()=>{
+    attachedTabs.captureOnly=true;
+    attachedTabs.tabs=[{id:'capture:scope:1',number:'1'}];
+    BridgeWorkbench.browserTabs.schedule(0);
+  });
+  const tab=page.getByRole('tab',{name:'브라우저 · 1',exact:true});
+  await tab.click();
+  const panel=page.locator('.wb-browser-share:visible'),picture=panel.locator('img');
+  await expect(panel.getByRole('status')).toContainText('이 탭을 캡처하면');
+  await expect(picture).not.toHaveAttribute('src',/.+/);
+  await page.evaluate(()=>{
+    attachedTabs.ops=[];
+    Object.assign(attachedTabs.tabs[0],{captureId:'first',capturedAt:1700000000000});
+    BridgeWorkbench.browserTabs.schedule(0);
+  });
+  await expect(picture).toBeVisible();
+  await expect(panel.locator('.wb-browser-capture')).toContainText('마지막 캡처');
+  const time=panel.locator('time');
+  await expect(time).toHaveText(/2023/);
+  await page.evaluate(()=>BridgeWorkbench.browserTabs.schedule(0));
+  await page.waitForFunction(()=>attachedTabs.ops.at(-1)?.op==='list');
+  expect(await page.evaluate(()=>attachedTabs.ops.filter(op=>op.op==='frame').length)).toBe(1);
+  await page.evaluate(()=>{
+    Object.assign(attachedTabs.tabs[0],{captureId:'second',capturedAt:1800000000000});
+    BridgeWorkbench.browserTabs.schedule(0);
+  });
+  await expect(time).toHaveText(/2027/);
+  expect(await page.evaluate(()=>attachedTabs.ops.filter(op=>op.op==='frame').length)).toBe(2);
+  await page.evaluate(()=>{
+    attachedTabs.tabs=[];
+    BridgeWorkbench.browserTabs.schedule(0);
+  });
+  await expect(tab).toHaveCount(0);
+  await expect(panel).toHaveCount(0);
+  await page.getByRole('button',{name:'새 탭',exact:true}).click();
+  await page.getByRole('dialog').getByRole('button',{name:'브라우저',exact:true}).click();
+  await expect(page.getByText(/진행 중인 작업을 확인할 수 없어 새 탭을/)).toBeVisible();
+  await page.waitForFunction(()=>attachedTabs.ops.at(-1)?.op==='list');
+  expect(await page.evaluate(()=>attachedTabs.ops.filter(op=>op.op==='open').length)).toBe(1);
+});
 
 test('attached browser restores existing tabs and shows only the selected frame at readable scale',async({page})=>{
   await prepareBrowserTabs(page);

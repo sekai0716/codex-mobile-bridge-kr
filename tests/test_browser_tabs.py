@@ -5,13 +5,15 @@ import socket
 import subprocess
 import threading
 import unittest
+from io import BytesIO
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import test_bridge
 
 from bridge.clients.codex.app_server import AppServerError, AppServerRequestNotSent
-from bridge.clients.codex.browser_tabs import BrowserTabs, browser_call, validate
+from bridge.clients.codex.browser_tabs import BrowserTabs, _captured_tabs, browser_call, validate
+from bridge.clients.codex.ipc_json import FrameReader, StoredString
 from bridge.clients.codex.desktop_host import _Follower, _NativeClient
 from bridge.clients.codex.desktop_stdio import DesktopStdio
 from bridge.clients.codex.ipc import IPCError
@@ -117,6 +119,9 @@ class BrowserAdapterTests(unittest.TestCase):
             self.assertIn('codexSessionId !== thread', code)
             result = {'content': [{'type': 'text', 'text': 'private document contents'},
                                   {'type': 'text', 'text': tag + json.dumps(self.info)}, *self.images]}
+            if getattr(self, 'native_error', None):
+                result = {'isError': True, 'content': [{'type': 'text', 'text': self.native_error},
+                                                       {'type': 'text', 'text': 'private'}]}
         self.router.from_native({'id': packet['id'], 'result': result})
 
     def call(self, body, **overrides):
@@ -132,6 +137,13 @@ class BrowserAdapterTests(unittest.TestCase):
                          {'tabs': [ROW], 'tabId': ROW['id'], 'mime': 'image/jpeg', 'data': PIXELS})
         self.assertEqual(self.app, [])
         self.assertFalse(self.router.pending)
+
+    def test_only_the_missing_turn_response_selects_recorded_tabs(self):
+        self.native_error = 'Cannot verify browser access without the current turn'
+        self.assertEqual(self.call({'op': 'list'}), {'requiresTurn': True})
+        self.native_error = 'Browser scope changed'
+        with self.assertRaises(AppServerError):
+            self.call({'op': 'list'})
 
     def test_open_requires_native_confirmation(self):
         with self.assertRaises(AppServerError):
@@ -227,6 +239,67 @@ class BrowserHTTPTests(unittest.TestCase):
                 self.assertEqual(data.get('opened'), ROW['id'] if op == 'open' else None)
 
 
+def captured_item(ids, tab=None, *, browser='2', data=PIXELS, backend='iab', item_id='call'):
+    surface = dict(kind='browserUse', backend=backend, browserId=browser, openTabIds=ids)
+    if tab:
+        surface['screenshot'] = dict(tabId=tab, url='data:image/jpeg;base64,' + data, pageUrl='private')
+    return dict(type='mcpToolCall', id=item_id, tool='js', server='cua_repl', status='completed',
+                result={'_meta': {'codex/toolSurface': surface}}, completedAtMs=1710000000000)
+
+
+def captured_state(*items):
+    return {'id': CHAT, 'turns': [{'turnId': 'turn', 'items': list(items)}]}
+
+
+class BrowserCaptureTests(unittest.TestCase):
+    def test_large_pixels_are_loaded_only_for_the_matching_tab(self):
+        data = base64.b64encode(b'\xff\xd8\xff' + b'x' * 120000).decode()
+        state = captured_state(captured_item(['1', '2'], '1', data=data),
+                               captured_item(['2', '1'], '2', item_id='second'))
+        packet = json.dumps({'params': {'change': {'conversationState': state}}}).encode()
+        frame = FrameReader(SimpleNamespace(recv=BytesIO(packet).read), len(packet), 32768).read()
+        state = frame['params']['change']['conversationState']
+        with patch.object(StoredString, 'read', side_effect=AssertionError('unexpected image load')):
+            result = _captured_tabs(state, CHAT, None)
+            self.assertTrue(result['captureOnly'])
+            self.assertNotIn('data', result)
+            self.assertNotIn('private', json.dumps(result))
+            second, first = result['tabs']
+            self.assertEqual((second['number'], first['number']), ('2', '1'))
+            self.assertEqual(_captured_tabs(state, CHAT, second['id'])['data'], PIXELS)
+        self.assertEqual(_captured_tabs(state, CHAT, first['id'])['data'], data)
+        self.assertEqual(first['capturedAt'], 1710000000000)
+
+    def test_close_reuse_and_new_turn_do_not_inherit_old_pixels(self):
+        old = captured_item(['1'], '1')
+        key = _captured_tabs(captured_state(old), CHAT, None)['tabs'][0]['id']
+        closed = captured_item([])
+        self.assertEqual(_captured_tabs(captured_state(old, closed), CHAT, key), {'captureOnly': True, 'tabs': []})
+        new_turn = captured_state(old)
+        new_turn['turns'].append({'turnId': 'new', 'items': [captured_item(['1'])]})
+        for state in [captured_state(old, closed, captured_item(['1'])),
+                      captured_state(old, captured_item(['1'], browser='3')), new_turn]:
+            reply = _captured_tabs(state, CHAT, key)
+            self.assertNotIn('data', reply)
+            self.assertNotIn('captureId', reply['tabs'][0])
+        new_turn['turns'][-1]['items'] = [captured_item(['1'], '1')]
+        self.assertNotIn('data', _captured_tabs(new_turn, CHAT, key))
+
+    def test_ignore_foreign_screens_and_reject_broken_inventory(self):
+        other = captured_item(['1'], '1')
+        for item in [captured_item(['1'], '1', backend='chrome'), {**other, 'server': 'unknown'},
+                     {**other, 'status': 'failed'}, {**other, 'type': 'userMessage'}]:
+            self.assertTrue(_captured_tabs(captured_state(item), CHAT, None)['noInventory'])
+        for state in [{'id': 'another'}, {'id': CHAT, 'hostId': 'remote'}, captured_state(captured_item(['1','1'])),
+                      captured_state(captured_item(['bad id']))]:
+            with self.assertRaises(IPCError):
+                _captured_tabs(state, CHAT, None)
+        bad = captured_state(captured_item(['1'], '1', data='corrupt'))
+        key = _captured_tabs(bad, CHAT, None)['tabs'][0]['id']
+        with self.assertRaises(IPCError):
+            _captured_tabs(bad, CHAT, key)
+
+
 class BrowserGatewayTests(unittest.TestCase):
     def setUp(self):
         self.tabs, self.bridge = BrowserTabs(), Mock(host='local')
@@ -236,6 +309,42 @@ class BrowserGatewayTests(unittest.TestCase):
         self.channel = stub.start().return_value
         self.addCleanup(stub.stop)
         self.channel.request.return_value = {'handledByClientId': OWNER, 'result': {'tabs': [ROW]}}
+
+    def test_capture_list_and_refresh_do_not_repeat_denied_tool_or_replay_open(self):
+        self.channel.request.return_value = {'handledByClientId': OWNER, 'result': {'requiresTurn': True}}
+        self.live.state = captured_state(captured_item(['1'], '1'))
+        row, = self.tabs.request(self.bridge, CHAT, {'op': 'list'})['tabs']
+        frame = {'op': 'frame', 'tabId': row['id']}
+        self.assertEqual(self.tabs.request(self.bridge, CHAT, frame)['data'], PIXELS)
+        self.live.state = captured_state(captured_item([]))
+        self.assertEqual(self.tabs.request(self.bridge, CHAT, frame)['tabs'], [])
+        self.channel.request.assert_called_once()
+        self.assertEqual(self.tabs.request(self.bridge, CHAT, {'op': 'open'}), {'requiresTurn': True})
+        self.assertEqual(self.channel.request.call_count, 2)
+        self.channel.is_shared_owner.return_value = False
+        with self.assertRaises(IPCError):
+            self.tabs.request(self.bridge, CHAT, frame)
+
+    def test_tab_or_session_change_while_loading_a_capture_discards_pixels(self):
+        self.live.browser_capture_owner = OWNER
+        self.live.state = captured_state(captured_item(['1'], '1'))
+        row, = self.tabs.request(self.bridge, CHAT, {'op': 'list'})['tabs']
+        body = {'op': 'frame', 'tabId': row['id']}
+        def load(state, thread, wanted):
+            reply = _captured_tabs(state, thread, wanted)
+            if wanted:
+                self.live.state = captured_state(captured_item([]))
+            return reply
+        with patch('bridge.clients.codex.browser_tabs._captured_tabs', side_effect=load):
+            self.assertEqual(self.tabs.request(self.bridge, CHAT, body), {'tabs': [], 'captureOnly': True})
+        self.live.state = captured_state(captured_item(['1'], '1'))
+        def disconnect(state, thread, wanted):
+            self.live.connected = False
+            return _captured_tabs(state, thread, wanted)
+        with patch('bridge.clients.codex.browser_tabs._captured_tabs', side_effect=disconnect):
+            with self.assertRaises(IPCError):
+                self.tabs.request(self.bridge, CHAT, body)
+        self.channel.request.assert_not_called()
 
     def test_separate_verified_connection_and_lost_open(self):
         self.assertEqual(self.tabs.request(self.bridge, CHAT, {'op': 'list'}), {'tabs': [ROW]})
