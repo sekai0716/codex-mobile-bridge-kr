@@ -316,10 +316,20 @@ function register(){
     }
     if(action==='accounts'){
       if(updater?.busy&&payload?.action!=='list')throw Error('앱이 업데이트 중입니다. 기다리세요.');
-      if(payload?.action==='openLogin'){
-        const value=await worker('accounts',{action:'list',...(payload.entry?{entry:payload.entry}:{})}),url=new URL(value.enrollment?.authUrl||'');
-        if(value.enrollment?.phase!=='waiting'||url.protocol!=='https:'||!['auth.openai.com','chatgpt.com','auth0.openai.com'].includes(url.hostname))throw Error('로그인이 만료되었습니다. 다시 로그인해 주세요.');
-        await shell.openExternal(url.href);return value;
+      if(payload?.action==='openLogin'||payload?.action==='copyLoginLink'){
+        // 화면에서 보낸 주소는 사용하지 않고, 같은 로그인 요청이 아직 대기 중인지 다시 확인한다.
+        const value=await worker('accounts',{action:'list',...(payload.entry?{entry:payload.entry}:{})});
+        const login=value.enrollment;
+        if(login?.phase!=='waiting'||!login.id||login.id!==payload.enrollmentId||!login.authUrl)
+          throw Error(t('登录已取消或过期，请重新登录'));
+        let url;
+        try{url=new URL(login.authUrl);}catch{throw Error(t('登录地址未通过验证'));}
+        if(url.protocol!=='https:'||url.username||url.password||url.port||!['auth.openai.com','chatgpt.com','auth0.openai.com'].includes(url.hostname))
+          throw Error(t('登录地址未通过验证'));
+        if(payload.action==='copyLoginLink'){
+          try{clipboard.writeText(url.href);}catch{throw Error(t('无法复制登录链接，请重试。'));}
+        }else await shell.openExternal(url.href);
+        return value;
       }
     }
     if(action==='desktop-sessions'&&payload?.action==='copy-claude-workspace'){const value=await worker(action,{action:'status'});clipboard.writeText(value.claudeWorkspace);return {copied:true};}

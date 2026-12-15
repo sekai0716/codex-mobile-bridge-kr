@@ -513,17 +513,41 @@ class AccountsPanel {
         for(const row of scan.candidates){const card=this.node('section',undefined,'account-bucket'),heading=this.node('h3');heading.textContent=row.name;
           const detail=this.node('p',undefined,'account-muted');detail.textContent=row.email||[row.baseUrl,row.model].filter(Boolean).join(' · ');card.append(heading,detail);
           if(row.reason)card.append(this.node('p',row.reason,'account-muted'));
-          const button=this.button(row.imported?'已导入':row.kind==='api'?'选择并导入':'导入账号',()=>this.importCandidate(row));button.disabled=this.busy||switching||row.imported||!row.canImport;
+          const label=row.imported?(row.kind==='chatgpt'?'已添加':'已导入'):(row.kind==='api'?'选择并导入':'导入账号');
+          const button=this.button(label,()=>this.importCandidate(row));button.disabled=this.busy||switching||row.imported||!row.canImport;
           card.append(button);this.scanRows.append(card);}
       }
       if(document.activeElement!==this.executable.input&&!this.executable.input.value)this.executable.input.value=value.desktopExecutable||'';
       this.recover.disabled=this.busy||external||phase!=='interrupted';this.submit.disabled=this.busy||switching||['starting','waiting'].includes(value.enrollment?.phase);
-      this.loginBox.replaceChildren();const login=value.enrollment;
-      if(login){
-        this.loginBox.append(this.node('p',({starting:'正在准备登录',waiting:'请在此电脑的浏览器完成官方登录',complete:'账号已添加',failed:'登录未完成，请重新添加'})[login.phase]||''));
-        if(login.phase==='waiting'&&login.authUrl){this.loginBox.append(this.button('打开官方登录',()=>this.perform({action:'openLogin'})));}
-        if(['starting','waiting'].includes(login.phase))this.loginBox.append(this.button('取消登录',()=>this.perform({action:'cancelLogin'})));
-      }
+      this.renderLogin(value.enrollment);
     }
+  }
+  // 복사 완료 안내는 같은 요청을 조회하는 동안만 유지한다.
+  renderLogin(login){
+    this.loginBox.replaceChildren();
+    const ready=login?.phase==='waiting'&&login.id&&login.authUrl;
+    if(!ready||login.id!==this.copiedLoginId)this.copiedLoginId=null;
+    if(!login)return;
+    const message=this.copiedLoginId?'登录链接已复制，请粘贴到此电脑的浏览器中。':
+      ({starting:'正在准备登录',waiting:'请在此电脑的浏览器完成官方登录',complete:'账号已添加',failed:'登录未完成，请重新添加'})[login.phase];
+    const status=this.node('p',message||'');status.setAttribute('role','status');this.loginBox.append(status);
+    if(!['starting','waiting'].includes(login.phase))return;
+    const actions=this.node('div',undefined,'accounts-actions');
+    const add=(label,action)=>{
+      const button=this.button(label,async()=>{
+        this.copiedLoginId=null;
+        const ok=await this.perform(action==='cancelLogin'?{action}:{action,enrollmentId:login.id});
+        if(ok&&action==='copyLoginLink'){
+          this.copiedLoginId=login.id;this.renderLogin(this.value?.enrollment);
+        }
+      });
+      button.setAttribute('data-action',action);button.disabled=this.busy;actions.append(button);
+    };
+    if(ready){
+      add('打开官方登录','openLogin');
+      add('复制登录链接','copyLoginLink');
+    }
+    add('取消登录','cancelLogin');
+    this.loginBox.append(actions);
   }
 }

@@ -178,9 +178,12 @@ class OfflineManagement(unittest.TestCase):
             try:
                 result = self.desktop.accounts({'action': 'list'})
                 self.assertEqual(result['enrollment']['phase'], 'waiting')
+                self.assertEqual(result['enrollment']['authUrl'], 'https://auth.openai.com/fixture')
                 self.assertIs(self.desktop.local_bridge, owner)
-                self.desktop.accounts({'action': 'cancelLogin'})
+                cancelled = self.desktop.accounts({'action': 'cancelLogin'})
                 self.assertTrue(owner.accounts.login_cancel.is_set())
+                self.assertNotIn('authUrl', cancelled['enrollment'])
+                self.assertNotIn('authUrl', self.desktop.accounts({'action': 'list'})['enrollment'])
             finally:
                 release.set()
             end = time.monotonic() + 2

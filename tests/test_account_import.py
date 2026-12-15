@@ -60,6 +60,48 @@ class ImportTests(unittest.TestCase):
         self.manager.import_account({'candidateId':row['id']})
         self.assertEqual(len(self.manager.index['accounts']),1)
 
+    def scan_login(self, workspace, subject, email):
+        claims = base64.urlsafe_b64encode(json.dumps({'sub': subject, 'email': email}).encode()).decode().rstrip('=')
+        private_json(self.home/'auth.json', {'tokens': {
+            'account_id': workspace, 'id_token': 'e30.'+claims+'.sig',
+            'access_token': test_accounts.access_token(workspace, subject), 'refresh_token': 'fixture-'+workspace}})
+        return self.scan({})['discovery']['candidates'][0]
+
+    def test_local_scan_deduplicates_user_or_email_across_workspaces_without_replacing_credentials(self):
+        first = self.scan_login('workspace-a', 'user-1', 'first@example.test')
+        self.manager.import_account({'candidateId': first['id']})
+        saved = self.manager.index['accounts'][0]
+        path = self.manager.directory(saved['id'])/'auth.json'
+        original = path.read_bytes()
+        for subject, email in [('user-1', 'first@example.test'), ('user-1', 'renamed@example.test'),
+                               ('user-2', 'FIRST@example.test')]:
+            with self.subTest(subject=subject, email=email):
+                other = self.scan_login('workspace-b', subject, email)
+                self.assertTrue(other['imported'])
+                self.assertFalse(other['canImport'])
+                before = self.manager.snapshot_files()
+                self.manager.import_account({'candidateId': other['id']})
+                self.assertEqual(len(self.manager.index['accounts']), 1)
+                self.assertEqual(saved['accountId'], 'workspace-a')
+                self.assertEqual(path.read_bytes(), original)
+                self.assertEqual(self.manager.snapshot_files(), before)
+        other_user = self.scan_login('workspace-a', 'user-2', 'second@example.test')
+        self.assertTrue(other_user['canImport'])
+        self.assertFalse(other_user['imported'])
+        self.manager.import_account({'candidateId': other_user['id']})
+        self.assertEqual(len(self.manager.index['accounts']), 2)
+
+    def test_import_rechecks_account_added_after_scan_even_without_saved_token_owner(self):
+        candidate = self.scan_login('workspace-b', 'subject', 'one@example.test')
+        self.assertTrue(candidate['canImport'])
+        existing = {'id': 'a'*32, 'kind': 'chatgpt', 'name': 'Existing',
+                    'email': 'one@example.test', 'accountId': 'workspace-a'}
+        self.manager.index['accounts'].append(existing)
+        result = self.manager.import_account({'candidateId': candidate['id']})
+        self.assertEqual(self.manager.index['accounts'], [existing])
+        self.assertTrue(result['discovery']['candidates'][0]['imported'])
+        self.assertFalse(result['discovery']['candidates'][0]['canImport'])
+
     def test_scan_does_not_offer_misrouted_login_but_preserves_api_candidates(self):
         claims = base64.urlsafe_b64encode(b'{"sub":"user","email":"fixture@example.test"}').decode().rstrip('=')
         private_json(self.home/'auth.json', {'tokens': {'account_id':'org', 'id_token':'e30.'+claims+'.sig',

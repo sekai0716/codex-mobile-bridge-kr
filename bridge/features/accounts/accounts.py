@@ -343,8 +343,12 @@ class Accounts:
     def desktop_status(self):
         result = self.public()
         with self.lock:
+            # 취소 직후에도 로그인 스레드가 종료될 때까지는 상태가 waiting일 수 있다.
+            enrollment = self.enrollment.copy() if self.enrollment else None
+            if enrollment and self.login_cancel.is_set():
+                enrollment.pop('authUrl', None)
             result.update(desktopExecutable=None if self.independent else self.index.get('desktopExecutable') or DesktopApp.discover(self.runtime),
-                          enrollment=self.enrollment, discovery=self.discovery, codexHome=str(self.home))
+                          enrollment=enrollment, discovery=self.discovery, codexHome=str(self.home))
         return result
 
     def desktop_runtime_status(self):
@@ -475,18 +479,34 @@ class Accounts:
         for row in self.index['accounts']:
             if row['kind'] != candidate['kind']:
                 continue
-            if row['kind'] == 'chatgpt' and row.get('tokenOwner') == candidate.get('tokenOwner'):
-                return True
+            if row['kind'] == 'chatgpt':
+                # 로컬 스캔에서는 한 사용자당 한 번만 가져온다. 인증 검증과 전환은 워크스페이스까지 대조한다.
+                owner = row.get('tokenOwner')
+                if isinstance(owner, list) and len(owner) == 3:
+                    if owner[1] == candidate['tokenOwner'][1]:
+                        return True
+                    email = row.get('email') or owner[2]
+                else:
+                    email = row.get('email')
+                if isinstance(email, str) and email.strip().casefold() == candidate['email'].strip().casefold():
+                    return True
             if (row['kind'] == 'api' and row['baseUrl'] == candidate['baseUrl'] and row['model'] == candidate.get('model')
                     and read_json(self.directory(row['id'])/'api.json', {}).get('key') == candidate.get('key')):
                 return True
         return False
 
     def update_discovery(self):
-        if self.discovery is not None:
-            self.discovery['candidates'] = [{**{k: row[k] for k in ('id', 'kind', 'name', 'email', 'baseUrl', 'model', 'reason') if k in row},
-                                             'canImport': not row.get('reason'), 'imported': self.duplicate(row)}
-                                            for row in self.candidates.values()]
+        if self.discovery is None:
+            return
+        candidates = []
+        for row in self.candidates.values():
+            public = {k: row[k] for k in ('id', 'kind', 'name', 'email', 'baseUrl', 'model', 'reason') if k in row}
+            imported = self.duplicate(row)
+            if imported and row['kind'] == 'chatgpt':
+                public['reason'] = '本机扫描只能为每个 ChatGPT 账号添加一个工作区。'
+            public.update(canImport=not public.get('reason'), imported=imported)
+            candidates.append(public)
+        self.discovery['candidates'] = candidates
 
     def candidate(self, identifier):
         row = self.candidates.get(identifier)
@@ -720,7 +740,11 @@ class Accounts:
                             raise ValueError('登录地址未通过验证')
                         with self.lock:
                             self.enrollment.update(phase='waiting', authUrl=url)
-                        if not rpc.login_finished(self.login_cancel):
+                        completed = rpc.login_finished(self.login_cancel)
+                        # 로그인 결과를 확인하고 저장하는 동안 이미 사용한 링크를 다시 제공하지 않는다.
+                        with self.lock:
+                            self.enrollment.pop('authUrl', None)
+                        if not completed:
                             if flow.get('loginId'):
                                 rpc.request('account/login/cancel', {'loginId': flow['loginId']})
                             raise ValueError('登录已取消或过期，请重新登录')

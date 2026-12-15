@@ -13,7 +13,7 @@ function fixture(desktop=false){
   const Class=vm.runInContext('AccountsPanel',context),panel=new Class({root,desktop,read:force=>{readCalls++;return read(force);},request:v=>{requests.push(v);return request(v);}});
   const all=(n=root)=>[n,...n.children.flatMap(all)];
   return {panel,root,requests,prompts,all,timers,readCalls:()=>readCalls,focus:node=>context.document.activeElement=node,blur:()=>context.document.activeElement=context.document.body,active:()=>context.document.activeElement,now:()=>now,advance:ms=>now+=ms,hidden:value=>{context.document.hidden=value;for(const fn of listeners.get('visibilitychange')||[])fn();},configHidden:value=>{configHidden=value;for(const fn of listeners.get('bridge-client-config')||[])fn();},ancestorHidden:value=>{ancestorHidden=value;},fireTimer:async ms=>{const timer=timers.find(row=>!row.cancelled&&row.ms===ms);assert.ok(timer,`expected ${ms}ms timer`);timer.cancelled=true;await timer.fn();},noRandomUUID:()=>{context.crypto={getRandomValues:bytes=>require("node:crypto").randomFillSync(bytes)};},text:()=>all().map(n=>n.textContent).join('\n'),setValue:v=>value=v,value:()=>value,setRequest:v=>request=v,setRead:v=>read=v,confirm:v=>confirmed=v,
-    language:()=>{vm.runInContext("BridgeI18n.setLanguage('en')",context);panel.render();}};
+    language:(locale='en')=>{vm.runInContext('BridgeI18n',context).setLanguage(locale);panel.render();}};
 }
 test('native login card survives an empty saved list without enrollment or switching actions',async()=>{
  const ui=fixture(),login={id:'current-login',kind:'chatgpt',name:'ChatGPT',email:'current@example.test',transient:true,details:{usage:{status:'ready',checkedAt:ui.now()/1000,limits:[],resetCredits:{availableCount:2}}}};
@@ -136,8 +136,32 @@ test('desktop masks API keys and never prepopulates a saved key',async()=>{
  ui.all().find(n=>n.textContent==='편집').onclick();assert.equal(ui.panel.key.input.value,'');assert.equal(ui.panel.url.input.value,'https://example.test/v1');
 });
 test('official login is opened by trusted desktop IPC, not arbitrary browser navigation',async()=>{
- const ui=fixture(true);ui.setValue({...ui.value(),enrollment:{phase:'waiting',authUrl:'https://auth.openai.com/authorize?fixture=1'}});await ui.panel.refresh();
- assert.equal(ui.all().some(n=>n.tag==='a'),false);await ui.all().find(n=>n.textContent==='공식 로그인 열기').onclick();assert.equal(ui.requests[0].action,'openLogin');
+ const ui=fixture(true);ui.setValue({...ui.value(),enrollment:{phase:'waiting',id:'first',authUrl:'https://auth.openai.com/authorize?fixture=1'}});await ui.panel.refresh();
+ assert.equal(ui.all().some(n=>n.tag==='a'),false);
+ const open=ui.all().find(n=>n.attributes['data-action']==='openLogin');
+ assert.equal(open.textContent,'공식 로그인 열기');await open.onclick();
+ assert.equal(ui.requests[0].action,'openLogin');assert.equal(ui.requests[0].enrollmentId,'first');
+});
+test('copying the pending desktop sign-in link uses the request ID and scopes feedback to that login',async()=>{
+ const ui=fixture(true),button=action=>ui.all().find(n=>n.attributes['data-action']===action);
+ const login={phase:'waiting',id:'first',authUrl:'https://auth.openai.com/authorize?state=private-fixture'};
+ ui.setValue({...ui.value(),enrollment:login});await ui.panel.refresh();
+ for(const [locale,label] of [['en','Copy sign-in link'],['zh-CN','复制登录链接'],['ko-KR','로그인 링크 복사']]){
+   ui.language(locale);assert.equal(button('copyLoginLink').textContent,label);
+ }
+ await button('copyLoginLink').onclick();
+ assert.deepEqual(JSON.parse(JSON.stringify(ui.requests)),[{action:'copyLoginLink',enrollmentId:'first'}]);
+ await ui.panel.refresh();assert.match(ui.text(),/로그인 링크를 복사했습니다/);assert.doesNotMatch(ui.text(),/private-fixture/);
+ ui.setValue({...ui.value(),enrollment:{...login,id:'next'}});await ui.panel.refresh();
+ assert.doesNotMatch(ui.text(),/로그인 링크를 복사했습니다/);
+ ui.setRequest(async()=>{throw Error('clipboard unavailable');});
+ await button('copyLoginLink').onclick();assert.match(ui.text(),/clipboard unavailable/);assert.doesNotMatch(ui.text(),/로그인 링크를 복사했습니다/);
+ await button('cancelLogin').onclick();assert.equal(ui.requests.at(-1).action,'cancelLogin');
+ for(const enrollment of [null,{...login,phase:'starting'},{...login,phase:'complete'},{...login,phase:'failed'},{...login,authUrl:null}]){
+   ui.panel.accept({...ui.value(),enrollment});assert.equal(button('copyLoginLink'),undefined);
+ }
+ const web=fixture();web.panel.accept({...web.value(),enrollment:login});
+ assert.equal(web.all().some(n=>n.attributes['data-action']==='copyLoginLink'),false);
 });
 test('desktop renames through an inline form without unsupported native prompts',async()=>{
  const ui=fixture(true);await ui.panel.refresh();ui.all().find(n=>n.textContent==='이름 바꾸기').onclick();
@@ -156,6 +180,18 @@ test('a read started before an account mutation cannot resurrect a deleted row',
  ui.setRead(()=>new Promise(r=>finish=r));const stale=ui.panel.refresh();
  ui.setRequest(async()=>({...ui.value(),accounts:[]}));await ui.panel.perform({action:'delete',id:'a'});
  finish(ui.value());await stale;assert.equal(ui.panel.value.accounts.length,0);
+});
+test('desktop scan disables both import paths for an already added account',async()=>{
+ const ui=fixture(true),candidate={id:'other-workspace',kind:'chatgpt',name:'Fixture',imported:true,canImport:false,
+   reason:'本机扫描只能为每个 ChatGPT 账号添加一个工作区。'};
+ ui.setRequest(async()=>({...ui.value(),discovery:{source:'/fixture',candidates:[candidate]}}));
+ await ui.panel.scanButton.onclick();
+ assert.equal(ui.panel.saveScanButton.disabled,true);
+ assert.equal(ui.panel.scanCandidates().length,0);
+ const button=ui.all(ui.panel.scanRows).find(n=>n.tag==='button');
+ assert.equal(button.disabled,true);assert.equal(button.textContent,'이미 추가됨');
+ assert.match(ui.text(),/계정당 워크스페이스 하나만/);
+ assert.equal(ui.requests.length,1);
 });
 test('desktop scanner imports official logins without displaying credentials',async()=>{
  const ui=fixture(true);ui.setValue({...ui.value(),discovery:{source:'/fixture/home',candidates:[{id:'official',kind:'chatgpt',name:'Local login',canImport:true}]}});await ui.panel.refresh();

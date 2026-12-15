@@ -797,6 +797,7 @@ class EnrollmentTests(unittest.TestCase):
 
     def test_login_success_keeps_tokens_private_and_never_touches_active_home(self):
         manager=self.manager; finished=threading.Event()
+        verifying=[]
         class RPC:
             def __init__(self,home,runtime):self.home=home
             def __enter__(self):return self
@@ -804,7 +805,9 @@ class EnrollmentTests(unittest.TestCase):
             def request(self,method,params):
                 if method=='account/login/start':
                     return {'loginId':'fixture','authUrl':'https://auth.openai.com/authorize?state=fixture'}
-                if method=='account/read':return {'account':{'type':'chatgpt','email':'fixture@example.test','planType':'pro'}}
+                if method=='account/read':
+                    verifying.append(manager.desktop_status()['enrollment'])
+                    return {'account':{'type':'chatgpt','email':'fixture@example.test','planType':'pro'}}
                 raise AssertionError(method)
             def login_finished(self,cancel):
                 token='e30.'+base64.urlsafe_b64encode(json.dumps({'sub':'fixture-user','email':'fixture@example.test'}).encode()).decode().rstrip('=')+'.fixture'
@@ -815,6 +818,8 @@ class EnrollmentTests(unittest.TestCase):
             manager.login({'name':'Official'})
             self.assertTrue(finished.wait(2))
         self.assertEqual(manager.desktop_status()['enrollment']['phase'],'complete')
+        self.assertEqual(len(verifying), 1)
+        self.assertNotIn('authUrl', verifying[0])
         self.assertEqual(manager.public()['accounts'][0]['email'],'fixture@example.test')
         self.assertNotIn('never-display',json.dumps(manager.desktop_status()))
         self.assertNotIn('authUrl',json.dumps(manager.public()))
