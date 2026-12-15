@@ -16,7 +16,8 @@ class SavedResetTests(unittest.TestCase):
         identifier = 'a'*32
         folder = self.manager.directory(identifier);folder.mkdir()
         claims = base64.urlsafe_b64encode(json.dumps({'sub':'saved-owner','email':'test@example.test'}).encode()).decode().rstrip('=')
-        auth = {'tokens':{'id_token':'e30.'+claims+'.sig','account_id':'saved-id'}}
+        auth = {'tokens':{'id_token':'e30.'+claims+'.sig','account_id':'saved-id',
+                          'access_token':test_accounts.access_token('saved-id','saved-owner')}}
         (folder/'auth.json').write_text(json.dumps(auth))
         self.manager.index['accounts'] = [{'id':identifier,'kind':'chatgpt','name':'Saved','email':'test@example.test','tokenOwner':token_owner(auth)}]
         self.manager.info.read_identity = lambda:{'kind':'api','key':'current','baseUrl':'https://example.test'}

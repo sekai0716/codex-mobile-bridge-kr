@@ -8,6 +8,7 @@ from unittest.mock import Mock, patch
 
 import test_account
 import test_account_info
+from test_accounts import access_token
 from bridge.features.accounts.account import Account, AccountError
 from bridge.features.accounts.info import CURRENT_LOGIN_ID
 from bridge.features.accounts.monitor import AccountMonitor
@@ -92,9 +93,11 @@ class CurrentLoginTests(unittest.TestCase):
 
     def test_same_email_different_workspace_uses_saved_credentials_and_keeps_login_separate(self):
         row, auth, _, _ = self.saved_login()
-        other = {**row, 'id': 'b' * 32, 'name': 'Other workspace', 'tokenOwner': ['other-org', *row['tokenOwner'][1:]]}
+        other = {**row, 'id': 'b' * 32, 'name': 'Other workspace', 'accountId':'other-org',
+                 'tokenOwner': ['other-org', *row['tokenOwner'][1:]]}
         other_auth = copy.deepcopy(auth)
         other_auth['tokens']['account_id'] = 'other-org'
+        other_auth['tokens']['access_token'] = access_token('other-org')
         self.manager.index['accounts'].append(other)
         private_json(self.manager.directory(other['id']) / 'auth.json', other_auth)
         identity = copy.deepcopy(self.manager.info.identity)

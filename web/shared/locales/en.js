@@ -2352,6 +2352,7 @@ const messages={
   "账号标识无效": "Invalid account ID.",
   "账号目录不能是符号链接": "The account directory cannot be a symlink.",
   "账号身份不匹配": "Account identity does not match.",
+  "无法确认所选工作区的登录信息，请重新登录该工作区": "Could not verify the selected workspace. Sign in to that workspace again.",
   "账号身份已变化": "Account identity has changed.",
   "账号身份未生效": "The account identity did not take effect.",
   "运行时拒绝账号或配置操作，请检查登录及工作区限制": "The runtime rejected the account or configuration operation. Check sign-in and workspace restrictions.",

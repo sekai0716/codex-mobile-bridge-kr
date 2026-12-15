@@ -14,9 +14,10 @@ class InfoTests(unittest.TestCase):
 
     def official(self):
         claims=base64.urlsafe_b64encode(b'{"sub":"fixture-user","email":"fixture@example.test"}').decode().rstrip('=')
-        row={'id':'a'*32,'kind':'chatgpt','name':'Fixture','email':'fixture@example.test','tokenOwner':['org','fixture-user','fixture@example.test']}
+        row={'id':'a'*32,'kind':'chatgpt','name':'Fixture','email':'fixture@example.test','accountId':'org','tokenOwner':['org','fixture-user','fixture@example.test']}
         self.manager.index['accounts'].append(row)
-        auth={'auth_mode':'chatgpt','tokens':{'account_id':'org','id_token':'e30.'+claims+'.sig','access_token':'access-fixture','refresh_token':'refresh-fixture'}}
+        auth={'auth_mode':'chatgpt','tokens':{'account_id':'org','id_token':'e30.'+claims+'.sig',
+                                             'access_token':test_accounts.access_token('org'),'refresh_token':'refresh-fixture'}}
         private_json(self.manager.directory(row['id'])/'auth.json',auth)
         return row,auth
 
@@ -111,13 +112,13 @@ class InfoTests(unittest.TestCase):
 
     def test_saved_official_accounts_use_distinct_native_catalog_homes(self):
         first, _ = self.official()
-        second = {**first, 'id':'b'*32, 'email':'second@example.test',
+        second = {**first, 'id':'b'*32, 'email':'second@example.test', 'accountId':'other-org',
                   'tokenOwner':['other-org','second-user','second@example.test']}
         self.manager.index['accounts'].append(second)
         claims = base64.urlsafe_b64encode(b'{"sub":"second-user","email":"second@example.test"}').decode().rstrip('=')
         private_json(self.manager.directory(second['id'])/'auth.json', {
             'auth_mode':'chatgpt', 'tokens':{'account_id':'other-org', 'id_token':'e30.'+claims+'.sig',
-                                            'access_token':'second-access'}})
+                                            'access_token':test_accounts.access_token('other-org','second-user')}})
         info = self.manager.info
         info.read_identity = Mock(return_value={'kind':'api','name':'other'})
         class Native:
@@ -150,6 +151,64 @@ class InfoTests(unittest.TestCase):
         saved=json.loads((self.manager.directory(row['id'])/'auth.json').read_text())
         self.assertEqual(saved['tokens']['refresh_token'],'new-refresh')
 
+    def test_unverifiable_workspace_never_replaces_saved_credentials_or_starts_desktop(self):
+        row, auth = self.official()
+        saved = self.manager.directory(row['id'])/'auth.json'
+        original = saved.read_bytes()
+        self.manager.mark_active(row['id'])
+        for access in (None, 1, 'invalid', 'e30.e30.sig', test_accounts.access_token('other-org'),
+                       test_accounts.access_token('org', 'other-user')):
+            with self.subTest(access=access):
+                auth['tokens']['access_token'] = access
+                private_json(self.home/'auth.json', auth)
+                self.assertFalse(self.manager.active_matches())
+                self.manager.retain_current(self.manager.snapshot_files())
+                self.assertEqual(saved.read_bytes(), original)
+        private_json(saved, auth)
+        before = self.manager.snapshot_files()
+        with patch('bridge.features.accounts.accounts.ManagedRPC') as rpc:
+            self.manager._apply_switch(row, self.app)
+            rpc.assert_not_called()
+        self.app.stop.assert_not_called()
+        self.app.start.assert_not_called()
+        self.assertIn('重新登录', self.manager.state['error'])
+        self.assertEqual(before, self.manager.snapshot_files())
+
+    def test_refresh_checks_workspace_and_pending_request_before_saving(self):
+        row, auth = self.official()
+        saved = self.manager.directory(row['id'])/'auth.json'
+        original = saved.read_bytes()
+        info = self.manager.info
+        info.read_identity = Mock(return_value={'kind':'chatgpt','owner':row['tokenOwner']})
+        for case in ('wrong-workspace', 'late', 'deleted', 'newer-saved'):
+            with self.subTest(case=case):
+                self.manager.index['accounts'] = [row]
+                private_json(self.home/'auth.json', auth)
+                saved.write_bytes(original)
+                pending = {'status':'loading'}
+                info.entries[row['id']] = {'usage':pending}
+                def refresh(*args, **kwargs):
+                    tokens = {**auth['tokens'], 'refresh_token':'rotated'}
+                    if case == 'wrong-workspace':
+                        tokens['access_token'] = test_accounts.access_token('other')
+                    elif case == 'late':
+                        info.entries[row['id']]['usage'] = {'status':'ready'}
+                    elif case == 'deleted':
+                        self.manager.index['accounts'] = []
+                    else:
+                        private_json(saved, {'tokens':{**auth['tokens'], 'refresh_token':'newer'}})
+                    private_json(self.home/'auth.json', {'tokens':tokens})
+                    return {}
+                with patch('bridge.features.accounts.accounts.ManagedRPC') as rpc, \
+                        patch.object(self.bridge.account, 'limits', side_effect=refresh), \
+                        patch.object(self.bridge.account, 'subscription', return_value={}):
+                    rpc.return_value.__enter__.return_value = self.rpc()
+                    info.read(row, 'usage', True, pending)
+                self.assertEqual(json.loads(saved.read_bytes())['tokens']['refresh_token'],
+                                 'newer' if case == 'newer-saved' else 'refresh-fixture')
+                if case == 'wrong-workspace':
+                    self.assertIn('重新登录', info.entries[row['id']]['usage']['error'])
+
     def test_errors_do_not_expose_upstream_body_and_api_has_models_without_usage(self):
         row,_=self.official();info=self.manager.info;info.read_identity=Mock(return_value={'kind':'signedOut','name':''})
         with patch('bridge.features.accounts.accounts.ManagedRPC') as rpc:
@@ -160,6 +219,51 @@ class InfoTests(unittest.TestCase):
         with self.assertRaises(ValueError):info.request({'id':api['id'],'section':'usage'})
         with patch('bridge.features.accounts.accounts.model_catalog',return_value=[{'id':'m1'},{'id':'m2'}]):info.read(api,'models')
         self.assertEqual(len(info.entries[api['id']]['models']['models']),2)
+
+    def test_inactive_refresh_promotes_only_a_verified_snapshot(self):
+        row, auth = self.official()
+        saved = self.manager.directory(row['id'])/'auth.json'
+        info = self.manager.info
+        info.read_identity = Mock(return_value={'kind':'signedOut'})
+        for case in ('wrong-workspace', 'failed', 'success'):
+            with self.subTest(case=case):
+                original = saved.read_bytes()
+                def rotate(*args, **kwargs):
+                    home = rpc.call_args.args[0]
+                    self.assertNotEqual(home, self.home)
+                    self.assertNotEqual(home, saved.parent)
+                    self.assertEqual((home/'auth.json').read_bytes(), original)
+                    tokens = {**auth['tokens'], 'refresh_token':'rotated'}
+                    if case == 'wrong-workspace':
+                        tokens['access_token'] = test_accounts.access_token('other')
+                    private_json(home/'auth.json', {'tokens':tokens})
+                    if case == 'failed':
+                        raise RuntimeError('fixture')
+                    return {}
+                with patch('bridge.features.accounts.accounts.ManagedRPC') as rpc, \
+                        patch.object(self.bridge.account, 'limits', side_effect=rotate) as limits, \
+                        patch.object(self.bridge.account, 'subscription', return_value={}):
+                    rpc.return_value.__enter__.return_value = self.rpc()
+                    info.read(row, 'usage', True)
+                    limits.assert_called_once()
+                self.assertFalse(rpc.call_args.args[0].exists())
+                if case == 'success':
+                    self.assertEqual(json.loads(saved.read_bytes())['tokens']['refresh_token'], 'rotated')
+                else:
+                    self.assertEqual(saved.read_bytes(), original)
+                self.assertEqual(self.manager.snapshot_files(), self.original)
+
+    def test_signed_out_target_is_blocked_before_shutdown(self):
+        row, _ = self.official()
+        with patch('bridge.features.accounts.accounts.ManagedRPC') as rpc:
+            rpc.return_value.__enter__.return_value.request.side_effect = [
+                {'config':{}}, {'status':'ok'}, {'account':None}]
+            self.manager._apply_switch(row, self.app)
+        self.assertEqual(self.manager.state['phase'], 'failed')
+        self.assertIn('重新登录', self.manager.state['error'])
+        self.assertEqual(self.manager.snapshot_files(), self.original)
+        self.app.stop.assert_not_called()
+        self.app.start.assert_not_called()
 
     def test_detail_cache_suppresses_duplicate_queries(self):
         row,_=self.official();info=self.manager.info

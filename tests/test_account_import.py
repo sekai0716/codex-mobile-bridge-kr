@@ -45,18 +45,30 @@ class ImportTests(unittest.TestCase):
 
     def test_official_file_import_does_not_return_tokens_or_overwrite_source(self):
         claims = base64.urlsafe_b64encode(json.dumps({'sub':'user', 'email':'fixture@example.test'}).encode()).decode().rstrip('=')
-        auth = {'tokens': {'account_id':'org', 'id_token':'e30.'+claims+'.sig', 'access_token':'access-secret', 'refresh_token':'refresh-secret'}}
+        auth = {'tokens': {'account_id':'org', 'id_token':'e30.'+claims+'.sig',
+                           'access_token':test_accounts.access_token('org', 'user'), 'refresh_token':'refresh-secret'}}
         private_json(self.home/'auth.json', auth)
         before = (self.home/'auth.json').read_bytes()
         row = self.scan({})['discovery']['candidates'][0]
         result = self.manager.import_account({'candidateId':row['id']})
         self.assertEqual(result['accounts'][0]['email'],'fixture@example.test')
         self.assertNotIn('secret', json.dumps(result))
+        self.assertNotIn(auth['tokens']['access_token'], json.dumps(result))
         self.assertEqual((self.home/'auth.json').read_bytes(),before)
         saved = json.loads((self.manager.directory(result['accounts'][0]['id'])/'auth.json').read_text())
         self.assertEqual(saved['tokens'],auth['tokens'])
         self.manager.import_account({'candidateId':row['id']})
         self.assertEqual(len(self.manager.index['accounts']),1)
+
+    def test_scan_does_not_offer_misrouted_login_but_preserves_api_candidates(self):
+        claims = base64.urlsafe_b64encode(b'{"sub":"user","email":"fixture@example.test"}').decode().rstrip('=')
+        private_json(self.home/'auth.json', {'tokens': {'account_id':'org', 'id_token':'e30.'+claims+'.sig',
+                     'access_token':test_accounts.access_token('other', 'user'), 'refresh_token':'refresh-secret'}})
+        discovery = self.scan(self.config())['discovery']
+        self.assertTrue(discovery['candidates'])
+        self.assertTrue(all(c['kind'] == 'api' for c in discovery['candidates']))
+        self.assertIn('重新登录', discovery['notice'])
+        self.assertNotIn('refresh-secret', json.dumps(discovery))
 
     def test_missing_environment_and_extra_headers_are_reported_without_partial_import(self):
         for definition in ({'env_key':'MISSING'}, {'http_headers':{'X-Extra':'fixture'}}, {'wire_api':'chat'}):

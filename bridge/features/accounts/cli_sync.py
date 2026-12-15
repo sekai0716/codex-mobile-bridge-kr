@@ -1,6 +1,5 @@
 """Guarded local CLI account selection; never touches SSH profiles."""
 
-import base64
 import hashlib
 import json
 import subprocess
@@ -10,6 +9,7 @@ from pathlib import Path
 
 from bridge.clients.desktop_app import DesktopApp
 from bridge.features.accounts.accounts import ManagedRPC, private_bytes, private_json, token_owner
+from bridge.features.accounts.workspace_auth import access_matches, check_runtime_credentials, checked_credentials
 from bridge.features.sessions.cli_maintenance import CliTasksPending
 
 
@@ -17,14 +17,8 @@ CLAUDE_ENV_KEYS = ('ANTHROPIC_BASE_URL', 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TO
 
 
 def _matches_chatgpt_owner(status, owner):
-    try:
-        encoded = status['authToken'].split('.')[1]
-        claims = json.loads(base64.urlsafe_b64decode(encoded + '=' * (-len(encoded) % 4)))
-        return bool(owner and len(owner) == 3 and owner[0] and owner[1] and status.get('authMethod') == 'chatgpt'
-                    and (claims.get('https://api.openai.com/auth') or {}).get('chatgpt_account_id') == owner[0]
-                    and claims.get('sub') == owner[1])
-    except (ValueError, KeyError, IndexError, TypeError, AttributeError):
-        return False
+    return (isinstance(status, dict) and status.get('authMethod') == 'chatgpt'
+            and access_matches(status.get('authToken'), owner))
 
 
 class LocalCliSync:
@@ -503,8 +497,10 @@ class LocalCliSync:
                 old_id = accounts.index.get('activeId')
                 folder = accounts.prepare(row, before)
                 try:
+                    credentials = (checked_credentials(folder/'auth.json', row) if row['kind'] == 'chatgpt'
+                                   else (folder/'auth.json').read_bytes())
                     private_bytes(accounts.home/'config.toml', (folder/'config.toml').read_bytes())
-                    private_bytes(accounts.home/'auth.json', (folder/'auth.json').read_bytes())
+                    private_bytes(accounts.home/'auth.json', credentials)
                     self.verify(provider, row)
                     accounts.mark_active(row['id'])
                 except Exception:
@@ -564,15 +560,13 @@ class LocalCliSync:
             accounts = self._accounts()
             with ManagedRPC(accounts.home, accounts.runtime) as rpc:
                 config = rpc.request('config/read', {'includeLayers': False}).get('config', {})
-                auth = rpc.request('account/read', {'refreshToken': False}).get('account') or {}
+                response = rpc.request('account/read', {'refreshToken': False})
+                auth = response.get('account') or {}
             expected = 'openai' if row['kind'] == 'chatgpt' else 'bridge_api'
             if (config.get('model_provider') or 'openai') != expected:
                 raise ValueError('本机 Codex CLI 模型提供商未生效')
             if row['kind'] == 'chatgpt':
-                tokens = json.loads((accounts.home/'auth.json').read_text(encoding='utf-8')).get('tokens') or {}
-                if (auth.get('type') != 'chatgpt' or auth.get('email') != row.get('email')
-                        or token_owner({'tokens': tokens}) != row.get('tokenOwner')):
-                    raise ValueError('本机 Codex CLI 账号身份未生效')
+                check_runtime_credentials(accounts.home/'auth.json', row, response)
             else:
                 provider_config = (config.get('model_providers') or {}).get('bridge_api') or {}
                 secret = json.loads((accounts.directory(row['id'])/'api.json').read_text(encoding='utf-8'))['key']

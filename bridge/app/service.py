@@ -1385,9 +1385,10 @@ class Bridge:
                                                  project=native_project, **{key: model_options[key] for key in ('model', 'effort') if key in model_options})
                         entry['runtimeCwd'] = cwd
                     except CreationUnavailable:
-                        # No thread mutation happened: retrying this request cannot
-                        # create a duplicate. Keep uncertain post-start results recorded.
-                        if entry.get('phase') == 'creating-thread':
+                        # No thread was started. Keep an actual registration or
+                        # directory identity pinned across retries, not a bare path.
+                        if (entry.get('phase') == 'creating-thread' and
+                                (entry.get('nativeProjectId') or entry.get('directoryIdentity') is not None)):
                             entry['phase'] = 'project-ready'
                         else:
                             del self.creations[request_id]

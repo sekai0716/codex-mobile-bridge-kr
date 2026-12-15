@@ -36,6 +36,8 @@ from bridge.features.accounts.models import model_catalog, model_ids, valid_mode
 from bridge.clients.codex.catalog import Catalog, ModelStore, MODEL_REFRESH_SECONDS
 from bridge.clients.codex.desktop_runtime import SUPPORTED_PLATFORMS
 from bridge.features.accounts.info import AccountInfo
+from bridge.features.accounts.workspace_auth import (WorkspaceMismatch, check_runtime_credentials,
+                                                    check_runtime_owner, checked_credentials, matches_row, token_owner)
 from bridge.features.accounts.operation_gate import OperationGate
 from bridge.features.accounts.reset_forecast import ResetForecast
 from bridge.clients.codex.configuration import magpie_managed
@@ -66,17 +68,6 @@ def private_bytes(path, content):
 
 def private_json(path, value):
     private_bytes(path, json.dumps(value, ensure_ascii=False).encode())
-
-
-def token_owner(auth):
-    tokens = auth.get('tokens') or {}
-    try:
-        encoded = tokens['id_token'].split('.')[1]
-        claims = json.loads(base64.urlsafe_b64decode(encoded + '=' * (-len(encoded) % 4)))
-        # These are local native-login records, not independent token validation.
-        return [tokens.get('account_id'), claims.get('sub'), claims.get('email')]
-    except (ValueError, KeyError, IndexError, TypeError):
-        return None
 
 
 def operation(method=None, *, host=None, project=None, entry_only=False):
@@ -274,8 +265,7 @@ class Accounts:
                 return False
             row = self.row(self.index['activeId'])
             if row['kind'] == 'chatgpt':
-                tokens = read_json(self.home/'auth.json', {}).get('tokens') or {}
-                return token_owner({'tokens': tokens}) == row.get('tokenOwner') and bool(row.get('tokenOwner'))
+                return matches_row(token_owner(read_json(self.home/'auth.json', {})), row)
             auth = self.home/'auth.json'
             if 'auth' in stamp:
                 return stamp['auth'] == (hashlib.sha256(auth.read_bytes()).hexdigest() if auth.is_file() else None)
@@ -472,9 +462,12 @@ class Accounts:
             for candidate in candidates:
                 candidate.update(id=uuid.uuid4().hex, source=source, stamp=stamp)
                 self.candidates[candidate['id']] = candidate
-            self.discovery = {'source': str(source), 'candidates': [],
-                              'notice': ('系统凭据库中的官方登录不能直接复制，请使用官方登录添加'
-                                         if not owner and config.get('cli_auth_credentials_store') in ('keyring', 'auto') else None)}
+            notice = None
+            if tokens and not owner:
+                notice = str(WorkspaceMismatch())
+            elif not owner and config.get('cli_auth_credentials_store') in ('keyring', 'auto'):
+                notice = '系统凭据库中的官方登录不能直接复制，请使用官方登录添加'
+            self.discovery = {'source': str(source), 'candidates': [], 'notice': notice}
             self.update_discovery()
             return self.desktop_status()
 
@@ -516,6 +509,8 @@ class Accounts:
                     self.add_api({'name': candidate['name'], 'baseUrl': candidate['baseUrl'],
                                   'apiKey': candidate['key'], 'model': candidate['model']})
                 else:
+                    if not matches_row(token_owner(candidate['auth']), candidate):
+                        raise WorkspaceMismatch()
                     identifier = uuid.uuid4().hex
                     private_json(self.directory(identifier)/'auth.json', candidate['auth'])
                     self.index['accounts'].append({'id': identifier, **{k: candidate[k] for k in
@@ -729,14 +724,16 @@ class Accounts:
                             if flow.get('loginId'):
                                 rpc.request('account/login/cancel', {'loginId': flow['loginId']})
                             raise ValueError('登录已取消或过期，请重新登录')
-                        auth = rpc.request('account/read', {'refreshToken': False}).get('account') or {}
+                        response = rpc.request('account/read', {'refreshToken': False})
+                        auth = response.get('account') or {}
                         if auth.get('type') != 'chatgpt' or not (folder/'auth.json').is_file():
                             raise ValueError('尚未取得官方账号凭据')
                         saved_auth = read_json(folder/'auth.json', {})
                         tokens = saved_auth.get('tokens') or {}
                         owner = token_owner(saved_auth)
-                        if not tokens.get('account_id') or not owner or not owner[1]:
-                            raise ValueError('尚未取得账号身份，请重新登录')
+                        check_runtime_owner(response, owner)
+                        if replacing and not matches_row(owner, replacing):
+                            raise WorkspaceMismatch()
                         with self.lock:
                             if self.login_cancel.is_set():
                                 raise ValueError('登录已取消')
@@ -755,9 +752,10 @@ class Accounts:
                                 shutil.rmtree(self.directory(replacing['id']), ignore_errors=True)
                             accepted = True
                             self.enrollment = {'phase': 'complete', 'name': name}
-                except Exception:
+                except Exception as error:
                     with self.lock:
-                        self.enrollment = {'phase': 'failed', 'error': '登录未完成、已取消或账号已存在，请重新添加'}
+                        message = str(error) if isinstance(error, WorkspaceMismatch) else '登录未完成、已取消或账号已存在，请重新添加'
+                        self.enrollment = {'phase': 'failed', 'error': message}
                 finally:
                     if not accepted:
                         shutil.rmtree(folder, ignore_errors=True)
@@ -792,8 +790,7 @@ class Accounts:
         login = identity.get('login')
         native_login = bool(login and login.get('owner') and login['owner'] == row.get('tokenOwner'))
         home = self.home if native_login or active and active['id'] == row['id'] else self.directory(row['id'])
-        if token_owner(read_json(home/'auth.json', {})) != row.get('tokenOwner'):
-            raise ValueError('账号身份不匹配')
+        checked_credentials(home/'auth.json', row)
         if home != self.home:
             private_bytes(home/'config.toml', b'cli_auth_credentials_store = "file"\nmodel_provider = "openai"\n')
         target = Account(home, self.bridge.data_dir, executable=self.runtime)
@@ -1402,7 +1399,7 @@ class Accounts:
             private_bytes(folder/'config.toml', base64.b64decode(before['config.toml']))
         changes = {'cli_auth_credentials_store': 'file', 'model_provider': 'openai', 'model_providers.bridge_api': None, 'openai_base_url': None}
         if row['kind'] == 'chatgpt':
-            private_bytes(folder/'auth.json', (self.directory(row['id'])/'auth.json').read_bytes())
+            private_bytes(folder/'auth.json', checked_credentials(self.directory(row['id'])/'auth.json', row))
             changes['model_providers.openai'] = None
             # Saved chats may still use this ID. Keep an official-auth alias so
             # the desktop can resume them normally without migrating projects.
@@ -1434,10 +1431,12 @@ class Accounts:
             if result.get('status') != 'ok':
                 raise ValueError('接入配置被其他配置层覆盖，无法安全切换')
         if row['kind'] == 'chatgpt':
-            with ManagedRPC(folder, self.runtime) as rpc:
-                auth = rpc.request('account/read', {'refreshToken': False}).get('account') or {}
-                if auth.get('type') != 'chatgpt' or auth.get('email') != row.get('email'):
-                    raise ValueError('保存的账号需要重新登录')
+            try:
+                with ManagedRPC(folder, self.runtime) as rpc:
+                    response = rpc.request('account/read', {'refreshToken': False})
+            except AccountError:
+                raise WorkspaceMismatch() from None
+            check_runtime_credentials(folder/'auth.json', row, response)
         return folder
 
     def wait_stopped(self):
@@ -1492,10 +1491,8 @@ class Accounts:
                         if provider != ('openai' if row['kind'] == 'chatgpt' else 'bridge_api'):
                             raise ValueError('模型提供商未生效')
                         if row['kind'] == 'chatgpt':
-                            auth = rpc.request('account/read', {'refreshToken': False}).get('account') or {}
-                            tokens = read_json(self.home/'auth.json', {}).get('tokens') or {}
-                            if auth.get('email') != row.get('email') or token_owner({'tokens': tokens}) != row.get('tokenOwner'):
-                                raise ValueError('账号身份未生效')
+                            response = rpc.request('account/read', {'refreshToken': False})
+                            check_runtime_credentials(self.home/'auth.json', row, response)
                         else:
                             provider_config = (config.get('model_providers') or {}).get('bridge_api') or {}
                             auth = rpc.request('account/read', {'refreshToken': False}).get('account') or {}
@@ -1535,7 +1532,7 @@ class Accounts:
         if current is None and all(owner[:2]):
             # 활성 기록이 없으면 현재 파일의 워크스페이스와 계정 주체로 저장된 프로필을 찾는다.
             current = self.info.match({'kind': 'chatgpt', 'owner': owner})
-        if current and owner == current.get('tokenOwner'):
+        if current and matches_row(owner, current):
             private_bytes(self.directory(current['id'])/'auth.json', content)
 
     def _switch(self, row, app):
@@ -1585,7 +1582,9 @@ class Accounts:
             self.require_managed_writes()
             if self.snapshot_files() != {'config.toml': backup['writtenConfig'], 'auth.json': before['auth.json']}:
                 raise ValueError('接入配置或认证被其他工具修改，已停止覆盖')
-            if (folder/'auth.json').is_file():
+            if row['kind'] == 'chatgpt':
+                private_bytes(self.home/'auth.json', checked_credentials(folder/'auth.json', row))
+            elif (folder/'auth.json').is_file():
                 private_bytes(self.home/'auth.json', (folder/'auth.json').read_bytes())
             else:
                 (self.home/'auth.json').unlink(missing_ok=True)
@@ -1607,7 +1606,7 @@ class Accounts:
                                                  'sharedConfigChanged': True}
                 self.phase('complete')
             (self.root/'rollback.json').unlink(missing_ok=True)
-        except Exception:
+        except Exception as error:
             if stopped and before is not None:
                 try:
                     self.require_managed_writes()
@@ -1637,6 +1636,8 @@ class Accounts:
             else:
                 message = ('桌面程序未正常退出，请检查系统权限或手动关闭后重试' if self.state.get('phase') == 'stopping'
                            else '切换未执行，请检查账号登录、配置限制和桌面程序路径')
+                if isinstance(error, WorkspaceMismatch):
+                    message = str(error)
                 if self.state.get('cliSync', {}).get('status') == 'pending':
                     self.state['cliSync'] = {'status': 'not-applied', 'desktopStatus': 'failed'}
                 self.phase('failed', error=message)

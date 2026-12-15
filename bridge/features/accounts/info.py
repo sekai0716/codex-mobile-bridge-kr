@@ -3,8 +3,13 @@ import hashlib
 import os
 import threading
 import time
+from contextlib import ExitStack
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from bridge.features.accounts.account import Account, AccountError
+from bridge.features.accounts.workspace_auth import (WorkspaceMismatch, check_runtime_owner,
+                                                    checked_credentials, matches_row, token_owner)
 from bridge.clients.codex.catalog import Catalog
 from bridge.features.notifications.channels import read_json
 
@@ -26,7 +31,7 @@ class AccountInfo:
                       for name in ('config.toml', 'auth.json')) + (os.environ.get('OPENAI_BASE_URL'),))
 
     def read_identity(self):
-        from bridge.features.accounts.accounts import ManagedRPC, token_owner
+        from bridge.features.accounts.accounts import ManagedRPC
         manager = self.manager
         with ManagedRPC(manager.home, manager.runtime) as rpc:
             config = rpc.request('config/read', {'includeLayers': False}).get('config', {})
@@ -36,6 +41,7 @@ class AccountInfo:
             definition = (effective.get('model_providers') or {}).get(provider) or {}
             custom = Catalog.custom_provider(effective, provider)
             auth = read_json(manager.home/'auth.json', {})
+            native_auth = None
             try:
                 native_auth = rpc.request('account/read', {'refreshToken': False})
                 login = Account.login_context(rpc, auth=native_auth, config=config)
@@ -43,12 +49,19 @@ class AccountInfo:
                 if not custom:
                     raise
                 login = None
-            login = {'context': login, 'owner': token_owner(auth)} if login else None
+            owner = None
+            if config.get('cli_auth_credentials_store') != 'keyring' and auth.get('tokens'):
+                owner = token_owner(auth)
+                try:
+                    check_runtime_owner(native_auth, owner)
+                except WorkspaceMismatch:
+                    owner, login = None, None
+            login = {'context': login, 'owner': owner} if login else None
             if not custom:
                 account = native_auth.get('account') or {}
                 if account.get('type') == 'chatgpt':
                     return {'kind':'chatgpt', 'name':account.get('email') or 'ChatGPT',
-                            'owner': token_owner(auth) if config.get('cli_auth_credentials_store') != 'keyring' else None,
+                            'owner': owner,
                             'login': login}
                 if account.get('type') != 'apiKey':
                     return {'kind':'signedOut', 'name':''}
@@ -108,7 +121,7 @@ class AccountInfo:
         for row in manager.index['accounts']:
             if row['kind'] != identity['kind']:
                 continue
-            if row['kind'] == 'chatgpt' and identity.get('owner') and row.get('tokenOwner') == identity['owner']:
+            if row['kind'] == 'chatgpt' and matches_row(identity.get('owner'), row):
                 matches.append(row)
             elif (row['kind'] == 'api' and identity.get('key') and row['baseUrl'] == identity.get('baseUrl')
                   and read_json(manager.directory(row['id'])/'api.json', {}).get('key') == identity['key']):
@@ -229,7 +242,7 @@ class AccountInfo:
                 else:
                     info.pop(section, None)
             return
-        from bridge.features.accounts.accounts import ManagedRPC, token_owner, private_bytes
+        from bridge.features.accounts.accounts import ManagedRPC, private_bytes
         manager = self.manager
         result = {}
         try:
@@ -241,20 +254,27 @@ class AccountInfo:
                 result = {'models': models, 'cache': {'state': 'fresh' if not error and time.time()-updated_at < 12*60*60 else 'stale',
                                                      'updatedAt': updated_at, 'identity': identity}, **({'error': error} if error else {})}
             else:
-                with manager.bridge.account.lock:
+                with manager.bridge.account.lock, ExitStack() as staging:
                     with manager.lock:
                         manager.check_ready()
-                        manager.row(row['id'])
+                        if self.entries.get(row['id'], {}).get(section) is not pending:
+                            return
+                        if not matches_row(row.get('tokenOwner'), manager.row(row['id'])):
+                            raise WorkspaceMismatch()
+                        saved = manager.directory(row['id'])/'auth.json'
+                        original = saved.read_bytes() if saved.is_file() else None
                     identity = self.read_identity()
                     active = self.match(identity)
                     login = identity.get('login')
-                    native_login = bool(section == 'usage' and login and login.get('owner') and
-                                        login['owner'] == row.get('tokenOwner'))
+                    native_login = bool(section == 'usage' and login and matches_row(login.get('owner'), row))
                     home = manager.home if native_login or active and active['id'] == row['id'] else manager.directory(row['id'])
                     if home != manager.home:
+                        if section == 'usage':
+                            # A native quota read may rotate credentials before the RPC returns.
+                            home = Path(staging.enter_context(TemporaryDirectory(dir=manager.root)))
+                            private_bytes(home/'auth.json', checked_credentials(saved, row))
                         private_bytes(home/'config.toml', b'cli_auth_credentials_store = "file"\nmodel_provider = "openai"\n')
-                    if token_owner(read_json(home/'auth.json', {})) != row.get('tokenOwner'):
-                        raise ValueError('账号身份不匹配')
+                    checked_credentials(home/'auth.json', row)
                     with ManagedRPC(home, manager.runtime) as rpc:
                         context = Account.login_context(rpc) if native_login else Account.context(rpc)
                         if (not context or context.get('loginType') != 'chatgpt' or context.get('email') != row.get('email') or
@@ -278,11 +298,20 @@ class AccountInfo:
                             catalog = reader.get_kind('models', str(home), refresh=refresh, provider='openai')
                             result = {'models': catalog.get('models', []), 'cache': catalog.get('cache'),
                                       **({'error': catalog['modelError']} if catalog.get('modelError') else {})}
-                    if token_owner(read_json(home/'auth.json', {})) != row.get('tokenOwner'):
-                        raise ValueError('账号身份已变化')
-                    if home == manager.home:
-                        private_bytes(manager.directory(row['id'])/'auth.json', (home/'auth.json').read_bytes())
+                    with manager.lock:
+                        manager.check_ready()
+                        if self.entries.get(row['id'], {}).get(section) is not pending:
+                            return
+                        if not matches_row(row.get('tokenOwner'), manager.row(row['id'])):
+                            raise WorkspaceMismatch()
+                        content = checked_credentials(home/'auth.json', row)
+                        if home != saved.parent and content != original:
+                            if (saved.read_bytes() if saved.is_file() else None) != original:
+                                raise ValueError('账号身份已变化')
+                            private_bytes(saved, content)
             result.update(status='error' if result.get('error') else 'ready', checkedAt=time.time())
+        except WorkspaceMismatch as error:
+            result = {'status':'error','checkedAt':time.time(),'error':str(error)}
         except Exception:
             result = {'status':'error','checkedAt':time.time(),
                       'error':'额度暂不可用，请检查登录后重试' if section == 'usage' else '模型列表暂不可用，请检查接入后重试'}

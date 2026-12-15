@@ -21,6 +21,11 @@ from bridge.app.service import Bridge
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def access_token(workspace, subject='fixture-user'):
+    payload = {'sub': subject, 'https://api.openai.com/auth': {'chatgpt_account_id': workspace}}
+    return 'e30.' + base64.urlsafe_b64encode(json.dumps(payload).encode()).decode().rstrip('=') + '.access-fixture'
+
+
 def wait_for_account_worker(test):
     if test.manager.thread:
         # Windows durable file writes can outlast the former three-second bound.
@@ -289,11 +294,12 @@ class AccountsTests(unittest.TestCase):
                   'accountId': 'workspace-b', 'tokenOwner': ['workspace-b', 'fixture-user', email]}
         for row in (first, second):
             private_json(self.manager.directory(row['id'])/'auth.json', {
-                'tokens': {'account_id': row['accountId'], 'id_token': token, 'refresh_token': row['accountId'] + '-saved'}
+                'tokens': {'account_id': row['accountId'], 'id_token': token, 'access_token': access_token(row['accountId']),
+                           'refresh_token': row['accountId'] + '-saved'}
             })
         live_auth = self.home/'auth.json'
         private_json(live_auth, {'tokens': {'account_id': 'workspace-a', 'id_token': token,
-                                            'refresh_token': 'workspace-a-refreshed'}})
+                                            'access_token': access_token('workspace-a'), 'refresh_token': 'workspace-a-refreshed'}})
         first_auth = live_auth.read_bytes()
         second_auth = (self.manager.directory(second['id'])/'auth.json').read_bytes()
 
@@ -595,7 +601,8 @@ class AccountsTests(unittest.TestCase):
         identifier=uuid.uuid4().hex
         self.manager.index.update(activeId=identifier,accounts=[{'id':identifier,'kind':'chatgpt','name':'Official','accountId':'original','tokenOwner':['original','fixture-user','fixture@example.test']}])
         token = 'e30.'+base64.urlsafe_b64encode(json.dumps({'sub':'fixture-user','email':'fixture@example.test'}).encode()).decode().rstrip('=')+'.fixture'
-        latest=json.dumps({'tokens':{'account_id':'original','refresh_token':'rotated-fixture','id_token':token}}).encode()
+        latest=json.dumps({'tokens':{'account_id':'original','refresh_token':'rotated-fixture','id_token':token,
+                                     'access_token':access_token('original')}}).encode()
         private_bytes(self.home/'auth.json',latest)
         self.manager.retain_current(self.manager.snapshot_files())
         self.assertEqual((self.manager.directory(identifier)/'auth.json').read_bytes(),latest)
@@ -626,8 +633,11 @@ class AccountsTests(unittest.TestCase):
         self.assertEqual(self.manager.snapshot_files(),self.original)
 
     def test_official_preparation_keeps_saved_api_chats_on_official_auth(self):
-        row={'id':uuid.uuid4().hex,'kind':'chatgpt','email':'fixture@example.test'}
-        saved=b'{"tokens":{"account_id":"official-fixture"}}'
+        row={'id':uuid.uuid4().hex,'kind':'chatgpt','email':'fixture@example.test',
+             'accountId':'official-fixture','tokenOwner':['official-fixture','fixture-user','fixture@example.test']}
+        claims=base64.urlsafe_b64encode(b'{"sub":"fixture-user","email":"fixture@example.test"}').decode().rstrip('=')
+        saved=json.dumps({'tokens':{'account_id':row['accountId'],'id_token':'e30.'+claims+'.sig',
+                                    'access_token':access_token(row['accountId'])}}).encode()
         private_bytes(self.manager.directory(row['id'])/'auth.json',saved)
         rpc=Mock()
         rpc.request.side_effect=lambda method, params: {
@@ -651,6 +661,14 @@ class AccountsTests(unittest.TestCase):
         self.assertIsNone(changes['model_providers.openai'])
         self.assertEqual((prepared/'auth.json').read_bytes(),saved)
         self.assertEqual(self.manager.snapshot_files(),self.original)
+        with patch('bridge.features.accounts.accounts.ManagedRPC') as runtime:
+            runtime.return_value.__enter__.return_value=rpc
+            rpc.request.side_effect = [{'config':{}}, {'status':'ok'},
+                                       {'account':{'type':'chatgpt','email':row['email']},
+                                        'workspaceRouting':{'chatgptAccountId':'other'}}]
+            with self.assertRaisesRegex(ValueError, '重新登录'):
+                self.manager.prepare(row, self.original)
+        self.assertEqual(self.manager.snapshot_files(), self.original)
         self.assertTrue(all(not call.args[0].startswith(('thread/','turn/')) for call in rpc.request.call_args_list))
 
     @unittest.skipIf(os.name=='nt','POSIX symlink')
@@ -740,6 +758,43 @@ class EnrollmentTests(unittest.TestCase):
     setUp = AccountsTests.setUp
     tearDown = AccountsTests.tearDown
 
+    def test_relogin_cannot_replace_workspace_with_another_from_same_user(self):
+        row = {'id':'a'*32, 'kind':'chatgpt', 'name':'Original', 'email':'fixture@example.test',
+               'accountId':'original', 'tokenOwner':['original','fixture-user','fixture@example.test']}
+        self.manager.index['accounts'] = [row]
+        saved = self.manager.directory(row['id'])/'auth.json'
+        private_bytes(saved, b'original-login')
+        finished = threading.Event()
+        class RPC:
+            def __init__(self, home, runtime):
+                self.home = home
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                pass
+            def request(self, method, params):
+                if method == 'account/login/start':
+                    return {'authUrl':'https://auth.openai.com/authorize'}
+                return {'account':{'type':'chatgpt','email':row['email']}}
+            def login_finished(self, cancel):
+                claims = base64.urlsafe_b64encode(b'{"sub":"fixture-user","email":"fixture@example.test"}').decode().rstrip('=')
+                private_json(self.home/'auth.json', {'tokens':{'account_id':'other','id_token':'e30.'+claims+'.sig',
+                             'access_token':access_token('other'),'refresh_token':'never-display'}})
+                return True
+        remove = accounts_module.shutil.rmtree
+        def cleaned(*args, **kwargs):
+            remove(*args, **kwargs)
+            finished.set()
+        with patch('bridge.features.accounts.accounts.ManagedRPC', RPC), \
+                patch.object(accounts_module.shutil, 'rmtree', side_effect=cleaned):
+            self.manager.login({'name':'Original','replaceId':row['id']})
+            self.assertTrue(finished.wait(5))
+        self.assertEqual(self.manager.index['accounts'], [row])
+        self.assertEqual(saved.read_bytes(), b'original-login')
+        self.assertIn('重新登录', self.manager.enrollment['error'])
+        self.assertNotIn('never-display', json.dumps(self.manager.desktop_status()))
+        self.assertEqual(self.manager.snapshot_files(), self.original)
+
     def test_login_success_keeps_tokens_private_and_never_touches_active_home(self):
         manager=self.manager; finished=threading.Event()
         class RPC:
@@ -753,7 +808,8 @@ class EnrollmentTests(unittest.TestCase):
                 raise AssertionError(method)
             def login_finished(self,cancel):
                 token='e30.'+base64.urlsafe_b64encode(json.dumps({'sub':'fixture-user','email':'fixture@example.test'}).encode()).decode().rstrip('=')+'.fixture'
-                private_json(self.home/'auth.json',{'tokens':{'account_id':'fixture-id','refresh_token':'never-display','id_token':token}})
+                private_json(self.home/'auth.json',{'tokens':{'account_id':'fixture-id','refresh_token':'never-display',
+                                                             'id_token':token,'access_token':access_token('fixture-id')}})
                 return True
         with patch('bridge.features.accounts.accounts.ManagedRPC',RPC):
             manager.login({'name':'Official'})
