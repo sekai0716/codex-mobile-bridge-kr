@@ -1,6 +1,8 @@
 """The optional chat diagnostics carry timings without conversation data."""
+import logging
 import unittest
 import uuid
+from contextlib import contextmanager
 from unittest.mock import Mock, patch
 
 import test_bridge as support
@@ -16,10 +18,18 @@ class ChatRenderDiagnosticsTests(unittest.TestCase):
     request = support.HttpTests.request
     login = support.HttpTests.login
 
+    @contextmanager
+    def assert_no_render_logs(self):
+        # Python 3.9 lacks assertNoLogs. Only the marker may reach this capture.
+        with self.assertLogs('bridge.api.httpd', level='INFO') as captured:
+            logging.getLogger('bridge.api.httpd').info('capture started')
+            yield
+        self.assertEqual([record.getMessage() for record in captured.records], ['capture started'])
+
     def test_requires_existing_session_and_csrf_and_only_logs_valid_timing(self):
         body = {'attempt': str(uuid.uuid4()), 'action': 'steer', 'event': 'response',
                 'elapsedMs': 132, 'result': 'accepted'}
-        with self.assertNoLogs('bridge.api.httpd', level='INFO'):
+        with self.assert_no_render_logs():
             self.assertEqual(self.request('POST', PATH, body)[0], 401)
             headers = self.login()
             self.assertEqual(self.request('POST', PATH, body, {'Cookie': headers['Cookie']})[0], 403)
@@ -52,7 +62,7 @@ class ChatRenderDiagnosticsTests(unittest.TestCase):
             {**body, 'extra': 'x' * 400},
             ['not a JSON object'],
         )
-        with self.assertNoLogs('bridge.api.httpd', level='INFO'):
+        with self.assert_no_render_logs():
             for index, payload in enumerate(invalid):
                 with self.subTest(index=index):
                     self.assertEqual(self.request('POST', PATH, payload, headers)[0], 400)

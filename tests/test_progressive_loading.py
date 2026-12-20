@@ -43,7 +43,8 @@ class ProgressiveLoadingTests(unittest.TestCase):
                               'patches': [
                                   {'op': 'replace', 'path': ['turns', 0, 'items', 9999, 'text'], 'value': 'updated'},
                                   {'op': 'add', 'path': ['turns', 0, 'items', 10000],
-                                   'value': {'id': '10000', 'type': 'agentMessage', 'text': 'appended'}}]})
+                                   'value': {'id': '10000', 'type': 'agentMessage', 'text': 'appended',
+                                             'timestamp': 1700010000}}]})
         with session.condition:
             self.assertTrue(session.condition.wait_for(lambda: session.revision == 2, timeout=3))
         changed = self.bridge.timeline_read(THREAD, 'changes', after=first['sequence'],
@@ -51,6 +52,7 @@ class ProgressiveLoadingTests(unittest.TestCase):
         self.assertEqual([row['text'] for row in changed['rows']], ['updated', 'appended'])
         self.assertEqual(len(session.state['turns'][0]['items']), 10001)
         self.assertEqual(session.timeline_limit, 141)
+        self.assertIsNone(session.history_time_key)
         self.assertEqual([r['method'] for r in self.fixture.requests], ['initialize'])
 
 

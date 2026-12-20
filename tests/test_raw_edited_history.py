@@ -2,6 +2,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from bridge.features.sessions.store import SessionStore
@@ -156,6 +157,25 @@ class RawEditedHistoryTests(unittest.TestCase):
         self.assertEqual(list(evidence), ['first', 'prior', 'edited-turn'])
         self.assertEqual(evidence['edited-turn']['userMessages'], {'question': EDIT_RECEIPT})
         self.assertEqual(full['persistedUserMessageIds'], [OLD_RECEIPT, EDIT_RECEIPT])
+
+    def test_live_tail_windows_handle_change_time_can_differ_from_path_creation_time(self):
+        self.path.write_bytes(jsonl(turn('latest', 'new')))
+        with self.metadata():
+            revision = self.store.history_revision(THREAD)
+            device, inode, size, mtime, created = revision
+            handle = SimpleNamespace(st_dev=device, st_ino=inode, st_size=size, st_mtime_ns=mtime,
+                                     st_ctime_ns=created + 100, st_birthtime_ns=created)
+            with patch('bridge.features.sessions.store.os.fstat', return_value=handle):
+                with patch('bridge.features.sessions.store.sys.platform', 'linux'):
+                    self.assertIsNone(self.store.live_rollout_activity(THREAD, revision))
+                with patch('bridge.features.sessions.store.sys.platform', 'win32'):
+                    self.assertEqual(list(self.store.live_rollout_activity(THREAD, revision)), ['latest'])
+                    for field in ('st_dev', 'st_ino', 'st_size', 'st_mtime_ns', 'st_birthtime_ns'):
+                        with self.subTest(field=field), patch.object(handle, field, getattr(handle, field) + 1):
+                            self.assertIsNone(self.store.live_rollout_activity(THREAD, revision))
+                    # The pathname must still match after reading through the pinned handle.
+                    self.path.write_bytes(jsonl(turn('later', 'changed contents')))
+                    self.assertIsNone(self.store.live_rollout_activity(THREAD, revision))
 
     def test_clipped_rollback_evidence_never_reintroduces_an_unseen_start(self):
         previous = turn('original', 'old')

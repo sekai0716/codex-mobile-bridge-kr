@@ -45,7 +45,9 @@ class WindowsRelayTests(unittest.TestCase):
     def setUp(self):
         area = tempfile.TemporaryDirectory()
         self.addCleanup(area.cleanup)
-        self.root = Path(area.name)
+        # macOS temporary directories can be reached through /var -> /private/var.
+        # Test the managed file under a real directory, keeping the link guard intact.
+        self.root = Path(area.name).resolve()
         self.config = dict(launcher=GATEWAY, cli=NATIVE, home=str(self.root), sandboxFamily=FAMILY,
                            version=1, application=r'D:\WindowsApps\Codex\app\ChatGPT.exe')
         self.paths = WindowsToolPaths(self.config, {'image': DISPATCHER})
@@ -174,8 +176,9 @@ class WindowsRelayTests(unittest.TestCase):
         self.paths.repair_manifest()
         self.assertEqual(path.read_bytes(),data)
         self.paths.managed_manifest = True
-        with patch('os.replace',side_effect=PermissionError('locked')):
+        with patch('os.replace',side_effect=PermissionError('locked')) as replace:
             self.paths.repair_manifest()
+            replace.assert_called_once()
         self.assertEqual(path.read_bytes(),data)
         self.assertEqual(list(path.parent.iterdir()),[path])
         self.paths.repair_manifest()

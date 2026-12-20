@@ -1329,7 +1329,13 @@ class SessionStore:
             raise ValueError('会话记录路径不在 Codex 数据目录中')
         with rollout.open('rb') as stream:
             stat = os.fstat(stream.fileno())
-            if list(_rollout_revision(stat)) != revision:
+            opened = list(_rollout_revision(stat))
+            # On Windows path stat can expose creation time as ctime while
+            # fstat reports change time. Match the same clock, then recheck
+            # the complete pathname revision after reading as usual.
+            if sys.platform == 'win32' and opened != revision and hasattr(stat, 'st_birthtime_ns'):
+                opened[-1] = stat.st_birthtime_ns
+            if opened != revision:
                 return None
             offset = max(0, stat.st_size - LIVE_ROLLOUT_BYTES)
             start = max(0, offset - 1)

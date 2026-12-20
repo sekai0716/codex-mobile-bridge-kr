@@ -4,7 +4,7 @@ import copy
 import threading
 import time
 from collections import OrderedDict
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
 import unittest
 import uuid
 from types import SimpleNamespace
@@ -1179,7 +1179,7 @@ class CodexProviderSyncTests(unittest.TestCase):
                 self.assertTrue(second_started.wait(2))
                 watch = pool.submit(self.bridge.timeline_read, thread, 'sync', sync_mode='watch').result(2)
                 self.assertFalse(watch['notModified'])
-                with self.assertRaises(TimeoutError):
+                with self.assertRaises(FutureTimeoutError):
                     second.result(.2)
             finally:
                 release.set()
