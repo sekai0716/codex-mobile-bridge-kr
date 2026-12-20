@@ -1967,13 +1967,21 @@ class Bridge:
                             raise TaskStateUnavailable(unknown) from error
                         return
                 raise
-            def inspect_thread(host, sid, budget):
+            def inspect_thread(host, sid, budget, require_absent):
                 if time.monotonic() >= deadline or disconnected:
                     return True
                 native = native_connection(host, sid) if desktop_only else None
+                # The local shared adapter serializes discovery with follows.
+                # A follow reads native history before its first snapshot, so
+                # both that snapshot and later discoveries can take the time
+                # of a native read regardless of how many saved chats exist.
+                if not require_absent and host == 'local' and getattr(ipc, 'hosted', False):
+                    budget = discovery_timeout = snapshot_timeout = min(30, timeout * 2 / 3)
+                else:
+                    discovery_timeout, snapshot_timeout = min(11, budget), min(4, budget)
                 try:
                     response = ipc.request('thread-owner-discovery', {'hostId': host, 'conversationId': sid},
-                                           host=host, timeout=min(11, budget),
+                                           host=host, timeout=discovery_timeout,
                                            deadline=min(deadline, time.monotonic() + budget))
                 except IPCError as exc:
                     if str(exc) == 'no-client-found':
@@ -1987,6 +1995,10 @@ class Bridge:
                         return bool(live and (getattr(live, 'owner', None) or
                                               getattr(live, 'desktop_restart_recommended', False)))
                     return True
+                if require_absent:
+                    # A newly loaded owner needs a new full audit. Following
+                    # it here would open another long unobserved interval.
+                    return True
                 owner = response.get('handledByClientId')
                 if not isinstance(owner, str) or not owner:
                     return True
@@ -1999,13 +2011,13 @@ class Bridge:
                     ipc.follow(sid, owner, host=host)
                     with condition:
                         condition.wait_for(lambda: record['state'] is not None or record['invalid'] or disconnected,
-                                           timeout=min(4, budget, max(0, deadline - time.monotonic())))
+                                           timeout=min(snapshot_timeout, max(0, deadline - time.monotonic())))
                         check_state(record)
                 except (IPCError, TaskStateUnavailable):
                     return True
                 return False
 
-            def inspect_threads(candidates):
+            def inspect_threads(candidates, *, require_absent=False):
                 unavailable = False
                 workers = min(8, len(candidates))
                 if not workers:
@@ -2021,7 +2033,7 @@ class Bridge:
                     budget = remaining() * workers / max(workers, len(candidates) - submitted) * 2 / 3
                     host, sid = candidates[submitted]
                     submitted += 1
-                    pending.add(audits.submit(inspect_thread, host, sid, budget))
+                    pending.add(audits.submit(inspect_thread, host, sid, budget, require_absent))
 
                 for _ in range(workers):
                     submit_next()
@@ -2044,6 +2056,26 @@ class Bridge:
                 native_threads = list(desktop_absent)
                 desktop_absent.clear()
                 unavailable = inspect_threads(native_threads) or unavailable
+            if not unavailable and self.host == 'local' and getattr(ipc, 'hosted', False):
+                if identifiers is None:
+                    # A new root or attached thread was not in the first pass.
+                    known = {sid for host, sid in threads if host == self.host}
+                    latest = audits.submit(self.store.lifecycle_threads)
+                    try:
+                        if any(row['id'] not in known for row in latest.result(timeout=remaining())):
+                            unavailable = True
+                    except FutureTimeoutError as exc:
+                        raise TaskAuditIncomplete('Codex 任务核验超时，仍有会话未检查，请稍后重试') from exc
+                    except TaskAuditIncomplete:
+                        raise
+                    except Exception as exc:
+                        metadata_error = exc
+                # A previously unloaded chat may have opened during discovery,
+                # history or metadata reads, even if no owner was followed.
+                # Only confirm absence here, with the shorter discovery budget.
+                absent = [key for key in threads if key[0] == self.host
+                          and key not in followed and key not in desktop_absent]
+                unavailable = inspect_threads(absent, require_absent=True) or unavailable
             remaining()
             check_submissions(final=True)
             with condition:

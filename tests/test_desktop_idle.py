@@ -144,6 +144,134 @@ class DesktopIdle(unittest.TestCase):
         self.bridge.activate.assert_not_called()
         self.bridge.store.history.assert_not_called()
 
+    def test_shared_audit_waits_for_slow_live_snapshot_even_with_many_unloaded_chats(self):
+        # The shared desktop may spend several seconds reading the latest
+        # turn before publishing the first snapshot for a long conversation.
+        sid = 'a-loaded'
+        saved = [f'history-{index}' for index in range(149)]
+        self.bridge.store.lifecycle_threads.return_value = [{'id': key} for key in [sid, *saved]]
+        self.owners = {('local', key): IPCError('no-client-found') for key in saved}
+        self.states[('local', sid)] = None
+        self.before_connect = lambda _: setattr(self.instances[-1], 'hosted', True)
+        parent = self
+
+        class DelayedSnapshot(threading.Condition):
+            def wait_for(self, predicate, timeout=None):
+                if not predicate() and timeout >= 7.68:
+                    parent.instances[-1].on_event({'method': 'thread-stream-state-changed',
+                        'version': 13, 'sourceClientId': 'owner', 'params': {'hostId': 'local',
+                        'conversationId': sid, 'change': {'type': 'snapshot', 'revision': 1,
+                        'conversationState': {'id': sid, 'cwd': '/project', 'modelProvider': 'original',
+                            'threadRuntimeStatus': {'type': runtime}, 'turns': [], 'requests': requests}}}})
+                return predicate()
+
+        with patch('bridge.app.service.threading', SimpleNamespace(Condition=DelayedSnapshot)):
+            runtime, requests = 'idle', []
+            self.bridge.assert_desktop_idle(timeout=60)
+            self.assertEqual(self.calls.count(('thread-owner-discovery', 'local', sid)), 1)
+            for key in saved:
+                self.assertEqual(self.calls.count(('thread-owner-discovery', 'local', key)), 2)
+            approval = {'id': 1, 'method': 'item/commandExecution/requestApproval', 'params': {}}
+            for runtime, requests, reason in [('active', [], 'running'), ('idle', [approval], 'approval')]:
+                with self.assertRaises(DesktopTaskBusy) as busy:
+                    self.bridge.assert_desktop_idle(timeout=60)
+                self.assertEqual(busy.exception.reason, reason)
+            runtime, requests = 'idle', []
+            with self.assertRaises(TaskStateUnavailable):
+                self.bridge.assert_desktop_idle(timeout=2, identifiers=[sid])
+        self.bridge.activate.assert_not_called()
+        self.bridge.store.history.assert_not_called()
+
+    def test_shared_discovery_queued_behind_a_long_follow_keeps_the_audit_deadline(self):
+        self.before_connect = lambda _: setattr(self.instances[-1], 'hosted', True)
+        start = time.monotonic()
+
+        def delayed(sid, options):
+            self.assertLessEqual(options['deadline'], start + 61)
+            # Only the initial discovery batch is queued behind native history.
+            if self.calls.count(('thread-owner-discovery', 'local', sid)) == 2:
+                self.assertLessEqual(options['timeout'], 11)
+            elif min(options['timeout'], options['deadline'] - time.monotonic()) < 7.68:
+                raise IPCError('desktop read timeout')
+            raise IPCError('no-client-found')
+
+        self.before_request = delayed
+        self.bridge.assert_desktop_idle(timeout=60, identifiers=[f'saved-{i}' for i in range(150)])
+        self.assertEqual(sum(call[0] == 'thread-owner-discovery' for call in self.calls), 300)
+
+    def test_shared_audit_preserves_remote_router_setup_time_before_discovery(self):
+        self.before_connect = lambda _: setattr(self.instances[-1], 'hosted', True)
+        self.bridge.store.lifecycle_threads.return_value = []
+        self.bridge.hosts.lifecycle_hosts.return_value = {'remote:test': {'alias': 'test'}}
+        self.bridge.remote_bridges['remote:test'] = SimpleNamespace(
+            store=SimpleNamespace(lifecycle_threads=Mock(return_value=[{'id': 'unloaded'}])), live={})
+
+        def remote_router(sid, options):
+            # The legacy socket handshake uses the same deadline. It may take
+            # two seconds before the router's ten-second absence check starts.
+            self.assertEqual(options['timeout'], 11)
+            if options['deadline'] - time.monotonic() - 2 < 10:
+                raise IPCError('desktop read timeout')
+            raise IPCError('no-client-found')
+
+        self.before_request = remote_router
+        self.bridge.assert_desktop_idle(timeout=20)
+        self.assertIn(('thread-owner-discovery', 'remote:test', 'unloaded'), self.calls)
+
+    def test_shared_audit_rechecks_unloaded_chats_after_a_slow_follow(self):
+        self.before_connect = lambda _: setattr(self.instances[-1], 'hosted', True)
+        self.bridge.store.lifecycle_threads.return_value = [{'id': 'a'}, {'id': 'b'}]
+        key = ('local', 'a')
+        for new_owner in ('owner', IPCError('read timeout'), IPCError('no-client-found')):
+            with self.subTest(new_owner=new_owner):
+                absent = threading.Event()
+                self.calls.clear()
+                self.owners[key] = IPCError('no-client-found')
+
+                def before(sid, options):
+                    if sid == 'b':
+                        self.assertTrue(absent.wait(2))
+                    elif sid == 'a' and not absent.is_set():
+                        absent.set()
+                        raise IPCError('no-client-found')
+
+                def loaded(sid, follower):
+                    if sid == 'b':
+                        self.owners[key] = new_owner
+
+                self.before_request, self.after_follow = before, loaded
+                if str(new_owner) == 'no-client-found':
+                    self.bridge.assert_desktop_idle(timeout=60)
+                else:
+                    with self.assertRaises(TaskStateUnavailable):
+                        self.bridge.assert_desktop_idle(timeout=60)
+                self.assertEqual(self.calls.count(('thread-owner-discovery', *key)), 2)
+                self.assertNotIn(('follow', *key, 'owner'), self.calls)
+
+    def test_shared_audit_rejects_new_desktop_threads_during_shutdown_check(self):
+        self.before_connect = lambda _: setattr(self.instances[-1], 'hosted', True)
+        self.bridge.store.lifecycle_threads.side_effect = [[{'id': 'a'}], [{'id': 'a'}, {'id': 'b'}]]
+        with self.assertRaises(TaskStateUnavailable):
+            self.bridge.assert_desktop_idle(timeout=60)
+        self.bridge.activate.assert_not_called()
+
+    def test_shared_audit_rechecks_absence_even_if_nothing_was_loaded_initially(self):
+        self.before_connect = lambda _: setattr(self.instances[-1], 'hosted', True)
+        rows = [{'id': 'a'}, {'id': 'b'}]
+        self.owners[('local', 'b')] = IPCError('no-client-found')
+
+        def read_rows():
+            if self.bridge.store.lifecycle_threads.call_count == 2:
+                self.owners[('local', 'a')] = 'new-owner'
+            return rows
+
+        self.bridge.store.lifecycle_threads.side_effect = read_rows
+        self.owners[('local', 'a')] = IPCError('no-client-found')
+        with self.assertRaises(TaskStateUnavailable):
+            self.bridge.assert_desktop_idle(timeout=60)
+        self.assertEqual(self.calls.count(('thread-owner-discovery', 'local', 'a')), 2)
+        self.assertNotIn(('follow', 'local', 'a', 'new-owner'), self.calls)
+
     def test_future_stream_preserves_idle_and_busy_audits(self):
         def future(message):
             message['version'] = 99
