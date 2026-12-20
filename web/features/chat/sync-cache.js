@@ -74,6 +74,15 @@
   const native=()=>window.CodexBridgeNativeOffline;
   const isPhone=()=>!!(native()||typeof BridgeHost!=='undefined'&&BridgeHost.isNativeApp());
   const residentRowLimit=400;
+  const textFirst=keys=>[...keys.filter(key=>!key.startsWith('process-')),...keys.filter(key=>key.startsWith('process-'))];
+  // Keep the pages nearest the recent window in reverse chronological order.
+  // A deeper read must not displace the boundary we need on the next visit.
+  function olderHints(before,keys,previous,recent){
+    const prior=previous||[],anchor=prior.indexOf(before);
+    if(anchor<0&&prior.length&&recent?.before!==before)return prior;
+    const prefix=prior.slice(0,anchor+1);
+    return [...new Set([...prefix,...keys.slice().reverse(),...prior])].slice(0,residentRowLimit);
+  }
   class SessionCache {
     constructor(disk){
       this.disk=disk;this.epoch=0;
@@ -388,7 +397,9 @@
       if(!this.active(scope))return out;
       if(native())await this.legacy(scope,this.scopes.get(scope).legacyScope);
       const state=await this.state(scope),key=pageKey(mode,params);
-      const [rev,removed,initialHot,page]=await this.disk.readRefs(scope,[['local','revision'],['local','removed'],['local','hot'],['page',key]]);
+      const refs=[['local','revision'],['local','removed'],['local','hot'],['page',key]];
+      if(mode==='recent'||mode==='older')refs.push(['local','olderHot']);
+      const [rev,removed,initialHot,page,olderHot]=await this.disk.readRefs(scope,refs);
       let hot=initialHot;
       if(!page&&!native()&&mode==='recent'&&source==='manual'&&this.scopes.get(scope)?.legacyScope&&(!this.hasLegacy||await this.hasLegacy)){
         await this.legacy(scope,this.scopes.get(scope).legacyScope);
@@ -445,10 +456,16 @@
             return out;
           }
         }
-      }else if(mode!=='range')keys.push(...(hot||[]));
+      }
       keys=[...new Set(keys)];
-      // Primary messages and individual steps carry text. Group headers carry only an index.
-      keys=[...keys.filter(key=>!key.startsWith('process-')),...keys.filter(key=>key.startsWith('process-'))].slice(0,100);
+      // Keep the exact page (text first) ahead of hints for a shifted page boundary.
+      keys=textFirst(keys);
+      if(mode==='recent'||mode==='older'){
+        const adjacent=olderHot||[],start=mode==='older'?adjacent.indexOf(params.before)+1:0;
+        const hints=textFirst([...adjacent.slice(start),...(hot||[])]);
+        keys=[...new Set([...keys,...hints])];
+      }
+      keys=keys.slice(0,100);
       const rows=await this.disk.get(scope,'row',keys),versions=new Map();
       out.resident=new Map(rows.filter(Boolean).map(row=>[row.key,row]));
       for(const row of rows){
@@ -608,7 +625,8 @@
       const updated=new Map((wire.rows||wire.items||[]).map(row=>[row.key,row]));
       const keys=wire.index.map(item=>item.key);
       const ops=[],rows=[],turns=new Map(),turnIds=[...new Set(wire.index.map(row=>row.turnId).filter(Boolean))];
-      const [old,[previous],oldTurns]=await Promise.all([this.disk.get(scope,'row',keys),this.disk.get(scope,'local',['hot']),this.disk.get(scope,'turn',turnIds)]);
+      const hints=mode==='older'?[['local','olderHot'],['page',pageKey('recent',{})]]:[['local','hot']];
+      const [old,[previous,recent],oldTurns]=await Promise.all([this.disk.get(scope,'row',keys),this.disk.readRefs(scope,hints),this.disk.get(scope,'turn',turnIds)]);
       const time=new Map(turnIds.map((t,i)=>[t,oldTurns[i]?.questionTime||0]));
       for(const turn of wire.turns||[]){
         if(dateOf(turn.questionTime))time.set(turn.id,dateOf(turn.questionTime));
@@ -654,8 +672,10 @@
       const kept=new Set(rows.map(row=>row.key));
       const liveIndex=wire.index.filter(item=>kept.has(item.key)),manifest=safePage({...wire,index:liveIndex});
       ops.push(record(scope,'page',key,manifest),
-        record(scope,'local','hot',[...new Set([...rows.map(row=>row.key),...(previous||[])])].slice(0,100)),
         record(scope,'catalog','session',{name:this.name,sessionId,legacyScope:this.scopes.get(scope)?.legacyScope}));
+      // Process steps use their own manifests and must not evict chat hints.
+      if(mode==='older')ops.push(record(scope,'local','olderHot',olderHints(params.before,[...kept],previous,recent)));
+      else if(mode!=='process')ops.push(record(scope,'local','hot',[...new Set([...rows.map(row=>row.key),...(previous||[])])].slice(0,100)));
       if(source==='manual'&&bans.size)ops.push(record(scope,'local','removed',[...bans].filter(t=>!turns.has(t))));
       if(gen!==this.generation||!this.active(scope))return discard;
       let saved=true;

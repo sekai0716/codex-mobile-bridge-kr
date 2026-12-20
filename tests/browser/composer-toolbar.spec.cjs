@@ -219,11 +219,7 @@ test('mouse drag persists layout while preserving original controls and drafts',
   expect(result.other).toEqual(result.layout);
   await page.reload();
   await page.waitForFunction(() => document.getElementById('bootstrap-status')?.hidden);
-  expect(await page.evaluate(() => composerToolbar.layout.bottomLeft)).toEqual([
-    'model',
-    'attachments',
-    'quota',
-  ]);
+  expect(await page.evaluate(() => composerToolbar.layout)).toEqual(result.layout);
 });
 test('touch distinguishes long press, cancellation and ordinary scrolling', async ({
   page,

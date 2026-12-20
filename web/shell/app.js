@@ -109,6 +109,8 @@ async function api(path,body,signal,authCurrent,onlineOnly=false,{confirmSend=fa
   const observation=route==='/api/activity'||route.endsWith('/browser')&&['list','frame'].includes(body?.op);
   const finiteRead=observation||body===undefined&&!route.endsWith('/sync');
   const navigation=body===undefined||observation?new AbortController():null,upstream=signal;
+  if(navigation&&departingPage&&!departingPage.defaultPrevented)
+    throw Object.assign(Error(t('请求已取消')),{name:'AbortError',code:'read_cancelled'});
   const confirmation=confirmSend&&!navigation?new AbortController():null;
   const cancelEvents=['beforeunload','pagehide','bridge-channel-changed'];
   signal=navigation?.signal??confirmation?.signal??upstream;
@@ -188,6 +190,21 @@ async function api(path,body,signal,authCurrent,onlineOnly=false,{confirmSend=fa
     if(navigation){upstream?.removeEventListener('abort',cancel);for(const event of cancelEvents)window.removeEventListener(event,cancel);}
   }
 }
+// A timer may start another read after navigation cancelled the active ones.
+// A fetch failure from that departing document must not revoke the next page's cache.
+let departingPage=null;
+globalThis.window?.addEventListener?.('beforeunload',event=>{
+  departingPage=event;
+  // Downloads, HTTP 204 and cancelled navigations leave this document alive
+  // without pageshow. Only pagehide can suspend it indefinitely.
+  setTimeout(()=>{
+    if(departingPage!==event)return;
+    departingPage=null;
+    window.dispatchEvent(new Event('bridge-navigation-resumed'));
+  },500);
+});
+globalThis.window?.addEventListener?.('pagehide',event=>{departingPage=event;});
+globalThis.window?.addEventListener?.('pageshow',()=>{departingPage=null;});
 const workbench=window.BridgeWorkbench=new Workbench({chat:$('chat'),request:api,csrf:()=>csrf,notify:toast,onUnauthorized:authLost,openChat,composer:$('message'),onReference:()=>window.BridgePresentation?.openChat()});
 // Account quota is shared display data; automatic continuation has its own fresh preflight.
 let codexQuotaDialog=null;

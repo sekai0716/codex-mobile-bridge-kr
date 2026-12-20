@@ -703,7 +703,7 @@ for (const [name, file, invoke] of [
   ['composer quotes retain draft and layout', 'composer-quotes', 'runComposerQuoteLayoutChecks'],
 ]) {
   test(name, async ({page}, testInfo) => {
-    await ready(page, file==='agent-model-settings'?'session-menu':'success');
+    await ready(page, ['agent-model-settings','persistent-drafts'].includes(file)?'session-menu':'success');
     await expect(page.locator('#bootstrap-status')).toBeHidden();
     if(file==='history-batches')await page.route('**/__browser/history-batches.browser.js',route=>route.fulfill({contentType:'text/javascript',body:readFileSync(path.join(__dirname,'history-batches.browser.js'),'utf8')}));
     if(file==='activity-groups'){
@@ -1046,16 +1046,21 @@ test('Codex chat header uses the same host title when history is still unnamed',
 });
 
 test('lost send response reconciles once and preserves newer composer edits', async ({page}) => {
-  await ready(page);
+  await ready(page,'session-menu');
+  await page.waitForFunction(()=>!listLoading&&listReadFinished);
   const results = await page.evaluate(async () => {
     await BridgeFeatures.load('chat');
-    const originalFetch = window.fetch, results = [];
+    const originalFetch = window.fetch, originalStart=ChatTimeline.prototype.start, results = [];
     try {
+      ChatTimeline.prototype.start=async function(){};
       draftGateway = 'receipt-fixture-' + crypto.randomUUID();currentHost = 'local';
       for (const edit of [false, true]) {
-        currentId = crypto.randomUUID();codexDraftScope = null;codexDraftTouched = false;$('message').value = '';
-        bindCodexDraft({draftAccountIdentity:'receipt-account'});
-        state = {status:'idle',access:{source:'desktop',canSend:true}};
+        const id=crypto.randomUUID();
+        listRows=[{id,host:'local',cwd:'/synthetic/project',access:{source:'desktop',canReconnect:false}}];
+        await openChat(id);
+        if(currentId!==id||!chatTimeline?.active())throw Error('Receipt fixture did not open the requested timeline');
+        state = {status:'idle',draftAccountIdentity:'receipt-account',access:{source:'desktop',canSend:true}};
+        bindCodexDraft(state);
         let writes = 0, reads = 0, submitted;
         window.fetch = async (url, options) => {
           if (String(url).includes('/api/sessions/' + currentId + '/send?')) {
@@ -1073,7 +1078,7 @@ test('lost send response reconciles once and preserves newer composer edits', as
         results.push({edit,writes,reads,text:$('message').value,draft:composerDrafts.load(codexDraftScope)?.text||'',pending:composerDrafts.pendingSend(codexDraftScope),error:$('send-error').textContent});
       }
       return results;
-    } finally {window.fetch = originalFetch;}
+    } finally {window.fetch = originalFetch;ChatTimeline.prototype.start=originalStart;}
   });
   for (const row of results) {
     expect(row.writes).toBe(1);expect(row.reads).toBe(1);expect(row.pending).toBeNull();

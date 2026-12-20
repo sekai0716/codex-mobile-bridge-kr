@@ -57,7 +57,12 @@ class BrowserBindingTests(unittest.TestCase):
               console.log(JSON.stringify({content,isError:true}));
             });
             """ % (fixture, params['arguments']['code'])
-            output = subprocess.run(['node', '-e', code], capture_output=True, timeout=10, check=True)
+            # Include Node startup in the same finite budget as the actual tool.
+            budget = params['arguments']['timeout_ms'] / 1000
+            self.assertGreater(budget, 0)
+            self.assertLess(budget, timeout)
+            output = subprocess.run(['node', '-'], input=code.encode('utf-8'), capture_output=True,
+                                    timeout=budget, check=True)
             result = json.loads(output.stdout)
             if not result.get('isError'):
                 self.assertEqual((result['created'],result['marked']), (int(create),int(create)))

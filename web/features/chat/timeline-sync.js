@@ -1072,7 +1072,7 @@ class ChatTimelineSync {
     let wasActive=this.active(),networkEpoch,recoverRecent=false;
     const lifecycle=event=>{
       if(event.type==='beforeunload'||event.type==='pagehide')this.pageHidden=true;
-      if(event.type==='pageshow')this.pageHidden=false;
+      if(event.type==='pageshow'||event.type==='bridge-navigation-resumed')this.pageHidden=false;
       let networkChanged=event.type==='bridge-channel-changed';
       if(event.type===nativeState&&window.CodexBridgeNativeOffline){
         const {networkAvailable,networkEpoch:epoch}=event.detail||{};
@@ -1099,7 +1099,7 @@ class ChatTimelineSync {
       wasActive=active;
       this.wake?.();
     };
-    const events=['bridge-chat-foreground',nativeState,'bridge-channel-changed','offline','online','beforeunload','pagehide','pageshow'];
+    const events=['bridge-chat-foreground',nativeState,'bridge-channel-changed','offline','online','beforeunload','pagehide','pageshow','bridge-navigation-resumed'];
     for(const event of events)window.addEventListener(event,lifecycle);
     document.addEventListener('visibilitychange',lifecycle);
     try{

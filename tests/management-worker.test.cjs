@@ -80,13 +80,16 @@ test('a queued command whose wait expires never runs after the accepted command 
   worker.close();child.emit('close',0);
 });
 
-test('queue expiry also wins when the prior completion runs before a delayed timer callback',async()=>{
+test('queue expiry also wins when the prior completion runs before a delayed timer callback',async t=>{
+  let now=0;
+  t.mock.method(performance,'now',()=>now);
+  t.mock.timers.enable({apis:['setTimeout']});
   const {children,worker}=fixture(1000,25);
   const first=worker.call(options,'accounts',{action:'list'});
   const queued=assert.rejects(worker.call(options,'accounts',{action:'delete',id:'never'}),/이전 로컬 작업/);
   await tick();const child=children[0];
-  const end=performance.now()+30;
-  while(performance.now()<end){} // Delay timer delivery while the worker replies.
+  // Advance the deadline clock without dispatching the queue timer.
+  now=30;
   child.reply({accounts:[]});await first;await queued;
   assert.equal(child.writes.length,1);
   worker.close();child.emit('close',0);

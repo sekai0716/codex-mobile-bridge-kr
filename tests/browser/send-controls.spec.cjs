@@ -2285,8 +2285,10 @@ test.describe('touch composer',()=>{
     const quota=page.locator('#quota-button');
     await expect(quota.locator('.quota-window-percent')).toHaveText('주간 100%');
     await expect(quota.locator('.quota-tool-label')).toBeHidden();
-    for(const width of [844,390,320]){
+    for(const [width,spacing] of [[844,0],[390,0],[320,0],[320,1.5]]){
       await page.setViewportSize({width,height:480});
+      // Font metrics vary between Android and WebKit builds.
+      await quota.evaluate((button,gap)=>{button.style.letterSpacing=gap+'px';},spacing);
       const layout=await quota.evaluate(button=>{
         const group=button.closest('.toolbar-tool');
         const toolbar=group.closest('.toolbar-right');
@@ -2298,11 +2300,12 @@ test.describe('touch composer',()=>{
           fitsGroup:badge.right<=group.getBoundingClientRect().right+1,
           fitsToolbar:badge.left>=row.left-1&&badge.right<=row.right+1,
           beforeCollapse:badge.right<=collapse.getBoundingClientRect().left+1,
+          leftScrolls:toolbar.previousElementSibling.scrollWidth>toolbar.previousElementSibling.clientWidth+1,
           scrolls:toolbar.scrollWidth>toolbar.clientWidth+1
         };
       });
-      expect(layout,`weekly limit at ${width}px`).toEqual({
-        touch:true,fitsGroup:true,fitsToolbar:true,beforeCollapse:true,scrolls:false
+      expect(layout,`weekly limit at ${width}px and spacing ${spacing}px`).toEqual({
+        touch:true,fitsGroup:true,fitsToolbar:true,beforeCollapse:true,leftScrolls:false,scrolls:false
       });
       await expect(quota).toHaveCSS('font-size','11px');
     }

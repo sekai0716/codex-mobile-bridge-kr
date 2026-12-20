@@ -649,6 +649,13 @@
   white-space: nowrap;
 }
 @media (pointer: coarse) {
+  /* Preserve 44px targets and the complete usage label on narrow phones. */
+  @container (max-width: 310px) {
+    .custom-composer .toolbar-top,
+    .custom-composer .toolbar-top > .toolbar-group {
+      gap: 0;
+    }
+  }
   .custom-composer .toolbar-tool > [data-composer-tool],
   .custom-composer .toolbar-more,
   .custom-composer .toolbar-restore,

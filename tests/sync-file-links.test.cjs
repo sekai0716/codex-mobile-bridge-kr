@@ -51,6 +51,49 @@ test('a pending cache persistence job does not block the next online validation'
  }finally{release();}
 });
 
+test('opening 104 steps preserves cached replies across a growing recent page and a shifted older cursor',async()=>{
+ const {cache,scope,row}=await fixture();
+ const items=(start,length,prefix='msg-')=>Array.from({length},(_,i)=>({...row,key:prefix+(start+i),order:start+i}));
+ const save=(mode,params,rows)=>cache.write(scope,mode,params,{version:'v',rows,index:rows});
+ const seen=async(mode,params)=>{
+   const known=await cache.known(scope,mode,params);
+   assert.ok(known.getAll('known').length<=100);
+   return new Set(known.getAll('known').map(item=>item.split(':')[0]));
+ };
+ const group={...row,key:'process-last',role:'activity',order:180};
+ await save('recent',{},[...items(176,4),group]);
+ await save('older',{before:'msg-176'},items(76,100));
+ await save('process',{key:group.key},items(0,100,'step-'));
+ await save('process',{key:group.key,after:'step-99'},items(100,4,'step-'));
+ const recent=[...items(160,20),group],hints=await seen('recent',{});
+ assert.deepEqual(recent.filter(item=>!hints.has(item.key)).map(item=>item.key),[]);
+ await save('recent',{},recent);
+ const older=await seen('older',{before:'msg-160'});
+ assert.deepEqual(items(60,100).filter(item=>!older.has(item.key)),items(60,16));
+ assert.equal((await seen('process',{key:group.key})).size,100);
+});
+
+for(const grouped of [false,true]) test('older hints follow a shifted cursor across two pages with groups='+grouped,async()=>{
+ const {cache,scope,row}=await fixture();
+ const items=(first,end)=>Array.from({length:end-first},(_,i)=>({...row,key:'m'+(first+i),order:first+i}));
+ const save=(mode,params,rows)=>{
+   const index=grouped?rows.flatMap(item=>item.order%2?[{...item,key:'process-'+item.key,role:'activity'},item]:[item]):rows;
+   return cache.write(scope,mode,params,{version:'v',before:index[0].key,rows:index,index});
+ };
+ const check=async(mode,params,rows)=>{
+   const query=await cache.known(scope,mode,params);
+   const seen=new Set(query.getAll('known').map(s=>s.split(':')[0]));
+   assert.ok(seen.size<=100);
+   assert.deepEqual(rows.filter(item=>!seen.has(item.key)).map(item=>item.key),[]);
+ };
+ await save('recent',{},items(176,180));
+ await save('older',{before:'m176'},items(76,176));
+ await save('older',{before:'m76'},items(0,76));
+ await check('recent',{},items(160,180));
+ await save('recent',{},items(160,180));
+ await check('older',{before:'m160'},items(60,160));
+});
+
 test('phone paints verified fresh rows before a slow native cache write completes',async()=>{
  const f=await fixture();
  f.window.CodexBridgeNativeOffline={request:async()=>({turns:[]})};

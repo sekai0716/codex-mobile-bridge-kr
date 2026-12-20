@@ -4,6 +4,13 @@ const {spawn}=require('node:child_process');
 const {createInterface}=require('node:readline');
 const path=require('node:path');
 
+// Controls below use Simplified Chinese accessible names unless the test
+// explicitly requests Korean in local storage.
+test.use({locale:'zh-CN'});
+// Completed process groups fetch up to 100 steps at a time. Always cross
+// that boundary so these tests exercise the continuation and its cache.
+const processPageSize=100,processSteps=processPageSize+4;
+
 async function mappedBytes(pages){
   const bytes={};
   for(const mode of ['recent','older','process','body']){
@@ -48,9 +55,13 @@ async function readCommittedSession(page,provider,id,deterministic=false){
   },{provider,id,deterministic});
 }
 
-test('a slow IndexedDB lookup falls back twice before storage resumes and preserves committed bytes',async({page,context},info)=>{
+for(const live of [false,true]) test(
+  'a slow IndexedDB lookup falls back twice before storage resumes and preserves committed bytes ('+(live?'live':'rollout')+')',
+  async({page,context},info)=>{
   const root=path.resolve(__dirname,'../..');
-  const server=spawn(process.platform==='win32'?'python':'python3',['-B','tests/browser/session-transfer-http-fixture.py'],{cwd:root});
+  const args=['-B','tests/browser/session-transfer-http-fixture.py'];
+  if(live)args.push('--live-watch');
+  const server=spawn(process.platform==='win32'?'python':'python3',args,{cwd:root});
   const lines=createInterface({input:server.stdout});
   try{
     const origin=await new Promise((resolve,reject)=>{lines.once('line',resolve);server.once('error',reject);});
@@ -99,7 +110,9 @@ test('a slow IndexedDB lookup falls back twice before storage resumes and preser
     expect(evidence.prewarmKnown).toBeGreaterThan(0);
     expect(evidence.requests).toHaveLength(2);
     for(const request of evidence.requests){
-      expect(request.known).toBe(0);expect(request.rows).toBe(21);expect(request.released).toBe(false);
+      // A raw rollout reads two turns, the live owner supplies ten. Both
+      // include one process group in addition to the question/answer pairs.
+      expect(request.known).toBe(0);expect(request.rows).toBe(live?21:5);expect(request.released).toBe(false);
       expect(request.pendingStages.length).toBeGreaterThan(0);expect(request.pendingStages.every(name=>name==='known')).toBe(true);
     }
     expect(evidence.committedRowsUnchanged).toBe(true);
@@ -109,7 +122,7 @@ test('a slow IndexedDB lookup falls back twice before storage resumes and preser
 
 test('an Android foreground chat recovers a changed process cursor without reloading the page',async({page,context})=>{
   const root=path.resolve(__dirname,'../..');
-  const server=spawn(process.platform==='win32'?'python':'python3',['-B','tests/browser/session-transfer-http-fixture.py'],{cwd:root});
+  const server=spawn(process.platform==='win32'?'python':'python3',['-B','tests/browser/session-transfer-http-fixture.py','--steps',String(processSteps)],{cwd:root});
   const lines=createInterface({input:server.stdout});
   try{
     const origin=await new Promise((resolve,reject)=>{lines.once('line',resolve);server.once('error',reject);server.once('exit',code=>reject(Error('Fixture exited '+code)));});
@@ -119,17 +132,17 @@ test('an Android foreground chat recovers a changed process cursor without reloa
       Object.defineProperty(navigator,'userAgent',{value:navigator.userAgent+' BridgeMobile/0.1-Android'});
       window.CodexBridgeNativeOffline={request:async()=>({recordPages:1,foreground:true,allowTransfer:true,clearRevision:0,turns:[]})};
     });
-    let processReads=0,recentReads=0,failContinuation=true,failDetail=true;
+    let processReads=0,recentReads=0,continuationReads=0,detailReads=0;
     await page.route(url=>url.pathname.endsWith('/sync'),async route=>{
       const query=new URL(route.request().url()).searchParams,mode=query.get('mode');
       if(mode==='recent')recentReads++;
       if(mode==='process'&&++processReads===1)return route.fulfill({status:409,contentType:'application/json',body:JSON.stringify({error:'过程记录已变化，正在更新',code:'sync_cursor_changed'})});
-      if(mode==='process'&&query.has('after')&&failContinuation){
-        failContinuation=false;
+      // Fail the original request and the bounded automatic retry before
+      // testing a manual retry from the exact same visible page.
+      if(mode==='process'&&query.has('after')&&++continuationReads<=2){
         return route.fulfill({status:503,json:{error:'Process continuation unavailable'}});
       }
-      if(mode==='body'&&Number(query.get('offset'))>0&&failDetail){
-        failDetail=false;
+      if(mode==='body'&&Number(query.get('offset'))>0&&++detailReads<=2){
         return route.fulfill({status:503,json:{error:'Detail continuation unavailable'}});
       }
       return route.continue();
@@ -144,9 +157,17 @@ test('an Android foreground chat recovers a changed process cursor without reloa
     const steps=page.locator('#messages .activity:not(.chat-process-collapsed)');
     const failed='로드할 수 없습니다. 다시 시도하려면 클릭하세요.';
     const retry=page.locator('#messages .chat-process-page:visible').filter({hasText:failed});
-    await expect(steps).toHaveCount(20);
+    await expect.poll(()=>continuationReads).toBe(2);
+    await expect(steps).toHaveCount(processPageSize);
+    const keys=()=>steps.evaluateAll(nodes=>nodes.map(node=>node.dataset.key));
+    const prefix=await keys();
     await retry.click();
-    await expect(steps).toHaveCount(24);
+    await expect(steps).toHaveCount(processSteps);
+    const complete=await keys();
+    expect(complete.slice(0,processPageSize)).toEqual(prefix);
+    expect(complete.every(Boolean)).toBe(true);
+    expect(new Set(complete).size).toBe(processSteps);
+    expect(continuationReads).toBe(3);
     await expect(page.locator('#messages .chat-process-page[role=status]:visible')).toHaveCount(0);
     await expect(page.locator('#messages').getByRole('button',{name:/로드할 수 없습니다|이후 작업 기록 불러오기/})).toHaveCount(0);
     expect(recentReads).toBeGreaterThan(baseline);expect(processReads).toBeGreaterThan(1);
@@ -156,9 +177,11 @@ test('an Android foreground chat recovers a changed process cursor without reloa
     await tool.locator('summary').click();
     await expect(tool.locator('.activity-body')).toContainText('Long detail marker');
     await tool.getByRole('button',{name:'더 많은 텍스트 로드'}).click();
+    await expect.poll(()=>detailReads).toBe(2);
     await expect(tool.locator('.activity-body')).toContainText('Long detail marker');
     await tool.getByRole('button',{name:failed}).click();
     await expect(tool.locator('.activity-body')).toContainText('SECOND CHUNK');
+    expect(detailReads).toBe(3);
     expect((await tool.locator('.activity-body').innerText()).match(/Long detail marker/g)).toHaveLength(1);
     expect(await page.evaluate(()=>window.recoveryDocumentMarker)).toBe('same-document');
     // Android can publish repeated foreground=true storage/network facts. They
@@ -259,14 +282,19 @@ test('opening a native chat with an earlier cache cleanup loads without returnin
   }finally{lines.close();server.kill();}
 });
 
-for(const name of ['codex','claude','deepseek','zcode','antigravity','legacy-codex','legacy-claude']){
-  const legacy=name.startsWith('legacy-'),provider=name.replace(/^legacy-/,'');
+for(const name of ['codex','deep-codex','live-codex','claude','deepseek','zcode','antigravity','legacy-codex','legacy-claude']){
+  const legacy=name.startsWith('legacy-'),provider=name.replace(/^(legacy|live|deep)-/,'');
+  const deep=name==='deep-codex',recentTurns=name==='codex'||deep?2:10;
   const title=legacy?'normal '+provider+' history opens when the gateway does not advertise sync':
-    'production HTTP reuses '+provider+' history from committed IndexedDB records with deterministic cache latency';
+    'production HTTP reuses '+name+' history from committed IndexedDB records with deterministic cache latency';
   test(title,async({page,context},info)=>{
     const root=path.resolve(__dirname,'../..');
     const args=['-B','tests/browser/session-transfer-http-fixture.py','--provider',provider];
     if(legacy)args.push('--legacy');
+    else{
+      args.push('--steps',String(processSteps));
+      if(name==='live-codex')args.push('--live-watch');
+    }
     const env={...process.env};
     if(legacy&&env.CMB_LEGACY_GATEWAY_SOURCE)env.CMB_FIXTURE_GATEWAY_SOURCE=env.CMB_LEGACY_GATEWAY_SOURCE;
     const server=spawn(process.platform==='win32'?'python':'python3',args,{cwd:root,env});
@@ -332,9 +360,9 @@ for(const name of ['codex','claude','deepseek','zcode','antigravity','legacy-cod
         await expect(chat.locator('.message.assistant').last()).toContainText('Answer 89');
         return {page:await payload(await response),visibleMs:await page.evaluate(()=>window.transferContentTime)};
       }
-      async function older(){
+      async function older(turns){
         const response=syncResponse(page,'older');await page.locator(codex?'#older':'.ds-history-older').evaluate(button=>button.click());
-        await expect(chat.locator('.message.user').first()).toContainText('Question 30');
+        await expect(chat.locator('.message.user').first()).toContainText('Question '+Math.max(0,90-turns-50));
         return payload(await response);
       }
       async function processPages(){
@@ -344,12 +372,14 @@ for(const name of ['codex','claude','deepseek','zcode','antigravity','legacy-cod
           return url.pathname.endsWith('/sync')&&url.searchParams.get('mode')==='process'&&url.searchParams.has('after');
         });
         await chat.getByRole('button',{name:'已完成',exact:true}).last().click();
-        await expect(loadedSteps).toHaveCount(24);
+        await expect(loadedSteps).toHaveCount(processSteps);
         await expect(chat.getByRole('button',{name:'加载后续过程'})).toHaveCount(0);
         return [await payload(await first),await payload(await next)];
       }
       async function body(){
         const tool=loadedSteps.last();
+        const group=tool.locator('xpath=ancestor::details[@data-activity-group]').last();
+        if(await group.count()&&!await group.evaluate(node=>node.open))await group.locator(':scope > summary').click();
         await tool.locator('summary').click();
         await expect(tool.locator('.activity-body')).toContainText('Long detail marker');
         await tool.getByRole('button',{name:'继续加载正文'}).click();
@@ -378,12 +408,14 @@ for(const name of ['codex','claude','deepseek','zcode','antigravity','legacy-cod
         await expect(row.locator('.message-body > .markdown-body')).toHaveCount(1);
       }
       const cold=await recent();
-      expect(cold.page.rows.filter(row=>['user','assistant'].includes(row.role))).toHaveLength(20);
+      expect(cold.page.rows.filter(row=>['user','assistant'].includes(row.role))).toHaveLength(2*recentTurns);
       await fileActions();
-      const coldOlder=await older();
+      const coldOlder=await older(recentTurns);
       expect(coldOlder.rows.filter(row=>['user','assistant'].includes(row.role))).toHaveLength(100);
+      const oldest=deep?await older(recentTurns+50):null;
+      if(deep)expect(oldest.rows).toHaveLength(76);
       const coldProcesses=await processPages();
-      expect(coldProcesses.map(result=>result.rows.length)).toEqual([20,4]);
+      expect(coldProcesses.map(result=>result.rows.length)).toEqual([processPageSize,4]);
       await body();
       expect(pages.filter(value=>value.mode==='body')).toHaveLength(2);
 
@@ -397,18 +429,25 @@ for(const name of ['codex','claude','deepseek','zcode','antigravity','legacy-cod
       await expect(entry).toBeVisible();
       const saved=await readCommittedSession(page,provider,await entry.getAttribute('data-id'),true);
       expect(saved.recent.some(row=>row.text==='Answer 89')).toBe(true);
-      expect(saved.process).toHaveLength(24);
+      expect(saved.process).toHaveLength(processSteps);
       pages.length=0;
       const watchReply=syncResponse(page,'watch');
       const warm=await recent();
       expect(warm.page.rows).toHaveLength(0);
+      // Reading earlier history builds the full index. The bounded two-turn
+      // rollout now opens at ten turns, moving the older cursor back by eight.
+      expect(warm.page.index.filter(row=>['user','assistant'].includes(row.role))).toHaveLength(20);
+      await fileActions();
+      const warmOlder=await older(10);
+      const previouslySeen=new Set([...cold.page.index,...coldOlder.index,...(oldest?.index||[])].map(row=>row.key));
+      expect(warmOlder.rows.filter(row=>previouslySeen.has(row.key))).toHaveLength(0);
+      expect(warmOlder.rows.map(row=>row.text)).toEqual(Array.from({length:deep?0:10-recentTurns},(_,i)=>
+        ['Question '+(30+i),'Answer '+(30+i)]).flat());
+      await expect(chat.locator('.message.user .message-body')).toHaveText(Array.from({length:60},(_,i)=>'Question '+(30+i)));
       for(const [index,effort] of [[87,''],[88,''],[89,' high']]){
         const row=chat.locator('.message.assistant').filter({has:page.locator('.message-body').getByText('Answer '+index,{exact:true})});
         await expect(row.locator('.who')).toHaveText(new RegExp('历史模型 '+index+effort+'$'));
       }
-      await fileActions();
-      const warmOlder=await older();
-      expect(warmOlder.rows).toHaveLength(0);
       const warmProcesses=await processPages();
       expect(warmProcesses.map(result=>result.rows.length)).toEqual([0,0]);
       await body();
@@ -429,11 +468,8 @@ for(const name of ['codex','claude','deepseek','zcode','antigravity','legacy-cod
         process:{cold:coldProcesses.map(result=>result.rows.length),warm:warmProcesses.map(result=>result.rows.length)},
         bodyRequests:{cold:4,warm:0},
       })});
-      await page.evaluate(async()=>{
-        await Promise.all(BridgeChatSyncCache.pending.values());
-        BridgeChatSyncCache.disk=window.transferPersistedDisk;delete window.transferPersistedDisk;
-      });
       if(codex){
+        // Erase from the same store that received the newly visible earlier turns.
         await page.evaluate(async()=>{
           const [group]=await BridgeChatSyncCache.inventory();
           await BridgeChatSyncCache.erase(new Set([group.id]),null);
@@ -442,6 +478,26 @@ for(const name of ['codex','claude','deepseek','zcode','antigravity','legacy-cod
         await expect(page.locator('#newer')).toBeVisible();
         await page.locator('#newer').click();
         await expect(chat.locator('.message.assistant').last()).toContainText('Answer 89');
+      }
+      await page.evaluate(async()=>{
+        await Promise.all(BridgeChatSyncCache.pending.values());
+        BridgeChatSyncCache.disk=window.transferPersistedDisk;delete window.transferPersistedDisk;
+      });
+      if(codex){
+        const stored=await page.evaluate(async()=>{
+          const cache=BridgeChatSyncCache,[group]=await cache.inventory(),scope=chatTimeline.syncTarget.scope;
+          const counts=async()=>({
+            rows:(await cache.disk.list('row',scope)).length,
+            turns:(await cache.disk.list('turn',scope)).length,
+            recent:(await cache.read(scope,'recent',{}))?.rows.length||0
+          });
+          const before=await counts();
+          await cache.erase(new Set([group.id]),null);
+          return {before,after:await counts()};
+        });
+        expect(stored.before.rows).toBeGreaterThan(processSteps);
+        expect(stored.before.turns).toBe(deep?90:recentTurns+50);
+        expect(stored.after).toEqual({rows:0,turns:0,recent:0});
       }
     }finally{
       lines.close();
@@ -576,6 +632,26 @@ test('the foreground session watches external rollout turns without watching oth
     await expect.poll(()=>page.evaluate(()=>Boolean(chatTimeline.sync?.watch&&!chatTimeline.sync.watch.signal.aborted))).toBe(true);
     await page.evaluate(async()=>{await BridgeChatSyncCache.pending.get(chatTimeline.syncTarget.scope);});
     const epoch=await page.evaluate(()=>BridgeChatSyncCache.epoch);
+    // A 204 fires beforeunload but leaves this document on screen. Inspect
+    // the same DOM directly while the browser reports a pending navigation.
+    const stay=origin+'/stay-on-chat';
+    await page.route(stay,route=>route.fulfill({status:204}));
+    const response=page.waitForResponse(stay);
+    await page.evaluate(url=>{
+      window.cancelledNavigationEvents=[];
+      for(const event of ['beforeunload','pagehide','pageshow'])
+        window.addEventListener(event,()=>window.cancelledNavigationEvents.push(event));
+      location.assign(url);
+    },stay);
+    expect((await response).status()).toBe(204);
+    await expect.poll(()=>page.evaluate(()=>window.cancelledNavigationEvents)).toEqual(['beforeunload']);
+    await append(source.other,event('task_started','stayed'),message('user','Still watching after 204'),
+      message('assistant','Recovered in the same document'),event('task_complete','stayed'));
+    await expect.poll(()=>page.evaluate(()=>document.querySelector('#messages').innerText)).toContain('Recovered in the same document');
+    await expect.poll(()=>page.evaluate(()=>document.querySelector('#status').innerText)).toBe('已连接');
+    await expect.poll(()=>page.evaluate(()=>!!chatTimeline.sync.watch&&!chatTimeline.sync.watch.signal.aborted)).toBe(true);
+    expect(await page.evaluate(()=>window.cancelledNavigationEvents)).toEqual(['beforeunload']);
+    await page.evaluate(async()=>{await BridgeChatSyncCache.pending.get(chatTimeline.syncTarget.scope);});
     await page.goto(origin+'/?phase=watch-reload');
     await page.waitForFunction(()=>!!window.BridgeChatSyncCache?.owner);
     const saved=await readCommittedSession(page,'codex',other);

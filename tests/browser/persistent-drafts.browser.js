@@ -6,7 +6,7 @@ async function runPersistentDraftTests(){
   const gateway='fixture-drafts-'+crypto.randomUUID(),a='11111111-1111-4111-8111-111111111111',b='22222222-2222-4222-8222-222222222222';
   const scope=(session,account='account-a')=>({gateway,provider:'codex',account,host:'local',session});
   const fixtureFetch=async(url,options)=>{
-    if (/\/api\/sessions\/[^/]+\/timeline\?/.test(String(url))) return new Response(JSON.stringify({meta:{cwd:'/synthetic/project',access:{source:'desktop'}},items:[]}),{headers:{'Content-Type':'application/json'}});
+    if (/\/api\/sessions\/[^/]+\/timeline\?/.test(String(url))) return new Response(JSON.stringify({meta:{cwd:'/synthetic/project',access:{source:'desktop',canReconnect:false}},items:[]}),{headers:{'Content-Type':'application/json'}});
     return old.fetch.call(window,url,options);
   };
   try{
@@ -23,8 +23,12 @@ async function runPersistentDraftTests(){
     check($('message').value===''&&composerDrafts.load(scope(a)).text==='draft A','Account switch isolates the prior account draft');
     const reopened=new ComposerDrafts(localStorage);
     check(reopened.load(scope(a)).text==='draft A','A new document can read the stored draft');
-    draftGateway=gateway;currentId=a;codexDraftScope=null;codexDraftTouched=false;$('message').value='';bindCodexDraft({draftAccountIdentity:'account-a'});
-    state={status:'idle',access:{source:'desktop',canSend:true}};
+    // Use an actual foreground timeline. Changing currentId alone is stale state.
+    ChatTimeline.prototype.start=async function(){};listRows=[];draftGateway=gateway;window.fetch=fixtureFetch;
+    await openChat(a);
+    check(currentId===a&&chatTimeline?.active(),'A is open before submission');
+    state={status:'idle',draftAccountIdentity:'account-a',access:{source:'desktop',canSend:true}};
+    bindCodexDraft(state);
     let resolveSend,sentPayload=null;
     window.fetch=async(url,options)=>{if(String(url).includes('/api/sessions/'+a+'/send')){sentPayload=JSON.parse(options.body);return new Promise(resolve=>{resolveSend=resolve;});}return fixtureFetch(url,options);};
     $('message').value='submitted';$('message').dispatchEvent(new Event('input',{bubbles:true}));
@@ -35,7 +39,7 @@ async function runPersistentDraftTests(){
     resolveSend({ok:true,status:200,json:async()=>({status:'accepted'})});await sendingPromise;
     check($('message').value==='edited while sending'&&composerDrafts.load(scope(a)).text==='edited while sending','Delayed acknowledgement preserves the later DOM edit');
     check(composerDrafts.pendingSend(scope(a))===null,'Confirmed send clears its durable pending id');
-    currentId=b;codexDraftScope=null;codexDraftTouched=false;$('message').value='';state={status:'idle',access:{source:'desktop',canSend:true}};
+    await openChat(b);state={status:'idle',access:{source:'desktop',canSend:true}};
     let attempts=[];window.fetch=async(url,options)=>{if(String(url).includes('/api/sessions/'+b+'/send')){attempts.push(JSON.parse(options.body));return {ok:true,status:200,json:async()=>({status:attempts.length===1?'unknown':'accepted'})};}return fixtureFetch(url,options);};
     $('message').value='sent before account scope';$('message').dispatchEvent(new Event('input',{bubbles:true}));
     await $('composer').onsubmit({preventDefault(){}});
@@ -48,14 +52,13 @@ async function runPersistentDraftTests(){
     sessionStorage.setItem('pending:local|'+b,JSON.stringify({...attempts[0],id:'foreign-id',gateway:'different-gateway',target:'local|'+b,account:''}));
     codexDraftScope=null;codexDraftTouched=false;$('message').value='sent before account scope';$('message').dispatchEvent(new Event('input',{bubbles:true}));bindCodexDraft({draftAccountIdentity:'account-b'});
     await $('composer').onsubmit({preventDefault(){}});
-    check(attempts[2]?.id!=='foreign-id','A foreign gateway pending ID is not imported');
+    check(attempts.length===3&&attempts[2].id!=='foreign-id','A foreign gateway pending ID is not imported');
     codexDraftScope=null;codexDraftTouched=false;currentId=b;$('message').value='';
     codexProvisionalDrafts.set('local|'+b,{gateway,account:'account-old',text:'old account draft',sendMode:'send',skills:[]});
     sessionStorage.setItem('draft:local|'+b,'old account draft');sessionStorage.setItem('skills:local|'+b,'["old-skill"]');
     bindCodexDraft({draftAccountIdentity:'account-new'});
     check($('message').value===''&&!codexProvisionalDrafts.has('local|'+b)&&sessionStorage.getItem('draft:local|'+b)===null&&sessionStorage.getItem('skills:local|'+b)===null,'Rejected account draft cannot migrate its legacy fallback');
     const c='33333333-3333-4333-8333-333333333333',d='44444444-4444-4444-8444-444444444444';
-    ChatTimeline.prototype.start=async function(){};listRows=[];draftGateway=gateway;
     await openChat(c);$('message').value='pending C';$('message').dispatchEvent(new Event('input',{bubbles:true}));$('back').onclick();
     check(!$('app').classList.contains('chat-open'),'Codex back button returns to the chat list');
     await openChat(d);$('message').value='pending D';$('message').dispatchEvent(new Event('input',{bubbles:true}));$('back').onclick();
@@ -73,7 +76,7 @@ async function runPersistentDraftTests(){
     acceptProvisional({ok:true,status:200,json:async()=>({status:'accepted'})});await sendingProvisional;
     check(!codexProvisionalDrafts.has('local|'+e),'Accepted send clears the submitted provisional draft after navigation');
     await openChat(e);check($('message').value==='','Reopening the sent chat does not restore its submitted provisional text');
-    draftGateway='';codexDraftScope=null;currentId=b;$('message').value='temporary';$('message').dispatchEvent(new Event('input',{bubbles:true}));
+    draftGateway='';await openChat(b);$('message').value='temporary';$('message').dispatchEvent(new Event('input',{bubbles:true}));
     check(sessionStorage.getItem('draft:local|'+b)==='temporary','Gateway without draft identity keeps temporary composer behavior');
     let sent=null;state={status:'idle',access:{source:'desktop',canSend:true}};
     window.fetch=async(url,options)=>{if(String(url).includes('/api/sessions/'+b+'/send')){sent=JSON.parse(options.body);return {ok:true,status:200,json:async()=>({status:'accepted'})};}return fixtureFetch(url,options);};

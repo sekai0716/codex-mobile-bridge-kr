@@ -24,12 +24,13 @@ test('DSH opens its original session automatically and chat notices dismiss with
  });
  expect(await page.evaluate(()=>dshAuto.listWrites)).toBe(0);expect(await page.evaluate(()=>dshAuto.writes.map(row=>row.url))).toEqual(['/api/desktop-sessions/deepseek/resume']);
  const root=page.locator('#dsh-auto'),notice=root.locator('.notice');await expect(root.locator('.message-body')).toContainText('原有聊天内容');
- await expect(notice).toBeVisible();await notice.getByRole('button',{name:'关闭提示',exact:true}).click();await expect(notice).toBeHidden();
+ const dismiss=notice.getByRole('button',{name:'안내 닫기',exact:true});
+ await expect(notice).toBeVisible();await dismiss.click();await expect(notice).toBeHidden();
  await page.evaluate(async()=>{await dshAuto.view.refresh();clearTimeout(dshAuto.view.timer);});await expect(notice).toBeHidden();
  expect(await page.evaluate(()=>dshAuto.writes.length)).toBe(1);expect(await page.evaluate(()=>dshAuto.view.canMutate())).toBe(true);
  await page.evaluate(()=>{dshAuto.view.detailNotice='原会话连接已变化';dshAuto.view.renderNotice();});await expect(notice).toBeVisible();
  const image=info.outputPath('dsh-notice.png');await page.screenshot({path:image});await info.attach('dsh-notice',{path:image,contentType:'image/png'});
- await notice.getByRole('button',{name:'关闭提示',exact:true}).click();await expect(notice).toBeHidden();
+ await dismiss.click();await expect(notice).toBeHidden();
  await page.evaluate(()=>{dshAuto.view.sid='other';dshAuto.view.renderNotice();});await expect(notice).toBeVisible();
 });
 test('merged controls send queue and steer through the real submit handler and stop without clearing a draft', async ({

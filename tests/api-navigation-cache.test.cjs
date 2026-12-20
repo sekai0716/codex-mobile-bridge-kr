@@ -6,7 +6,7 @@ function fixture(){
  const window=new EventTarget(),state={invalidations:0,calls:0,authLost:0};let resolve,reject;
  const timers=new Map();let nextTimer=0;
  window.BridgeChatSyncCache={requireValidation(){state.invalidations++;}};
- const context=vm.createContext({window,AbortController,Error,TypeError,csrf:'fixture',hostUrl:value=>value,t:value=>value,authLost(){state.authLost++;},
+ const context=vm.createContext({window,AbortController,Error,TypeError,Event,csrf:'fixture',hostUrl:value=>value,t:value=>value,authLost(){state.authLost++;},
   setTimeout(fn,ms){timers.set(++nextTimer,{fn,ms});return nextTimer;},clearTimeout(id){timers.delete(id);},
   fetch:(_url,options)=>{state.calls++;state.signal=options.signal;state.body=options.body;return new Promise((ok,no)=>{resolve=ok;reject=no;});}});
  vm.runInContext(apiSource+'\nwindow.fixtureApi=api;',context);
@@ -162,4 +162,67 @@ test('the read-only activity POST is cancelled during navigation without revokin
  const f=fixture(),pending=f.api('/api/activity',{hosts:{local:['fixture']}});
  f.window.dispatchEvent(new Event('pagehide'));f.fail();await assert.rejects(pending);
  assert.equal(f.state.signal.aborted,true);assert.equal(f.state.invalidations,0);assert.equal(f.state.calls,1);
+});
+
+for(const event of ['beforeunload','pagehide'])test('a timer read after '+event+' cannot revoke the next page preview',async()=>{
+ const f=fixture();
+ f.window.dispatchEvent(new Event(event));
+ for(const [path,body] of [['/api/clients'],['/api/activity',{hosts:{local:['fixture']}}]]){
+   const stale=f.api(path,body);
+   if(f.state.calls)f.fail(new TypeError('Load failed'));
+   await assert.rejects(stale,{code:'read_cancelled'});
+   assert.equal(f.state.invalidations,0);
+   assert.equal(f.state.calls,0);
+ }
+ f.window.dispatchEvent(new Event('pageshow'));
+ const resumed=f.api('/api/clients');
+ assert.equal(f.state.calls,1);
+ f.fail(new TypeError('Load failed'));
+ await assert.rejects(resumed);
+ assert.equal(f.state.invalidations,1);
+});
+
+test('only the current unfinished navigation can restore reads without pageshow',async()=>{
+ const f=fixture();let resumed=0;
+ f.window.addEventListener('bridge-navigation-resumed',()=>resumed++);
+ const start=()=>{
+   f.window.dispatchEvent(new Event('beforeunload'));
+   return [...f.timers.values()].at(-1);
+ };
+ const first=start(),second=start();
+ first.fn();
+ await assert.rejects(f.api('/api/clients'),{code:'read_cancelled'});
+ assert.equal(resumed,0);
+ second.fn();
+ assert.equal(resumed,1);
+ const read=f.api('/api/clients');
+ f.headers({status:200,ok:true,json:async()=>({live:true})});
+ assert.deepEqual(await read,{live:true});
+ const last=start();
+ f.window.dispatchEvent(new Event('pagehide'));
+ last.fn();
+ await assert.rejects(f.api('/api/clients'),{code:'read_cancelled'});
+ assert.equal(resumed,1);
+ assert.equal(f.state.calls,1);
+ assert.equal(f.state.invalidations,0);
+});
+
+for(const event of ['beforeunload','pagehide'])test('activity tick after '+event+' does not invalidate the next page preview',async()=>{
+ const f=fixture(),document=new EventTarget();
+ let tick;
+ const context=vm.createContext({window:f.window,document,activityBusy:false,listRows:[{id:'fixture',host:'local'}],
+  $:()=>({hidden:false}),api:f.api,setInterval:fn=>{tick=fn;}});
+ vm.runInContext(source.slice(source.indexOf('function renderActivity()'),source.indexOf('let loginStatus=')),context);
+ f.window.dispatchEvent(new Event(event));
+ const stale=tick();
+ if(f.state.calls)f.fail(new TypeError('Load failed'));
+ await stale;
+ assert.equal(f.state.invalidations,0);
+ assert.equal(f.state.calls,0);
+ f.window.dispatchEvent(new Event('pageshow'));
+ const resumed=tick();
+ assert.equal(f.state.calls,1);
+ f.fail(new TypeError('Load failed'));
+ await resumed;
+ assert.equal(f.state.invalidations,1);
 });

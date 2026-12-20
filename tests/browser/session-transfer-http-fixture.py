@@ -222,7 +222,7 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--provider', choices=('codex', 'claude', 'deepseek', 'zcode', 'antigravity'), default='codex')
     parser.add_argument('--legacy', action='store_true')
-    parser.add_argument('--steps', type=int, choices=range(1, 33), default=24)
+    parser.add_argument('--steps', type=int, choices=range(1, 105), default=24)
     parser.add_argument('--live-watch', action='store_true')
     args = parser.parse_args()
     serve(args.provider, args.legacy, args.steps, args.live_watch)
