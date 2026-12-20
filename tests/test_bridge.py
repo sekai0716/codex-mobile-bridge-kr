@@ -150,6 +150,18 @@ class IntegrationTests(unittest.TestCase):
     def tearDown(self):
         self.bridge.close()
         self.fixture.close()
+        # A pending offline receipt can still be reading state_5.sqlite when
+        # close() returns. Windows cannot remove the open fixture database.
+        with self.bridge.lock:
+            sessions = list(self.bridge.live.values())
+        deadline = time.monotonic() + 5
+        for session in sessions:
+            with session.condition:
+                while session.connecting or session.history_refreshing:
+                    remaining = deadline - time.monotonic()
+                    self.assertGreater(remaining, 0, f'History reader still active for {session.id}')
+                    # A saved-history refresh can finish without a state notification.
+                    session.condition.wait(min(.01, remaining))
         self.temp.cleanup()
 
     def test_fixture_reconnect_keeps_its_explicit_ipc_endpoint(self):
