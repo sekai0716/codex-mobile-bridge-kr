@@ -528,7 +528,8 @@ class Workbench {
       const name=agent.nickname||agent.path?.split('/').filter(Boolean).pop()||agent.taskName||agent.title;
       if(tab){
         if(name&&name!==tab.name){tab.name=name;changed=true;}
-      }else if(!session.dismissedAgents?.has(id)&&(!directory||previous&&!previous.has(agent.id)&&!agent.archived)){
+      }else if(!session.dismissedAgents?.has(id)&&(!directory||!agent.archived&&
+               (previous?!previous.has(agent.id):directory.createdSinceOpen?.has(agent.id)))){
         session.files.push({id,agent,parentId,name:name||BridgeI18n.t('하위 에이전트'),body:this.node('div','wb-agent-view')});
         changed=true;
       }

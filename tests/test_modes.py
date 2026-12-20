@@ -367,7 +367,7 @@ class ModeTests(unittest.TestCase):
         calls=self.calls()
         self.assertEqual(len(calls), 1)
         activation_call=calls[0]['params']['turnStart']['request']
-        self.assertEqual(activation_call['input'][0]['text'], '타겟이 생성되었습니다. 현재 목표를 즉시 실행하고 반복되는 목표를 만들지 마세요.。')
+        self.assertEqual(activation_call['input'][0]['text'], '목표를 설정했습니다. 이 목표를 바로 실행하고 같은 목표를 다시 만들지 마세요.')
         self.assertEqual(result['activation']['status'], 'accepted')
         view=self.bridge.view(THREAD)
         self.assertEqual(view['goal']['status'], 'active')
@@ -396,6 +396,13 @@ class ModeTests(unittest.TestCase):
         request=self.calls()[-1]['params']['turnStart']['request']
         self.assertEqual(request['input'][0]['text'],GOAL_ACTIVATION_TEXTS['en-US']['create'])
         self.assertEqual(normalize_ui_locale('en'), 'en-US')
+        self.assertEqual(normalize_ui_locale('zh'), 'zh-CN')
+        for action, expected in [('create', '目标已创建。请立即执行当前目标，不要重复创建。'),
+                                 ('resume', '目标已恢复。请继续执行当前目标。')]:
+            goal = {'goalId':'goal1','objective':'Keep tests green','status':'active'}
+            key, text = goal_activation(THREAD, goal, action, 'zh-CN')
+            self.assertEqual(text, expected)
+            self.assertEqual(key, goal_activation(THREAD, goal, action, 'ko-KR')[0])
         self.assertEqual(normalize_ui_locale('unknown'), 'ko-KR')
 
     def test_goal_create_serially_sends_activation_turn(self):
@@ -405,7 +412,7 @@ class ModeTests(unittest.TestCase):
         self.assertEqual(len(calls),1)
         request=calls[0]['params']['turnStart']['request']
         self.assertEqual(request['clientUserMessageId'],result['activation']['id'])
-        self.assertEqual(request['input'][0]['text'],'타겟이 생성되었습니다. 현재 목표를 즉시 실행하고 반복되는 목표를 만들지 마세요.。')
+        self.assertEqual(request['input'][0]['text'],'목표를 설정했습니다. 이 목표를 바로 실행하고 같은 목표를 다시 만들지 마세요.')
 
     def test_bare_native_goal_result_still_sends_activation(self):
         stub=GoalStub(self.bridge);self.bridge.goal=stub
@@ -419,7 +426,7 @@ class ModeTests(unittest.TestCase):
         self.assertEqual(activation['status'],'accepted')
         self.assertEqual(len(calls),1)
         self.assertEqual(calls[0]['params']['turnStart']['request']['input'][0]['text'],
-                         '타겟이 생성되었습니다. 현재 목표를 즉시 실행하고 반복되는 목표를 만들지 마세요.。')
+                         '목표를 설정했습니다. 이 목표를 바로 실행하고 같은 목표를 다시 만들지 마세요.')
 
     def test_goal_activation_failure_is_explicit_and_does_not_silently_send(self):
         from unittest.mock import patch
@@ -434,8 +441,8 @@ class ModeTests(unittest.TestCase):
     def test_goal_resume_sends_resume_activation(self):
         stub=GoalStub(self.bridge);self.bridge.goal=stub
         self.bridge.send(THREAD,'Keep tests green',str(uuid.uuid4()),work_mode='goal')
-        create_text='타겟이 생성되었습니다. 현재 목표를 즉시 실행하고 반복되는 목표를 만들지 마세요.。'
-        resume_text='대상이 복원되었습니다. 현재 목표를 계속 유지하세요.。'
+        create_text='목표를 설정했습니다. 이 목표를 바로 실행하고 같은 목표를 다시 만들지 마세요.'
+        resume_text='목표를 재개했습니다. 이 목표를 계속 진행하세요.'
         self.assertEqual(self.calls()[-1]['params']['turnStart']['request']['input'][0]['text'],create_text)
         self.fixture.requests.clear()
         self.bridge.set_goal_status(THREAD,'paused',str(uuid.uuid4()))

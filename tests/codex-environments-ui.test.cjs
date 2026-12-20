@@ -207,6 +207,39 @@ test('opening new CLI chat from an SSH conversation completes its selected proje
  await ui.$('new-chat').onclick();assert.equal(ui.$('new-chat-project').value,'first-ssh-project');
  assert.deepEqual(ui.calls.map(row=>row.url),['/api/projects','/api/projects?host=ssh']);
 });
+test('queue send releases the current controls after a repaint, never resubmitting or restoring removed rows',async t=>{
+ for(const outcome of ['failed','unknown','removed','switched','accepted'])await t.test(outcome,async()=>{
+  const queued={children:[],replaceChildren(){this.children=[];},append(...nodes){this.children.push(...nodes);}};
+  const row={id:'item',version:'original',text:'message',status:'queued',canSendNow:true};
+  let release,reads=0,edits=0;
+  const writes=[],timeline={sync:{refreshLatest(){reads++;}}};
+  const ctx=vm.createContext({$:()=>queued,el:(tag,cls,text)=>({tag,text,children:[],append(...nodes){this.children.push(...nodes);}}),
+   t:value=>value,composerDrafts:null,codexDraftScope:{account:'owner'},draftGateway:'gateway',currentId:'chat',currentHost:'local',
+   state:{submissions:[row]},currentAccess:()=>({canSend:true}),chatTimeline:timeline,threadLookup:null,openMessageManagement(){edits++;},
+   uuid:()=>'attempt',toast(){},sessionUrl:()=>'/queue-send',
+   api:(...args)=>{writes.push(args);return new Promise((resolve,reject)=>{
+    release=()=>outcome==='failed'?reject(Error('timeout')):resolve({status:outcome==='accepted'?'accepted':'unknown'});
+   });}});
+  vm.runInContext(section('const queuedSends=new Set();','function composerCanSend()'),ctx);
+  const button=label=>queued.children[1].children.find(n=>n.text===label);
+  ctx.renderQueue([row]);
+  const send=button('지금 보내기').onclick();
+  const editingDisabled=button('다시 편집').disabled;
+  ctx.renderQueue([row]);
+  await button('지금 보내기').onclick();await button('다시 편집').onclick();
+  if(outcome==='removed'){ctx.state={submissions:[]};ctx.renderQueue([]);}
+  if(outcome==='switched'){ctx.currentId='another';ctx.state={submissions:[]};ctx.renderQueue([]);}
+  release();await send;
+  if(['failed','unknown'].includes(outcome)){
+   assert.equal(button('지금 보내기').disabled,false);
+   assert.equal(button('다시 편집').disabled,false);
+  }else assert.equal(queued.children.length,0);
+  assert.equal(edits,0);assert.equal(writes.length,1);
+  assert.equal(editingDisabled,true);assert.equal(writes[0][5]?.confirmSend,true);
+  assert.equal(reads,outcome==='switched'?0:1);
+ });
+});
+
 test('creating a new chat unchecks archived filter and renderQueue tolerates missing row text',async()=>{
  const ui=fixture({listSource:'desktop'});
  ui.$('search').value='old-query';ui.$('archived').checked=true;
@@ -218,7 +251,7 @@ test('creating a new chat unchecks archived filter and renderQueue tolerates mis
  const mkNode=(tag,cls='',text='')=>({tagName:tag.toUpperCase(),className:cls,textContent:text,children:[],append(...nodes){this.children.push(...nodes);}});
  const queueCtx=vm.createContext({
   $:(id)=>{assert.equal(id,'queued');return queued;},
-  el:mkNode,t:value=>value,codexDraftScope:null,composerDrafts:null,sessionStorage:null,chatKey:()=> 'local|t',
+  el:mkNode,t:value=>value,draftGateway:null,codexDraftScope:null,composerDrafts:null,sessionStorage:null,chatKey:()=> 'local|t',
   currentId:'t',currentHost:'local',openMessageManagement(){},api:async()=>{},sessionUrl:()=> '',toast(){},
   state:{},window:{BridgeSharedRelay:false,confirm:()=>true},accountsPanel:null,threadLookup:null,chatTimeline:null,ignoreSubmission:async()=>{},
  });

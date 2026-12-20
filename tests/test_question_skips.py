@@ -145,6 +145,40 @@ class AsyncAnswerReceiptTests(unittest.TestCase):
         self.assertFalse(self.skips.contains(self.thread, self.request['id'], self.question))
         self.bridge._call.assert_called_once()
 
+    def test_saved_answer_reconciles_exact_card_and_wakes_watch_only_after_durable_receipt(self):
+        self.bridge.host = 'local'
+        self.bridge.goal_commands = {}
+        self.bridge._goal_activation_ids = Mock(return_value=set())
+        self.bridge._refresh_saved_async = Mock()
+        self.bridge._call.side_effect = IPCError('request-timeout')
+        self.session.state['turns'][0]['items'].append(
+            {'id': 'other', 'type': 'agentMessage', 'questions': [{'title': 'Next?'}]})
+        with self.assertRaises(IPCError):
+            self.answer('Yes')
+        key, entry = next(iter(self.bridge.submissions.items()))
+        identifier = key.split(':', 1)[1]
+        revision = self.session.watch_revision
+        saved = {'id': self.thread, 'persistedUserMessageIds': [identifier], 'turns': []}
+        self.session.history_state = {**saved, 'hostId': 'different-host'}
+        self.bridge._reconcile_submissions(self.session)
+        self.assertEqual(entry['status'], 'unknown')
+        self.session.history_state = saved
+        with patch.object(self.bridge, '_save_ledger', side_effect=OSError('full')), self.assertRaises(OSError):
+            self.bridge._reconcile_submissions(self.session)
+        self.assertEqual(entry['status'], 'unknown')
+        self.assertEqual(len(self.session.pending_requests()), 2)
+        self.assertEqual(self.session.watch_revision, revision)
+        view = self.session.view()
+        self.bridge._submission_meta(self.session, view)
+        self.assertEqual(entry['status'], 'accepted')
+        for requests in (self.session.pending_requests(), self.session.view()['requests'], view['requests']):
+            self.assertEqual([r['id'] for r in requests], ['async:turn:other'])
+        self.assertEqual(self.session.watch_revision, revision + 1)
+        self.bridge._reconcile_submissions(self.session)
+        self.assertEqual(self.session.watch_revision, revision + 1)
+        self.assertEqual(self.answer('Yes'), {'status': 'accepted', 'duplicate': True, 'id': identifier})
+        self.bridge._call.assert_called_once()
+
     def test_ignoring_an_uncertain_answer_does_not_allow_a_second_write(self):
         self.bridge._call.side_effect = IPCError('request-timeout')
         with self.assertRaises(IPCError):

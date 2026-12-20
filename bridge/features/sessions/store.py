@@ -557,6 +557,22 @@ def native_file_changes(items):
     return list(files.values())
 
 
+def _git_diff_path(value):
+    if not value.startswith('"'):
+        return value
+    try:
+        return json.loads(value)
+    except ValueError:
+        # Git core.quotePath는 UTF-8의 각 바이트를 세 자리 8진수로 이스케이프한다.
+        import codecs
+        if not re.fullmatch(r'"(?:[^"\\]|\\(?:[abfnrtv"\\]|[0-3][0-7]{2}))*"', value):
+            return None
+        try:
+            return codecs.escape_decode(value[1:-1].encode('utf-8'))[0].decode('utf-8')
+        except UnicodeError:
+            return None
+
+
 def native_diff_file_changes(diff):
     if not isinstance(diff, str) or not diff.startswith('diff --git '):
         return []
@@ -564,19 +580,16 @@ def native_diff_file_changes(diff):
     for section in re.split(r'(?=^diff --git )', diff, flags=re.MULTILINE):
         if not section:
             continue
-        target = re.search(r'^\+\+\+ (.+)$', section, re.MULTILINE)
-        original = re.search(r'^--- (.+)$', section, re.MULTILINE)
-        path = target.group(1) if target and target.group(1) != '/dev/null' else original.group(1) if original else None
-        if not path:
-            renamed = re.search(r'^rename to (.+)$', section, re.MULTILINE)
-            path = renamed.group(1) if renamed else None
-        if path and path.startswith('"'):
-            try:
-                path = json.loads(path)
-            except ValueError:
-                continue
+        hunk = section.find('\n@@ ')
+        header = section[:hunk] if hunk >= 0 else section
+        target = re.search(r'^\+\+\+ ([^\t\r\n]+)', header, re.MULTILINE)
+        original = re.search(r'^--- ([^\t\r\n]+)', header, re.MULTILINE)
+        source = target if target and target.group(1) != '/dev/null' else original
+        # rename to에는 a/ 또는 b/ 접두사가 없다. 파일명의 공백도 보존한다.
+        match = source or re.search(r'^rename to ([^\r\n]+)', header, re.MULTILINE)
+        path = _git_diff_path(match.group(1)) if match else None
         if path:
-            change = {'path': path[2:] if path.startswith(('a/', 'b/')) else path, 'diff': section}
+            change = {'path': path[2:] if source and path.startswith(('a/', 'b/')) else path, 'diff': section}
             if (original and original.group(1) == '/dev/null') or re.search(r'^new file mode \d+$', section, re.MULTILINE):
                 change['type'] = 'add'
             changes.append(change)
@@ -704,19 +717,19 @@ class SessionStore:
                 bool(database and Path(str(database) + '-shm').exists()), exc)
             raise StoreUnavailable("지금은 Codex 채팅 데이터베이스를 읽을 수 없습니다. 잠시 다시 시도하거나 데스크톱 Codex를 다시 열어보세요.") from exc
 
-    def native_projects_at(self, cwd):
-        """읽기 전용으로 현재 Codex DB의 프로젝트 등록 경로를 확인한다."""
-        canonical = os.path.normcase(os.path.realpath(cwd))
+    def native_project_roots(self):
+        """현재 Codex DB의 로컬 루트와 프로젝트당 전체 루트 수를 읽는다."""
         with self._connect() as conn:
             tables = {row[0] for row in conn.execute(
                 "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('projects', 'project_roots')")}
             if tables != {'projects', 'project_roots'}:
                 return []
-            projects = {}
-            for row in conn.execute('SELECT p.id, p.name, roots.path FROM project_roots AS roots '
+            projects = []
+            for row in conn.execute('SELECT p.id, p.name, roots.path, COUNT(*) OVER (PARTITION BY p.id) AS root_count '
+                                    'FROM project_roots AS roots '
                                     'JOIN projects AS p ON p.id = roots.project_id'):
                 path = row['path']
-                if not isinstance(path, str) or not os.path.isabs(path):
+                if not isinstance(path, str) or not os.path.isabs(path) or '\x00' in path:
                     continue
                 # Windows의 로컬 폴더 확인이 관련 없는 네트워크 경로에 접근하면 안 된다.
                 if os.name == 'nt':
@@ -725,9 +738,15 @@ class SessionStore:
                         path = path[4:]
                     elif windows_path.startswith('//'):
                         continue
-                if os.path.normcase(os.path.realpath(path)) == canonical:
-                    projects[row['id']] = {'id': row['id'], 'name': row['name']}
-            return list(projects.values())
+                projects.append({'id': row['id'], 'name': row['name'], 'cwd': path, 'rootCount': row['root_count']})
+            return projects
+
+    def native_projects_at(self, cwd):
+        """읽기 전용으로 현재 Codex DB의 프로젝트 등록 경로를 확인한다."""
+        canonical = os.path.normcase(os.path.realpath(cwd))
+        projects = {row['id']: {'id': row['id'], 'name': row['name']} for row in self.native_project_roots()
+                    if os.path.normcase(os.path.realpath(row['cwd'])) == canonical}
+        return list(projects.values())
 
     def list(self, query="", limit=100, offset=0, archived=False, source='all', pinned_ids=(), exclude_sources=(),
              transfer=False, project_roots=False, project_scope=False):

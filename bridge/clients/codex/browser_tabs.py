@@ -233,6 +233,7 @@ class BrowserTabs:
             return False
 
     def request(self, bridge, thread_id, body):
+        from bridge.features.sessions.model import ordered_turns
         op = validate(thread_id, body)
         live = bridge.session(thread_id, attach=False, background=True)
         with live.condition:
@@ -241,7 +242,19 @@ class BrowserTabs:
                 raise PermissionError('Select a local Codex desktop chat.')
             if not live.connected or live.runtime != 'desktop' or not bridge.ipc.is_shared_owner(owner):
                 raise IPCError('Codex browser unavailable.')
+            state = getattr(live, 'state', None) or {}
+            turns = ordered_turns(state)
+            active_turn = None
+            if (state.get('id') == thread_id and state.get('hostId', 'local') == 'local' and
+                    (state.get('threadRuntimeStatus') or {}).get('type') == 'active' and
+                    isinstance(turns, list) and turns and isinstance(turns[-1], dict) and
+                    turns[-1].get('status') == 'inProgress'):
+                active_turn = turns[-1].get('turnId')
+            # 같은 작업의 거절은 기억한다. 다음 실제 작업의 목록만 새로 확인한다.
             capture_only = getattr(live, 'browser_capture_owner', None) == owner
+            if op == 'list' and isinstance(active_turn, str) and active_turn and (
+                    active_turn != getattr(live, 'browser_capture_turn', None)):
+                capture_only = False
         with self.lock:
             if thread_id in self.pending:
                 raise IPCError('Codex browser busy.')
@@ -251,9 +264,9 @@ class BrowserTabs:
                 channel.connect(shared_only=True, deadline=time.monotonic()+4)
                 if not channel.is_shared_owner(owner):
                     raise IPCError('Codex browser unavailable.')
-                # 같은 공유 연결에서 작업 정보가 필요한 경우 별도 도구 실행을
-                # 반복하지 않는다. 새 탭 요청은 이전 조회와 관계없이 한 번만 보낸다.
-                if op == 'open' or not capture_only:
+                # 새 탭 요청은 이전 조회와 관계없이 한 번만 보낸다.
+                probe = op == 'open' or not capture_only
+                if probe:
                     response = channel.request('native-browser', {'threadId': thread_id, 'body': body},
                                                target=owner, timeout=25)
                     if response.get('handledByClientId') != owner:
@@ -266,7 +279,9 @@ class BrowserTabs:
                     if (live.owner != owner or not live.connected or live.runtime != 'desktop' or
                             not bridge.ipc.is_shared_owner(owner)):
                         raise IPCError('Codex browser unavailable.')
-                    live.browser_capture_owner = owner if capture_only else None
+                    if probe:
+                        live.browser_capture_owner = owner if capture_only else None
+                        live.browser_capture_turn = active_turn if capture_only else None
                     if not capture_only:
                         return result
                     if op == 'open':

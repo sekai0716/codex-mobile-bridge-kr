@@ -4,6 +4,30 @@ const context=vm.createContext({BridgeI18n:{t:x=>x}});
 vm.runInContext(fs.readFileSync('web/features/workspace/workbench.js','utf8'),context);
 const Workbench=vm.runInContext('Workbench',context);
 function fixture(){const opened=[],wb=Object.create(Workbench.prototype);Object.assign(wb,{sessions:new Map(),canSplit(){return false;},rememberScroll(){},cancelLocate(){},paint(){},node(){return{};},openChat(id,host){opened.push({id,host});}});return{wb,opened};}
+test('a failed initial agent directory does not hide a live creation or reopen older and dismissed tabs',async()=>{
+ const ctx=vm.createContext({window:{},document:{hidden:false},setTimeout:()=>1,clearTimeout(){},BridgeI18n:{t:k=>k}});
+ const Timeline=vm.runInContext(fs.readFileSync('web/features/chat/timeline.js','utf8')+'\nChatTimeline',ctx);
+ const {wb}=fixture();
+ const session=wb.current={chatId:'parent',files:[],dismissedAgents:new Set(['agent:closed'])};
+ wb.paintTabs=()=>{};
+ const child=id=>({id,nickname:id,parentId:'parent'});
+ const row=id=>({role:'activity',kind:'subAgentCreated',agent:child(id),key:id});
+ let next=null;
+ const timeline=Object.assign(Object.create(Timeline.prototype),{onAgent(){},agentNames:new Map(),abort:new AbortController(),
+  meta:{status:'active'},nodes:new Map(),rows:new Map(),onAgentTabs:(agents,page)=>wb.updateAgentTabs('parent',agents,page),
+  read:async()=>{if(!next)throw Error('connection lost');return {agents:next};}});
+ const publish=async ids=>{
+  const rows=ids.map(row);
+  for(const item of rows){timeline.rows.set(item.key,{row:item});timeline.nodes.set(item.key,{node:{}});}
+  await timeline.resolveAgentNames(rows,true);
+ };
+ await publish(['old']);
+ next=['old','new','closed'].map(child);
+ await publish(['old','new','closed']);
+ await publish(['old','new','closed']);
+ assert.deepEqual(session.files.map(tab=>tab.id),['agent:new']);
+});
+
 test('native child shares parent tools and has a closeable view without a child workspace',async()=>{
  const{wb,opened}=fixture();wb.open('parent','local');const parent=wb.current,terminal={id:'terminal',body:{},terminal:{pid:42}};parent.files.push(terminal);
  wb.open('child','local',{rootId:'parent',title:'Child'});

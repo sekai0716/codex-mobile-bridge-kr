@@ -69,7 +69,9 @@ class MessageManagementBinding {
   async change(scope,action,value){
     const target=this.current(scope);
     if(!target.url)throw Error('이 연결은 네이티브 앱의 대기열을 사용합니다. 컴퓨터에서 관리하세요.');
-    const result=await this.request(target.url,{...value,action,expectedAccount:scope.account});
+    const current=()=>{try{return !!this.current(scope);}catch{return false;}};
+    const result=await this.request(target.url,{...value,action,expectedAccount:scope.account},
+      undefined,current,false,{confirmSend:true});
     this.current(scope);this.onChanged?.();return result;
   }
   async ignoreLocal(scope,record){

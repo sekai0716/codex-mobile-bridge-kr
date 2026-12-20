@@ -544,7 +544,7 @@ class ChatTimeline {
     }
     this.syncRows(ordered);
     this.onSubmissionRows?.(ordered);
-    if(!cached)this.resolveAgentNames(page.rows);
+    if(!cached)this.resolveAgentNames(page.rows,false,history);
     if(reset||history||this.sync){this.before=page.before;this.hasMore=page.hasMore;this.windowRevision++;}
     this.refreshActions();this.historyStatus();this.restore(anchor,bottom);
     if(!history&&!bottom&&(changed||page.meta.requests?.length)){this.newer.textContent=page.meta.requests?.length?timelineText('有待确认请求 ↓'):timelineText('有新内容 ↓');this.newer.hidden=false;}
@@ -597,8 +597,21 @@ class ChatTimeline {
     if(agent.activity)return [name,timelineText(agent.activity)].filter(Boolean).join(' · ');
     return name?timelineText('{name} agent created').replace('{name}',()=>name):timelineText('Subagent created');
   }
-  async resolveAgentNames(rows,refresh=false){
+  async resolveAgentNames(rows,refresh=false,history=false){
     const local=!this.meta?.temporary&&this.meta?.access?.canUseSideChat!==false;
+    // 최초 목록 조회가 지연되거나 실패하면 그사이 새로 생성된 에이전트만
+    // 기억한다. 과거 기록과 처음부터 열려 있던 대화는 자동으로 열지 않는다.
+    if(local&&this.onAgentTabs&&!this.agentDirectoryReady&&!this.meta?.loadingHistory){
+      const initial=!this.seenAgentRows;
+      this.seenAgentRows??=new Set();
+      this.newAgentRows??=new Set();
+      for(const row of rows){
+        const id=row.kind==='subAgentCreated'&&row.agent?.id;
+        if(!id||this.seenAgentRows.has(id))continue;
+        this.seenAgentRows.add(id);
+        if(!initial&&!history)this.newAgentRows.add(id);
+      }
+    }
     if(!this.onAgent||this.loadingAgentNames||(!local&&!this.readWorkspaceAgents))return;
     const missing=local?rows.flatMap(row=>row.agent?[row.agent]:row.collab?.targets||[]).filter(agent=>!agent.nickname&&!this.agentNames.has(agent.id)):[];
     if(!missing.length&&!(this.onAgentTabs&&(refresh||!this.agentTimer)))return;
@@ -614,7 +627,9 @@ class ChatTimeline {
       if(this.abort.signal.aborted)return;
       const result=current.value;
       if(Array.isArray(result?.agents)){
-        this.onAgentTabs?.(result.agents,result);
+        this.onAgentTabs?.(result.agents,{...result,createdSinceOpen:this.newAgentRows});
+        this.agentDirectoryReady=true;
+        this.seenAgentRows=null;this.newAgentRows=null;
         for(const agent of result.agents)this.agentNames.set(agent.id,agent.nickname||agent.path?.split('/').pop()||'');
       }
       for(const [key,{row}] of this.rows)if(row.agent){
@@ -940,7 +955,10 @@ class ChatTimeline {
           if(!through){after=snapshot;snapshot=null;}
         }
         await this.pause(through?0:200);
-      }catch(e){if(this.abort.signal.aborted)return;if(!watch.signal.aborted){this.status(timelineText('重新连接中'));await this.pause(3000);}}
+      }catch(e){if(this.abort.signal.aborted)return;if(!watch.signal.aborted){
+        this.syncStrictReviewNotice(false);
+        this.status(timelineText('重新连接中'));await this.pause(3000);
+      }}
       finally{this.legacyWatch=null;}
     }
   }

@@ -14,6 +14,19 @@ function fixture({request,local=storage(),temporary=storage()}={}){
  return {binding,drafts,local,temporary,calls,response,scope:target.scope,get target(){return target;},set target(value){target=value;},get changed(){return changed;}};
 }
 
+test('queue edits use the write confirmation deadline and never replay an uncertain change',async()=>{
+ const f=fixture();
+ const calls=[];
+ f.binding.request=async(...args)=>{calls.push(args);throw Object.assign(Error('timeout'),{code:'send_unconfirmed'});};
+ await assert.rejects(f.binding.change(f.scope,'edit',{id:'original',text:'edited',editId:'edit'}),/timeout/);
+ assert.equal(calls.length,1);
+ assert.equal(calls[0][5]?.confirmSend,true);
+ assert.equal(calls[0][1].editId,'edit');
+ assert.equal(calls[0][3](),true);
+ f.target={...f.target,scope:{...baseScope,account:'next'}};
+ assert.equal(calls[0][3](),false,'an old edit cannot invalidate the next login');
+});
+
 test('background reconciliation is read-only, deduplicated and recovers an accepted v2.1.4 blocker',async()=>{
  let finish;const ui=fixture({request:()=>new Promise(resolve=>finish=resolve)});ui.drafts.begin(ui.scope,body,'legacy/id?');
  ui.drafts.save(ui.scope,{text:'current draft',quotes:[{text:'current quote'}],skills:['new-skill']});

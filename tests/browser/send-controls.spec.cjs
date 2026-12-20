@@ -1354,6 +1354,44 @@ for(const mode of ['range','older'])test('a delayed '+mode+' response keeps the 
   for(const body of await messages.all())await expect(body).toBeVisible();
 });
 
+test('late questions stay above answers and a complete chat retires its obsolete paging button',async({page})=>{
+  await prepare(page,[],true);
+  await page.waitForFunction(()=>sendControlsFixture.watching&&chatTimeline.sync.watch);
+  await page.evaluate(()=>{
+    const sync=chatTimeline.sync,f=sendControlsFixture;
+    const input={key:'piece-input',turnId:'a',role:'user',kind:'userMessage',originalQuestion:true,
+      timestamp:1700000000000,text:'First request'};
+    const question={key:'piece-question',turnId:'a',role:'assistant',kind:'agentMessage',phase:'final_answer',
+      timestamp:1700000010000,text:'Intermediate question'};
+    const answer={...question,key:'piece-answer',timestamp:1700000060000,text:'First reply'};
+    const next={...input,key:'piece-next',turnId:'b',timestamp:1700000100000,text:'Next request'};
+    const frame=(sourceVersion,items,hasMore)=>{
+      const rows=items.map((item,order)=>({...item,order,version:item.key,turnStatus:item.turnId==='a'?'completed':'inProgress'}));
+      return {...f.page(),sourceVersion,rows,index:rows,hasMore,before:hasMore?'expired':null,
+        meta:{...f.meta,historyComplete:true,status:'active'},turns:[
+          {id:'a',status:'completed',processes:[]},{id:'b',status:'inProgress',processes:[]}]};
+    };
+    sync.clearWindow();
+    sync.mergeRecent(frame('current',[input,answer,next],true));
+    const read=sync.read.bind(sync);
+    sync.read=(mode,...args)=>mode==='range'?Promise.resolve({
+      ...frame('history',[input,question,next],false),deleted:[answer.key],range:{complete:true}}):read(mode,...args);
+    f.releaseRange=()=>{sync.keepRange({start:input.key,end:next.key});sync.refreshHistory();};
+    f.completeChat=()=>sync.mergeRecent(frame('complete',[input,question,answer,next],false));
+  });
+  const bodies=page.locator('#messages [data-key^="piece-"] .message-body');
+  await expect(bodies).toHaveText(['First request','First reply','Next request']);
+  await expect(page.locator('#older')).toBeVisible();
+  await page.evaluate(()=>sendControlsFixture.releaseRange());
+  await expect(bodies).toHaveCount(4);
+  const expected=['First request','Intermediate question','First reply','Next request'];
+  expect.soft(await bodies.allTextContents()).toEqual(expected);
+  await page.evaluate(()=>sendControlsFixture.completeChat());
+  await expect(page.locator('#older')).toBeHidden();
+  await expect(bodies).toHaveText(expected);
+  for(const body of await bodies.all())await expect(body).toBeVisible();
+});
+
 for(const mode of ['normal','partial','legacy','steering'])test('every chat paint keeps both turns in native order - '+mode,async({page})=>{
   await prepare(page,[],true);
   await page.waitForFunction(()=>sendControlsFixture.watching&&chatTimeline.sync.watch);

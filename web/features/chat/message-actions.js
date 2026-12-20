@@ -149,7 +149,7 @@ class MessageActions {
     this.pending=true;this.busy(true);this.error.textContent='';this.submit.textContent=actionText('제출 중…');
     this.dialog.querySelectorAll('button,textarea').forEach(n=>n.disabled=true);
     try{
-      const result=await request(url,attempt);
+      const result=await request(url,attempt,undefined,()=>!timeline.abort.signal.aborted,false,{confirmSend:true});
       if(timeline.abort.signal.aborted)return;
       if(result.status==='unknown'){
         this.error.textContent=actionText('결과는 확인되지 않았습니다. 먼저 채팅 기록을 확인하세요. 다시 제출하면 작업이 반복되지 않습니다.');

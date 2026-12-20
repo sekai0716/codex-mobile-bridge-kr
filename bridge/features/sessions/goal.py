@@ -152,8 +152,12 @@ def plan_goal_command(action, objective, current, *, status=None):
 
 GOAL_ACTIVATION_TEXTS = {
     "ko-KR": {
-        "create": "타겟이 생성되었습니다. 현재 목표를 즉시 실행하고 반복되는 목표를 만들지 마세요.。",
-        "resume": "대상이 복원되었습니다. 현재 목표를 계속 유지하세요.。",
+        "create": "목표를 설정했습니다. 이 목표를 바로 실행하고 같은 목표를 다시 만들지 마세요.",
+        "resume": "목표를 재개했습니다. 이 목표를 계속 진행하세요.",
+    },
+    "zh-CN": {
+        "create": "目标已创建。请立即执行当前目标，不要重复创建。",
+        "resume": "目标已恢复。请继续执行当前目标。",
     },
     "en-US": {
         "create": "Goal created. Start working on it now. Do not create it again.",
@@ -168,6 +172,8 @@ def normalize_ui_locale(value):
     normalized = str(value or "").strip().lower()
     if normalized.startswith("en"):
         return "en-US"
+    if normalized.startswith("zh"):
+        return "zh-CN"
     return DEFAULT_UI_LOCALE
 
 

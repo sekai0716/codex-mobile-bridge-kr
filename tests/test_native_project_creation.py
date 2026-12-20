@@ -153,6 +153,54 @@ class NativeSidebarRegistration(unittest.TestCase):
             db.executemany('INSERT INTO project_roots VALUES (?, ?, ?)',
                            [(project_id, index, str(root)) for index, root in enumerate(roots)])
 
+    def test_single_root_sqlite_only_project_is_selectable_and_opens_once_without_registering(self):
+        root = self.root / 'autobot'
+        root.mkdir()
+        project_id = str(uuid.uuid4())
+        self.register_sqlite_project(project_id, root)
+        choices = [p for p in self.bridge.projects(host='local') if p['cwd'] == str(root)]
+        self.assertEqual(len(choices), 1)
+        project, = choices
+        self.assertTrue(project['nativeProject'])
+        self.assertEqual(project['key'], 'local|' + project_id)
+        self.assertEqual(self.bridge.project_host(project['key']), 'local')
+        self.assertEqual(self.bridge.project_trust(project['key']), {'required': False})
+        with patch('bridge.app.service.open_project_in_desktop') as register, \
+                patch('bridge.app.service.create_empty', return_value=self.tid) as create, \
+                patch('bridge.app.service.open_in_desktop'):
+            for _ in range(2):
+                self.bridge.create_chat(project['key'], 'Chat', self.rid)
+            register.assert_not_called()
+            create.assert_called_once()
+            self.assertEqual(create.call_args.kwargs['project']['id'], project_id)
+        self.register_native(str(root))
+        self.assertEqual(len([p for p in self.bridge.projects() if p['cwd'] == str(root)]), 1)
+
+    def test_reassigned_legacy_project_key_never_opens_a_different_database_project(self):
+        original, moved = self.root/'autobot', self.root/'moved'
+        original.mkdir()
+        moved.mkdir()
+        self.register_native(str(original))
+        self.register_sqlite_project('native-ui', moved)
+        self.register_sqlite_project('replacement', original)
+        choices = {p['key']: p['cwd'] for p in self.bridge.projects(host='local')}
+        self.assertEqual(choices['local|native-ui'], str(moved))
+        self.assertEqual(choices['local|replacement'], str(original))
+        with patch('bridge.app.service.create_empty', return_value=self.tid) as create, \
+                patch('bridge.app.service.open_in_desktop'):
+            self.bridge.create_chat('local|native-ui', 'Chat', self.rid)
+            self.assertEqual(create.call_args.kwargs['project']['id'], 'native-ui')
+
+    def test_sqlite_list_does_not_guess_ambiguous_multi_root_or_missing_folders(self):
+        a, b = self.root / 'one', self.root / 'two'
+        a.mkdir()
+        b.mkdir()
+        self.register_sqlite_project('multi', a, b)
+        self.register_sqlite_project('same-one', a)
+        self.register_sqlite_project('same-two', a)
+        self.register_sqlite_project('missing', self.root / 'gone')
+        self.assertEqual([p['key'] for p in self.bridge.projects()], [self.project['key']])
+
     def test_sidebar_and_directory_choices_both_require_the_confirmed_database_project(self):
         self.register_native(str(self.root))
         project_id = str(uuid.uuid4())

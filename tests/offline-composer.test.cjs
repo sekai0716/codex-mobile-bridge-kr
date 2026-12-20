@@ -320,6 +320,45 @@ test('native outage and owner replacement prevent a held readiness proof from se
   assert.equal(api.posts.length,0);
   assert.equal(await a.store.get(route),null);
 });
+test('returning to the verified original account wakes only its waiting outbox without another focus event',async()=>{
+  const a=device(archive()),api=gateway();
+  a.store.bind(auth,api.request);await a.store.observe(route,meta);
+  const id=(await a.store.enqueue(route,body('saved'))).outbox[0].id;
+  await a.store.invalidate('codex','local');
+  api.account='other';await a.store.observe(route,{...meta,account:api.account});
+  a.navigator.onLine=true;a.win.dispatchEvent(new Event('online'));await a.tick(0);
+  assert.equal(api.posts.length,0);
+  await a.store.invalidate('codex','local');
+  api.account=meta.account;
+  await a.store.observe(route,{...meta,canSend:false});
+  assert.equal(a.timers.size,0);
+  await a.store.observe(route,meta);await a.store.observe(route,meta);
+  await a.tick(0);
+  assert.deepEqual(api.posts.map(p=>p.id),[id]);
+  assert.equal((await a.store.get(route)).outbox.length,0);
+  a.win.dispatchEvent(new Event('focus'));await a.tick(0);
+  assert.equal(api.posts.length,1);
+});
+
+test('account restoration verifies a checking head with GET before sending the next pending message',async()=>{
+  const a=device(archive()),api=gateway();
+  a.store.bind(auth,api.request);await a.store.observe(route,meta);
+  const id=(await a.store.enqueue(route,body('A'))).outbox[0].id;
+  await a.store.enqueue(route,body('B'));
+  api.send=()=>{throw Object.assign(Error('timeout'),{code:'send_unconfirmed'});};
+  a.navigator.onLine=true;await a.store.flush();
+  assert.equal((await a.store.get(route)).outbox[0].state,'checking');
+  await a.store.invalidate('codex','local');
+  api.account='other';await a.store.observe(route,{...meta,account:api.account});
+  await a.store.flush();
+  await a.store.invalidate('codex','local');
+  api.account=meta.account;api.receipts.set(id,'accepted');api.send=null;
+  await a.store.observe(route,meta);await a.tick(0);
+  assert.ok(api.reads.includes(id));
+  assert.deepEqual(api.posts.map(p=>p.text),['A','B']);
+  assert.equal((await a.store.get(route)).outbox.length,0);
+});
+
 test('device login, provider binding, live account and send capability all gate an unattempted message', async () => {
   const native = archive(), api = gateway(), a = device(native);
   a.store.bind(auth,api.request); await a.store.observe(route,meta); await a.store.saveDraft(route,text('old draft'));

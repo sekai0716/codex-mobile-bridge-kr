@@ -120,7 +120,7 @@ async function runToolReviewStatusChecks(){
   const companion={key:'tool-b',order:3,turnId:'turn-a',kind:'mcpToolCall',role:'activity',title:'functions.read',text:'{}',status:'completed',success:true,version:'v1'};
   const timeline=new ChatTimeline({url:action=>'/review-fixture/'+action+'?',elements:{viewport,container,older,newer},renderMeta(){},renderText:(node,text)=>node.textContent=text,status(){},request:async(url,body)=>{
     if(body!==undefined){writes++;throw Error('Unexpected write');}if(!url.includes('/detail'))throw Error('Unexpected read');reads++;
-    return {version:current.version,offset:0,next:null,text:current.text+'\n\n{"automaticApprovalReviews":[{"status":"denied","rationale":"Requires explicit authorization"}]}',files:[]};
+    return {key:current.key,version:current.version,offset:0,next:null,text:current.text+'\n\n{"automaticApprovalReviews":[{"status":"denied","rationale":"Requires explicit authorization"}]}',files:[]};
   }});
   const node=()=>timeline.nodes.get('tool-a').node,heading=()=>node().firstElementChild;
   const apply=(strictReviewActive=false)=>{const reset=sequence===0;timeline.apply({epoch:'review-ui',sequence:++sequence,rows:[

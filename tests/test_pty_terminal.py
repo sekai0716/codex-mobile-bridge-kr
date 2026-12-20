@@ -207,8 +207,10 @@ class PtyTests(unittest.TestCase):
         self.send(s, "printf '\\344\\275\\240\\345\\245\\275\\n'\r")
         self.wait_output(s, "\u4f60\u597d")
         s.resize(95, 27)
-        self.send(s, 'stty size\r')
-        self.wait_output(s, '27 95')
+        # 크기를 출력한 직후에도 stty가 전경 프로세스일 수 있다. 셸로 제어가
+        # 돌아온 뒤에만 출력할 수 있는 표식을 기다리고 원래 크기 검사도 유지한다.
+        self.send(s, "stty size; printf 'resize-%s\\n' ready\r")
+        self.assertIn('27 95', self.wait_output(s, 'resize-ready'))
         (self.root/'unique-wsl-file').write_text('fixture')
         result = s.complete('cat unique-wsl-f', len('cat unique-wsl-f'))
         self.assertIn('unique-wsl-file', str(result))

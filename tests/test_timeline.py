@@ -184,6 +184,19 @@ class TimelineTests(unittest.TestCase):
         self.assertEqual([(c['path'],c['added'],c['removed']) for c in changes],
                          [('space name.py',1,1),('deleted.py',0,1),('new name.py',0,0)])
 
+    def test_git_diff_paths_keep_quoted_utf8_literal_backslashes_and_trailing_spaces(self):
+        from bridge.features.sessions.model import native_turn_file_changes
+        paths = [(r'"b/\355\225\234\352\270\200 \354\230\210\354\213\234.txt"', '한글 예시.txt'),
+                 (r'"b/literal\\123\".txt"', 'literal\\123".txt'),
+                 ('b/ 앞과 뒤 ', ' 앞과 뒤 '), ('b/hello world.txt', 'hello world.txt')]
+        diff = ''.join('diff --git a/source b/target\n--- /dev/null\n+++ ' + raw + '\t\n@@ -0,0 +1 @@\n+one\n'
+                       for raw, _ in paths)
+        diff += 'diff --git a/source b/target\n--- "a/\\355\\225\\234.txt"\t\n+++ /dev/null\n@@ -1 +0,0 @@\n-old\n'
+        diff += 'diff --git a/old b/other\nrename from old\nrename to a/new name\n'
+        changes = native_turn_file_changes({'diff': diff})
+        self.assertEqual([(c['path'], c['added'], c['removed']) for c in changes],
+                         [(path, 1, 0) for _, path in paths] + [('한.txt', 0, 1), ('a/new name', 0, 0)])
+
     def test_file_footer_pages_only_the_selected_patch_and_invalidates_stale_content(self):
         class PatchMustNotBeRead(dict):
             def __getitem__(self, key):

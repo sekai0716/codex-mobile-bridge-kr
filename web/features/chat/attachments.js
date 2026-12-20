@@ -94,7 +94,10 @@ function renderChatAttachments(node,items,{url,fileUrl,showToolImages=true,offli
   if(attachments.children.length)node.append(attachments);
 }
 class ChatAttachments {
-  constructor({root,button,input,upload,onChange,onDraftChange,preview,paste,drop,thumbnail,chooseReference,canReference=()=>true,menuChoices=()=>[],canUpload=()=>true,anchor=()=>button}){
+  constructor({root,button,input,upload,onChange,onDraftChange,preview,paste,drop,thumbnail,captureUploadScope,chooseReference,canReference=()=>true,menuChoices=()=>[],canUpload=()=>true,anchor=()=>button}){
+    this.captureUploadScope=captureUploadScope;
+    this.uploadScopes=new WeakMap();
+    this.draftOwners=new WeakMap();
     Object.assign(this,{root,button,input,upload,onChange,onDraftChange,preview,thumbnail,canUpload});this.key=null;this.rows=[];this.drafts=new Map();this.locked=false;
     button.onclick=()=>{
       if(!this.key||this.locked)return;
@@ -145,44 +148,67 @@ class ChatAttachments {
     this.rows.push({id:uuid(),name:info.name,size:info.size,kind:info.kind,status:'ready',reference:{path:info.path,absolutePath:info.absolutePath}});
     this.error='';this.save(this.key,this.rows);this.render();this.onDraftChange?.();return true;
   }
+  bindAccount(key,account){
+    const rows=this.drafts.get(key);
+    if(!rows||this.draftOwners.get(rows)?.account===account)return;
+    // Changing tabs must not restore the previous owner's permission to retry.
+    this.draftOwners.set(rows,{account});
+    for(const row of rows)row.uploadController?.abort();
+  }
   add(files){
     if(!this.key||this.locked||!this.canUpload())return;
     if(this.rows.length+files.length>10){this.error='메시지당 최대 10개의 파일 첨부';this.render();return;}
     if(files.some(f=>!Number.isSafeInteger(f.size)||f.size<=0)){this.error='첨부파일은 1바이트 이상이어야 합니다.';this.render();return;}
     this.error='';const key=this.key,rows=this.rows;
+    const owner=this.draftOwners.get(rows),scope=this.captureUploadScope?.(key);
+    const inScope=()=>this.draftOwners.get(rows)===owner&&(!scope||scope());
     for(const file of files){
       const row={id:uuid(),name:file.name,size:file.size,file,status:'pending'};
+      this.uploadScopes.set(row,inScope);
       rows.push(row);
     }
     this.render();this.onDraftChange?.();this.uploadPending(key,rows);
   }
   async uploadPending(key,rows){
     for(const row of rows.filter(r=>r.status==='pending')){
+      if(this.drafts.get(key)!==rows)return;
       if(row.status!=='pending'||!rows.includes(row))continue;
+      // A later selection can run this loop while the first file is still retrying.
+      const inScope=this.uploadScopes.get(row)||(()=>true);
       row.status='uploading';if(this.key===key)this.render();
+      const controller=typeof AbortController==='function'?new AbortController():null;
+      row.uploadController=controller;
       try{
-        const result=await this.upload(key,row.id,row.file);
+        if(!inScope())throw Error('文件尚未上传，请重新选择后上传。');
+        const result=await this.upload(key,row.id,row.file,controller?.signal,inScope);
         if(this.drafts.get(key)!==rows||!rows.includes(row))continue;
+        if(!inScope())throw Error('文件尚未上传，请重新选择后上传。');
         Object.assign(row,result,{status:'ready'});
         // The file is only needed for retries and thumbnail generation. A surface
         // without a server preview owns its local image URL until the row leaves.
         const file=row.file;
+        this.uploadScopes.delete(row);
         delete row.file;
         if(row.image&&!this.preview&&typeof File!=='undefined'&&file instanceof File&&globalThis.URL?.createObjectURL){
           try{row.objectUrl=URL.createObjectURL(file);}catch{}
         }
         if(row.image&&this.thumbnail){
           // Optional previews cannot hold the upload queue or message composer.
+          const current=()=>inScope()&&this.drafts.get(key)===rows&&rows.includes(row);
           void Promise.resolve().then(()=>{
-            if(this.drafts.get(key)===rows&&rows.includes(row))return this.thumbnail(key,row.id,file);
+            if(current())return this.thumbnail(key,row.id,file,current);
           }).then(thumb=>{
-            if(!thumb||this.drafts.get(key)!==rows||!rows.includes(row))return;
+            if(!thumb||!current())return;
             Object.assign(row,thumb,{thumb:thumb.mime||thumb.image||'image/webp'});
             this.save(key,rows);if(this.key===key)this.render();
           }).catch(()=>{});
         }
       }
-      catch(error){row.status='failed';row.error=error.message;}
+      catch(error){
+        row.status='failed';row.error=error.message;
+        if(!inScope()){row.needsReselect=true;row.error='文件尚未上传，请重新选择后上传。';this.releaseSource(row);}
+      }
+      finally{delete row.uploadController;}
       if(this.drafts.get(key)===rows){this.save(key,rows);if(this.key===key){this.render();this.onDraftChange?.();}}
     }
   }
@@ -191,6 +217,7 @@ class ChatAttachments {
   references(){return this.rows.filter(r=>r.reference).map(r=>({...r.reference}));}
   setLocked(value){this.locked=value;this.render();}
   releaseSource(row){
+    row.uploadController?.abort();
     if(row.objectUrl){URL.revokeObjectURL(row.objectUrl);delete row.objectUrl;}
     delete row.file;
   }

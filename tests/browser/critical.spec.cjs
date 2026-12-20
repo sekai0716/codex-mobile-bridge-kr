@@ -692,6 +692,7 @@ for (const [name, file, invoke] of [
   ['agent manual model and reasoning settings', 'agent-model-settings', 'runAgentModelSettingsChecks'],
   ['chat history, list entry and scroll position', 'desktop-history', 'runDesktopHistoryBrowserChecks'],
   ['shared chat reading state across refreshes', 'chat-reading-state', 'runChatReadingStateChecks'],
+  ['tool review status clears on disconnect and returns on a live update', 'chat-reading-state', 'runToolReviewStatusChecks'],
   ['activity groups preserve command previews, detail loading and reading state', 'chat-reading-state', 'runChatActivityGroupChecks'],
   ['closing activity preserves latest chat updates at the bottom', 'chat-reading-state', 'runActivityLiveFollowChecks'],
   ['discarded chat body keeps the last chunk and retries the same offset', 'chat-reading-state', 'runChatBodyRecoveryChecks'],

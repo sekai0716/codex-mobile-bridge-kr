@@ -56,6 +56,38 @@ class MessageActionTests(unittest.TestCase):
         row = next(r for r in self.session.timeline.rows if r['turnId'] == turn and r['role'] == role)
         return {'id': str(uuid.uuid4()), 'action': action, 'key': self.session.timeline.cursor(row['key']), 'version': row['version'], 'text': 'Edited'}
 
+    def test_edit_hands_pending_start_receipt_to_the_replacement_turn(self):
+        self.session.queue_started_turn = 'last'
+        self.call.return_value = {'turn':{'id':'replacement','status':'inProgress'}}
+        body = self.body()
+        result = self.bridge.message_action(self.source, body)
+        self.assertEqual(result['replacementTurnId'], 'replacement')
+        with self.session.condition:
+            self.assertEqual(self.session.queue_started_turn, 'replacement')
+            self.assertFalse(self.session.queue_idle())
+            self.session.state['turns'][-1] = self.turn('replacement')
+            self.assertTrue(self.session.queue_idle())
+        self.bridge.message_action(self.source, body)
+        self.assertEqual(self.call.call_count, 1)
+        self.assertIsNone(self.session.queue_started_turn)
+
+    def test_edit_does_not_replace_a_turn_before_its_start_is_visible(self):
+        self.session.queue_started_turn = 'pending'
+        with self.assertRaises(ValueError):
+            self.bridge.message_action(self.source, self.body())
+        self.call.assert_not_called()
+
+    def test_flat_and_embedded_turn_ids_protect_the_same_replacement(self):
+        for receipt in ({'turnId':'new','status':'inProgress'}, {'turn':{'turnId':'new','status':'inProgress'}}):
+            with self.subTest(receipt=receipt):
+                self.session.queue_started_turn = None
+                self.call.return_value = receipt
+                result = self.bridge.message_action(self.source, self.body())
+                self.assertEqual(result.get('replacementTurnId'), 'new')
+                with self.session.condition:
+                    self.assertFalse(self.session.queue_idle())
+                    self.assertEqual(self.session.queue_started_turn, 'new')
+
     def test_latest_edit_native_owner_and_durable_deduplication(self):
         body = self.body()
         result = self.bridge.message_action(self.source, body)

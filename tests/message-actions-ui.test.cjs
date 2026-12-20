@@ -29,7 +29,7 @@ function fixture(){
  const context=vm.createContext({window:{},document:{getElementById:id=>nodes.get(id)},BridgeI18n:{t:s=>s},sessionStorage:{getItem:k=>saved.get(k),setItem:(k,v)=>saved.set(k,v),removeItem:k=>saved.delete(k)}});
  vm.runInContext(source('message-actions.js'),context);
  let response={status:'unknown',id:'source',source:{id:'source'},host:'local'};
- const deps={request:async(url,body)=>{requests.push({url,body});return response;},openChat:async(...args)=>opened.push(args),refresh(){},uuid:()=> 'request-id',notify:text=>notices.push(text),busy(){}};
+ const deps={request:async(url,body,signal,current,onlineOnly,options)=>{requests.push({url,body,options});return response;},openChat:async(...args)=>opened.push(args),refresh(){},uuid:()=> 'request-id',notify:text=>notices.push(text),busy(){}};
  context.deps=deps;const control=vm.runInContext('new MessageActions(deps)',context);
  const row={key:'row',version:'v',turnId:'turn'};const line={epoch:'epoch',abort:{signal:{aborted:false}},url:()=>'/source/message-action?host=remote',fullText:async()=> 'original'};
  return {control,nodes,saved,requests,opened,notices,row,line,setResponse:v=>response=v};
@@ -38,6 +38,7 @@ test('cancel sends nothing, unknown result keeps draft and retry uses same opera
  const ui=fixture();await ui.control.open('edit',ui.row,ui.line);assert.equal(ui.requests.length,0);
  ui.control.input.value='edited';ui.control.input.oninput();await ui.control.send();await ui.control.send();
  assert.equal(ui.requests.length,2);assert.equal(ui.requests[0].body.id,ui.requests[1].body.id);assert.equal(ui.control.input.value,'edited');assert.equal(ui.control.dialog.open,true);
+ assert.equal(ui.requests[0].options?.confirmSend,true);
  ui.line.abort.signal.aborted=true;await ui.control.send();assert.equal(ui.requests.length,2);
 });
 test('successful fork opens only returned host/id and unavailable child retains edit draft',async()=>{

@@ -167,6 +167,61 @@ class OfflineQueueAdmissionTests(unittest.TestCase):
                 self.assertNotIn(self.thread + ':' + identifier, self.bridge.submissions)
                 self.bridge._call.assert_not_called()
 
+    def test_worker_does_not_spend_the_next_message_on_an_idle_snapshot_older_than_the_turn_receipt(self):
+        self.session.viewers = 1
+        self.session.state['turns'] = [{'turnId': 'before', 'status': 'completed'}]
+        del self.bridge._call
+        self.bridge.ipc = Mock()
+        self.bridge.ipc.request.side_effect = [
+            {'result': {'turn': {'id': 'first', 'status': 'inProgress'}}},
+            {'result': {'turn': {'id': 'second', 'status': 'inProgress'}}},
+        ]
+        first, key = self.enqueue()
+        second, waiting = self.enqueue()
+        for _ in range(2):
+            self.bridge._maintain_session(self.session)
+        self.assertEqual(self.bridge.ipc.request.call_count, 1)
+        self.assertEqual(self.bridge.submissions[key]['status'], 'accepted')
+        self.assertEqual(self.bridge.submissions[waiting]['status'], 'queued')
+        self.session.state['turns'].append({'turnId': 'first', 'status': 'inProgress'})
+        self.bridge._maintain_session(self.session)
+        self.assertEqual(self.bridge.ipc.request.call_count, 1)
+        self.session.state['turns'][-1]['status'] = 'completed'
+        self.bridge._maintain_session(self.session)
+        self.assertEqual(self.bridge.submissions[waiting]['status'], 'accepted')
+        self.assertEqual([call.args[1]['turnStart']['request']['clientUserMessageId']
+                          for call in self.bridge.ipc.request.call_args_list], [first, second])
+
+    def test_queue_follows_the_current_turn_in_canonical_history(self):
+        turn = {'turnId':'first', 'status':'inProgress', 'items':[]}
+        self.session.state['turnHistory'] = {'kind':'canonical','history':{
+            'entitiesByKey':{'a':turn}, 'islands':[{'entries':[{'value':'a'}]}]}}
+        with self.session.condition:
+            self.assertFalse(self.session.queue_idle())
+            for status in ('completed','failed','interrupted','cancelled','aborted'):
+                self.session.queue_started_turn = 'first'
+                turn['status'] = status
+                self.assertTrue(self.session.queue_idle())
+                self.assertIsNone(self.session.queue_started_turn)
+
+    def test_stale_idle_receipt_protects_ordinary_offline_and_send_now_without_losing_queue(self):
+        self.session.queue_started_turn = 'first'
+        self.assertFalse(self.ready())
+        with self.assertRaises(SubmissionRejected):
+            self.bridge.send(self.thread, 'second', str(uuid.uuid4()))
+        self.assertFalse(self.bridge.submissions)
+        identifier, key = self.enqueue()
+        version = queue_version(identifier, self.bridge.submissions[key])
+        with self.assertRaises(ValueError):
+            self.bridge.send_queued_now(self.thread, identifier, version, self.account)
+        self.assertEqual(self.bridge.submissions[key]['status'], 'queued')
+        self.bridge._call.assert_not_called()
+        self.session.state.update(threadRuntimeStatus={'type':'active'},
+                                  turns=[{'turnId':'first','status':'inProgress'}])
+        self.bridge.send_queued_now(self.thread, identifier, version, self.account)
+        self.assertEqual(self.bridge._call.call_args.args[1], 'thread-follower-steer-turn')
+        self.assertEqual(self.bridge.submissions[key]['status'], 'accepted')
+
     def test_worker_preserves_saved_queue_on_ledger_failure_and_dispatches_once_after_recovery(self):
         _, key = self.enqueue()
         entry = self.bridge.submissions[key].copy()

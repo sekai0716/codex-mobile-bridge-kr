@@ -310,6 +310,44 @@ class BrowserGatewayTests(unittest.TestCase):
         self.addCleanup(stub.stop)
         self.channel.request.return_value = {'handledByClientId': OWNER, 'result': {'tabs': [ROW]}}
 
+    def test_capture_only_probe_is_scoped_to_the_current_live_turn(self):
+        self.channel.request.side_effect = [
+            {'handledByClientId': OWNER, 'result': {'requiresTurn': True}},
+            {'handledByClientId': OWNER, 'result': {'requiresTurn': True}},
+            {'handledByClientId': OWNER, 'result': {'tabs': [ROW]}},
+        ]
+        self.live.state = {'id': CHAT, 'turns': [], 'threadRuntimeStatus': {'type': 'idle'}}
+        for _ in range(2):
+            self.tabs.request(self.bridge, CHAT, {'op': 'list'})
+        self.assertEqual(self.channel.request.call_count, 1)
+        state = self.live.state
+        state['threadRuntimeStatus']['type'] = 'active'
+        state['turns'].append({'turnId': 'first', 'status': 'inProgress', 'items': []})
+        for _ in range(2):
+            self.tabs.request(self.bridge, CHAT, {'op': 'list'})
+        self.assertEqual(self.channel.request.call_count, 2)
+        state['threadRuntimeStatus']['type'] = 'idle'
+        state['turns'][-1]['status'] = 'completed'
+        self.tabs.request(self.bridge, CHAT, {'op': 'list'})
+        self.assertEqual(self.channel.request.call_count, 2)
+        state['threadRuntimeStatus']['type'] = 'active'
+        state['turns'].append({'turnId': 'second', 'status': 'inProgress', 'items': []})
+        self.assertEqual(self.tabs.request(self.bridge, CHAT, {'op': 'list'})['tabs'], [ROW])
+        self.assertEqual(self.channel.request.call_count, 3)
+        self.assertTrue(all(call.args[1]['body']['op'] == 'list' for call in self.channel.request.call_args_list))
+
+    def test_capture_only_can_probe_a_new_turn_in_canonical_history(self):
+        self.channel.request.side_effect = [
+            {'handledByClientId': OWNER, 'result': {'requiresTurn': True}},
+            {'handledByClientId': OWNER, 'result': {'tabs': [ROW]}},
+        ]
+        self.live.state = {'id':CHAT,'threadRuntimeStatus':{'type':'idle'}}
+        self.tabs.request(self.bridge, CHAT, {'op':'list'})
+        turn = {'turnId':'next','status':'inProgress','items':[]}
+        self.live.state.update(threadRuntimeStatus={'type':'active'},turnHistory={
+            'kind':'canonical','history':{'entitiesByKey':{'a':turn},'islands':[{'entries':[{'value':'a'}]}]}})
+        self.assertEqual(self.tabs.request(self.bridge, CHAT, {'op':'list'})['tabs'], [ROW])
+
     def test_capture_list_and_refresh_do_not_repeat_denied_tool_or_replay_open(self):
         self.channel.request.return_value = {'handledByClientId': OWNER, 'result': {'requiresTurn': True}}
         self.live.state = captured_state(captured_item(['1'], '1'))

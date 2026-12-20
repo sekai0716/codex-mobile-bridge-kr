@@ -56,6 +56,92 @@ test('a same-name external link does not hide the uploaded file fallback',()=>{
  vm.runInContext('renderChatAttachments',context)(body,[{type:'file',name:'notes.txt',path:'/uploads/notes.txt'}],{});
  assert.equal(body.children[0].children[0].children.at(-1).textContent,'notes.txt');
 });
+test('removal, reset and a changed login cancel delayed retries without sending files in a different session',async t=>{
+ const shell=fs.readFileSync(path.join(__dirname,'../web/shell/app.js'),'utf8');
+ const source=shell.slice(shell.indexOf('async function uploadAttachment('),shell.indexOf('const attachments=new ChatAttachments'));
+ for(const reason of ['reset','removed','login','chat'])await t.test(reason,async()=>{
+  const calls=[],timers=[];
+  const ctx=vm.createContext({window:{},csrf:'initial',draftGateway:'original',codexAccountRevision:0,codexDraftScope:null,sessionUrl:()=>'/upload',t:key=>key,
+   setTimeout:fn=>timers.push(fn),fetch:async(_path,options)=>{
+    calls.push([options.body.name,options.headers['X-CSRF-Token']]);
+    if(calls.length===1)throw TypeError('network');
+    return {ok:true,json:async()=>({})};
+   }});
+  const upload=vm.runInContext(source+'\nuploadAttachmentWithRetry',ctx);
+  const ui=fixture({AbortController});ui.setUpload(upload);
+  ui.panel.captureUploadScope=ctx.captureUploadScope;
+  ui.panel.add(['reset','login'].includes(reason)?[file('first'),file('second')]:[file('first')]);
+  await tick();
+  assert.equal(timers.length,1);
+  if(reason==='reset')ui.panel.reset();
+  if(reason==='removed')ui.panel.clear('local|one',ui.panel.ids());
+  if(reason==='login'){ctx.csrf='other';ctx.draftGateway='changed';}
+  if(reason==='chat')ui.panel.open('local|another');
+  timers.shift()();await tick();
+  assert.equal(ui.calls.length,1);
+  assert.deepEqual(calls,Array(reason==='chat'?2:1).fill(['first','initial']));
+  if(reason==='login')assert.deepEqual([...ui.panel.rows].map(row=>row.status),['failed','failed']);
+ });
+});
+
+test('adding another file after an identity change never adopts pending rows from an earlier batch',async t=>{
+ const shell=fs.readFileSync(path.join(__dirname,'../web/shell/app.js'),'utf8');
+ const source=shell.slice(shell.indexOf('async function uploadAttachment('),shell.indexOf('const attachments=new ChatAttachments'));
+ for(const reason of ['account','draftAccount','login','rebindThenNavigate','same'])await t.test(reason,async()=>{
+  const calls=[],timers=[];
+  const ctx=vm.createContext({window:{},csrf:'initial',draftGateway:'original',codexAccountRevision:0,
+   codexDraftScope:{account:'original'},chatKey:()=>'local|one',sessionUrl:()=>'/upload',t:key=>key,
+   setTimeout:fn=>timers.push(fn),fetch:async(_path,options)=>{
+    calls.push(options.body.name);
+    if(calls.length===1)throw TypeError('network');
+    return {ok:true,json:async()=>({})};
+   }});
+  const ui=fixture({AbortController});
+  ui.setUpload(vm.runInContext(source+'\nuploadAttachmentWithRetry',ctx));
+  ui.panel.captureUploadScope=ctx.captureUploadScope;
+  const bind=shell.slice(shell.indexOf('function bindCodexDraft(view){'),shell.indexOf('  if(!account&&codexDraftScope)'));
+  ctx.attachments=ui.panel;ctx.currentId='one';
+  const bindAccount=vm.runInContext(bind+'}\nbindCodexDraft',ctx);
+  bindAccount({draftAccountIdentity:'original'});
+  ui.panel.add([file('first'),file('second')]);await tick();
+  if(reason==='account')ctx.codexAccountRevision++;
+  if(reason==='draftAccount')ctx.codexDraftScope={account:'different'};
+  if(reason==='rebindThenNavigate'){
+   bindAccount({draftAccountIdentity:'different'});
+   ctx.codexDraftScope={account:'different'};
+   ctx.chatKey=()=>'local|two';ui.panel.open('local|two');
+  }
+  if(reason==='login'){ctx.csrf='other';ctx.draftGateway='changed';}
+  ui.panel.add([file('third')]);await tick();timers.shift()();await tick();
+  if(reason==='same')assert.deepEqual([...calls].sort(),['first','first','second','third']);
+  else{
+   assert.deepEqual(calls,['first','third']);
+   assert.ok(ui.panel.drafts.get('local|one').slice(0,2).every(row=>row.needsReselect&&!row.file));
+  }
+ });
+});
+
+test('thumbnail encoding cannot release a removed image or cross into a new login',async t=>{
+ const shell=fs.readFileSync(path.join(__dirname,'../web/shell/app.js'),'utf8');
+ const source=shell.slice(shell.indexOf('thumbnail:async(key,id,file'),shell.indexOf('},upload:uploadAttachmentWithRetry'))+'}';
+ for(const reason of ['reset','login','chat'])await t.test(reason,async()=>{
+  const calls=[],ui=fixture({AbortController});let finish;
+  const ctx=vm.createContext({csrf:'initial',draftGateway:'original',attachments:ui.panel,sessionUrl:()=>'/upload',
+   fetch:async(_,options)=>{calls.push(options.headers['X-CSRF-Token']);return {ok:true,json:async()=>({})};}});
+  ui.panel.thumbnail=vm.runInContext('({'+source+'}).thumbnail',ctx);
+  ctx.codexAccountRevision=0;ctx.codexDraftScope=null;
+  ui.panel.captureUploadScope=vm.runInContext(shell.slice(shell.indexOf('function captureUploadScope'),shell.indexOf('async function uploadAttachmentWithRetry'))+'captureUploadScope',ctx);
+  ui.panel.thumbnailBlob=()=>new Promise(resolve=>{finish=resolve;});
+  ui.setUpload(async()=>({image:'image/png'}));
+  ui.panel.add([file('image.png')]);await tick();
+  if(reason==='reset')ui.panel.reset();
+  if(reason==='login'){ctx.csrf='other';ctx.draftGateway='changed';}
+  if(reason==='chat')ui.panel.open('local|another');
+  finish({mime:'image/png',width:1,height:1,data:'PNG'});await tick();
+  assert.deepEqual(calls,reason==='chat'?['initial']:[]);
+ });
+});
+
 test('multi-select uploads independently and switching chats preserves host-scoped drafts',async()=>{
  const ui=fixture();ui.panel.add([file('a.txt'),file('photo.png')]);await tick();
  assert.equal(ui.calls.length,2);assert.equal(ui.panel.ready(),true);assert.equal(ui.panel.ids().length,2);

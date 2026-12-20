@@ -324,6 +324,18 @@ class UploadActivityTests(unittest.TestCase):
         with self.assertRaises(KeyError):
             self.bridge.artifact(THREAD, files[str(image)]['id'])
 
+    def test_runtime_image_paths_are_literal_and_file_uris_decode_once(self):
+        from bridge.features.sessions.model import normalize_item
+        from bridge.features.workspace.files import referenced_model_images, path_identity
+        for name in ('도면#1.png', '사본?1.png', '도면%201.png', '한글 예시.png'):
+            path = self.root / name
+            for item in ({'type': 'imageView', 'path': str(path)}, {'type': 'ImageView', 'path': path.as_uri()},
+                         {'type': 'imageGeneration', 'status': 'completed', 'savedPath': str(path)}):
+                with self.subTest(item=item):
+                    state = {'turns': [{'items': [item]}]}
+                    self.assertEqual(normalize_item(item)['attachments'][0]['path'], str(path))
+                    self.assertEqual(referenced_model_images(state, image_views_only=True), {path_identity(path)})
+
     def test_first_conversation_process_image_detail_keeps_private_path_hidden(self):
         image = self.root/'lazy-preview.png'
         image.write_bytes(PNG)

@@ -202,6 +202,12 @@
       const titleIsDefault=typeof meta.titleIsDefault==='boolean'?meta.titleIsDefault:
         (record.title===title?record.titleIsDefault:undefined);
       return {...record, gateway, account, canSend:meta.canSend === true, title, titleIsDefault};
+    }).then(record => {
+      // 계정 전환 중에는 보관된 대기열이 검색되지 않는다. 원래 계정과 전송 권한이
+      // 돌아오면 기존 전송 경로에서 접수 여부와 소유자를 다시 확인한다.
+      if (record?.canSend && ['checking','pending'].includes(record.outbox?.[0]?.state) &&
+          (!current?.canSend || current.account !== account || current.gateway !== gateway)) wake();
+      return record;
     });
   }
   function mutateRoute(route, fn, expected) {

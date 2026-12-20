@@ -202,12 +202,12 @@ def reference_path(value, allow_relative=False):
         if parsed.scheme == 'file':
             if parsed.netloc not in ('', 'localhost') or not parsed.path:
                 return None
-            file_path = unquote(parsed.path)
+            file_path = url2pathname(parsed.path)
             # On Windows, file:///D:/... has a POSIX-style leading slash.
             # Strip it before translating so the result has the D: drive.
             if re.fullmatch(r'/[A-Za-z]:[\\/].+', file_path):
                 file_path = file_path[1:]
-            return Path(url2pathname(file_path))
+            return Path(file_path)
         drive, tail = ntpath.splitdrive(value)
         if drive:
             # On Windows, keep the actual drive path. On POSIX, preserve a
@@ -245,7 +245,11 @@ def _model_image_references(state):
             return
         # Remove an editor line suffix without changing the reference shown by
         # Markdown; only the actual filesystem lookup uses the trimmed path.
-        path = reference_path(re.sub(r':\d+$', '', value))
+        if runtime_view:
+            # 런타임이 보고한 로컬 파일명의 #, ? 및 %는 URL 구분 문자가 아니다.
+            path = Path(value) if value.startswith('/') and not value.startswith('//') else reference_path(value)
+        else:
+            path = reference_path(re.sub(r':\d+$', '', value))
         if not path or not (path.is_absolute() or bool(ntpath.splitdrive(str(path))[0])):
             return
         key = path_identity(path)

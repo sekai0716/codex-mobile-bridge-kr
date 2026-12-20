@@ -6,7 +6,7 @@ import math
 import re
 import time
 from pathlib import Path
-from urllib.parse import unquote, urlsplit
+from urllib.parse import urlsplit
 from urllib.request import url2pathname
 import ntpath
 from bridge.clients.codex.ipc_json import StoredString, join_text, json_body
@@ -363,11 +363,11 @@ def normalize_item(item, *, image_cache=None, include_body=True, parent_id=None,
         try:
             parsed = urlsplit(raw)
             if parsed.scheme == "file" and parsed.netloc in ("", "localhost"):
-                file_path = unquote(parsed.path)
+                file_path = url2pathname(parsed.path)
                 # file:///D:/... has a leading slash on Windows too.
                 if re.fullmatch(r"/[A-Za-z]:[\\/].+", file_path):
                     file_path = file_path[1:]
-                path = url2pathname(file_path)
+                path = file_path
         except ValueError:
             path = raw
         row.update(role="activity", title="사진 미리보기", text="", phase="commentary")

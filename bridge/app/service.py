@@ -114,10 +114,29 @@ def _same_rollout_history(previous, current):
             and previous[:2] == current[:2] and previous[2] < current[2])
 
 
+def _remember_started_turn(session, receipt):
+    """새 작업과 마지막 메시지 편집 모두 시작 응답이 상태 갱신보다 빠를 수 있다."""
+    if not isinstance(receipt, dict):
+        return None
+    turn = receipt.get('turn')
+    if isinstance(turn, dict):
+        started, status = delivery_turn_id(turn), turn.get('status')
+    else:
+        # 최상위 id는 작업이 아니라 요청 자체의 ID일 수 있다.
+        started, status = receipt.get('turnId'), receipt.get('status')
+    if not isinstance(started, str) or not started:
+        return None
+    if status == 'inProgress':
+        with session.condition:
+            session.queue_started_turn = started
+    return started
+
+
 class LiveSession:
     def __init__(self, thread_id, *, image_cache=None, question_skips=None):
         self.id = thread_id
         self.question_skips = question_skips
+        self.queue_started_turn = None
         self.owner = None
         self.origin = "desktop"
         self.origin_verified = False
@@ -218,6 +237,22 @@ class LiveSession:
         self.timeline_source = None
         self.recent_source = None
         self.condition.notify_all()
+
+    def queue_idle(self):
+        """호출자는 condition을 보유한다. 직전 시작 응답보다 오래된 idle은 무시한다."""
+        state = self.state or {}
+        if not self.connected or (state.get('threadRuntimeStatus') or {}).get('type') != 'idle':
+            return False
+        turns = ordered_turns(state)
+        if turns and turns[-1].get('status') == 'inProgress':
+            return False
+        if self.queue_started_turn:
+            for turn in reversed(turns):
+                if delivery_turn_id(turn) == self.queue_started_turn:
+                    if turn.get('status') in ('completed', 'failed', 'interrupted', 'cancelled', 'aborted'):
+                        self.queue_started_turn = None
+                    break
+        return not self.queue_started_turn
 
     def watch_state(self):
         with self.condition:
@@ -1033,6 +1068,37 @@ class Bridge:
         target.chmod(0o600)
         target.replace(self.creations_path)
 
+    def _desktop_projects(self, *, include_local=True):
+        projects = self.hosts.projects()
+        if not include_local or self.host != 'local' or not isinstance(self.store, SessionStore):
+            return projects
+        try:
+            roots = self.store.native_project_roots()
+        except StoreUnavailable:
+            # 이전 형식의 목록은 계속 표시한다. 생성 직전 등록 확인은 따로 수행한다.
+            return projects
+        # 동일한 ID가 옮겨진 경우 예전 경로의 새 소유자로 채팅을 만들지 않는다.
+        registered = {'local|' + row['id'] for row in roots if isinstance(row['id'], str) and row['id']}
+        projects = [row for row in projects if row['key'] not in registered]
+        by_path = {}
+        for row in roots:
+            try:
+                identity = project_directory(row['cwd'])
+            except (OSError, ValueError):
+                continue
+            path = os.path.normcase(identity['cwd'])
+            # 여러 프로젝트가 공유하거나 루트가 여러 개인 경우 대표 폴더를 추정하지 않는다.
+            if path in by_path or row['rootCount'] != 1:
+                by_path[path] = None
+                continue
+            project_id = row['id']
+            if not isinstance(project_id, str) or not project_id or project_id == 'independent' or '|' in project_id:
+                continue
+            by_path[path] = {'key': 'local|' + project_id, 'host': 'local', 'hostLabel': '이 컴퓨터',
+                             'name': row['name'] or project_path_name(identity['cwd']), 'cwd': identity['cwd'],
+                             'directoryIdentity': identity, 'nativeProjectId': project_id}
+        return [*projects, *(row for row in by_path.values() if row)]
+
     def project_host(self, key):
         if not isinstance(key, str):
             raise ValueError('컴퓨터를 선택해주세요 App 다음에 저장된 프로젝트')
@@ -1041,7 +1107,8 @@ class Bridge:
         hosts = {self.host} if self.host.startswith('codex:') else {'local', *self.hosts.hosts()}
         project = self.directory_projects.get(key)
         if project is None:
-            project = next((row for row in self.hosts.projects() if row['key'] == key), None)
+            project = next((row for row in self._desktop_projects(include_local=key.startswith('local|'))
+                            if row['key'] == key), None)
         if project and project['host'] in hosts:
             return project['host']
         if key.startswith('cli|'):
@@ -1061,7 +1128,7 @@ class Bridge:
             cwd = os.path.normcase(os.path.realpath(cwd)) if project['host'] == 'local' else cwd.rstrip('/')
             return project['host'], cwd, project.get('type', 'desktop')
         known = {identity(project): project for project in projects}
-        for project in self.hosts.projects():
+        for project in self._desktop_projects(include_local='local' in hosts):
             if project['host'] not in hosts:
                 continue
             key = identity(project)
@@ -1141,7 +1208,7 @@ class Bridge:
             raise ValueError('디렉터리 신뢰 요청이 잘못되었습니다.')
         project = self.directory_projects.get(key)
         if not project:
-            if not confirmed and any(row['key'] == key for row in self.hosts.projects()):
+            if not confirmed and any(row['key'] == key for row in self._desktop_projects(include_local=key.startswith('local|'))):
                 return {'required': False}
             raise ValueError('프로젝트 디렉터리를 다시 선택하세요.')
         if project.get('type') != 'desktop':
@@ -1224,7 +1291,8 @@ class Bridge:
             if native is None:
                 raise CreationError("데스크톱 앱에서 프로젝트 폴더를 확인한 후 이 요청을 다시 시도하세요. 채팅이 생성되지 않았습니다. 등록은 반복되지 않습니다.")
         native_id = native.get('id')
-        if entry.get('nativeProjectId') and entry['nativeProjectId'] != native_id:
+        if any(expected and expected != native_id for expected in
+               (entry.get('nativeProjectId'), project.get('nativeProjectId'))):
             raise CreationUnavailable('프로젝트 등록이 변경되었습니다. 데스크톱 앱에서 프로젝트를 확인한 뒤 다시 선택하세요.')
         if native_id:
             entry['nativeProjectId'] = native_id
@@ -1578,8 +1646,8 @@ class Bridge:
                     if action == 'edit':
                         if timeline.meta['latestUserTurnId'] != row['turnId']:
                             raise ValueError('只有最近一条消息可原地编辑，请使用编辑并新建分支')
-                        if session.state.get('threadRuntimeStatus', {}).get('type') == 'active':
-                            raise ValueError("편집하거나 분기하기 전에 현재 회전을 중지하세요.")
+                        if not session.queue_idle():
+                            raise ValueError("현재 작업이 끝나면 메시지를 편집할 수 있습니다.")
                     snapshot = copy.deepcopy(session.state)
                     entry = {**identity, 'turnId': row['turnId'], 'sourceTitle': snapshot.get('title') or '이름없는 채팅',
                              'status': 'unknown', 'at': time.time()}
@@ -1634,11 +1702,9 @@ class Bridge:
                 if 'serviceTier' in tier:
                     params['serviceTier'] = tier['serviceTier']
                 receipt = self._call(target, 'thread-follower-edit-last-user-turn', params, timeout=90)
-                if action == 'edit' and isinstance(receipt, dict):
-                    turn = receipt.get('turn')
-                    replacement = turn.get('id') if isinstance(turn, dict) else receipt.get('turnId')
-                    if isinstance(replacement, str) and replacement:
-                        entry['replacementTurnId'] = replacement
+                replacement = _remember_started_turn(target, receipt)
+                if action == 'edit' and replacement:
+                    entry['replacementTurnId'] = replacement
                 entry['status'] = 'accepted'
                 self._save_actions()
                 return self._action_result(entry)
@@ -4736,7 +4802,7 @@ class Bridge:
                       if k.startswith(session.id + ":") and v["status"] == "queued"
                       and (not v.get('queueInputError') or v.get('cliRelease'))]
         with session.condition:
-            idle = session.connected and (session.state or {}).get('threadRuntimeStatus', {}).get('type') == 'idle'
+            idle = session.queue_idle()
         has_queued = bool(queued)
         if queued and idle:
             for paused_key, paused in queued:
@@ -4999,23 +5065,31 @@ class Bridge:
         if not identifiers:
             return
         with self.submit_lock:
-            changed = [self.submissions[session.id + ':' + identifier] for identifier in identifiers
-                       if self.submissions.get(session.id + ':' + identifier, {}).get('status') == 'unknown']
+            keys = (session.id + ':' + identifier for identifier in identifiers)
+            changed = {key: self.submissions[key] for key in keys
+                       if self.submissions.get(key, {}).get('status') == 'unknown'}
             if not changed:
                 return
-            for entry in changed:
+            for entry in changed.values():
                 entry['status'] = 'accepted'
             try:
                 self._save_ledger()
             except Exception:
-                for entry in changed:
+                for entry in changed.values():
                     entry['status'] = 'unknown'
                 raise
+            # 직접 응답과 동일하게 저장이 끝난 모든 답장을 질문별로 반영한다.
+            answered = False
+            for key, entry in changed.items():
+                answered |= self._remember_accepted_answer(key, entry)
         with session.condition:
-            session.changed()
+            session.changed(watch=answered)
 
     def _submission_meta(self, session, view):
         self._reconcile_submissions(session)
+        # 이 화면은 접수 확인 전에 만들어졌을 수 있다. 표시 중인 질문에만 적용한다.
+        if view.get('requests') and session.question_skips:
+            view['requests'] = session.question_skips.project(session.id, view['requests'])
         self._refresh_saved_async(session, receipts=True)
         with self.submit_lock:
             entries = [(k.split(":")[1], copy.deepcopy(v))
@@ -6983,10 +7057,9 @@ class Bridge:
         with session.condition:
             access = self._access(session.origin, session)
             state = session.state or {}
-            runtime = state.get('threadRuntimeStatus', {}).get('type')
             turns = ordered_turns(state)
             ready = bool(session.connected and session.owner and access['canSend'] and not access['readOnly']
-                         and runtime == 'idle' and not session.pending_requests())
+                         and session.queue_idle() and not session.pending_requests())
         with self.submit_lock:
             entries = ((key.rsplit(':', 1)[1], row) for key, row in self.submissions.items()
                        if key.startswith(session.id + ':'))
@@ -7111,12 +7184,14 @@ class Bridge:
                 self._verify_cli_submission_account(session)
             with session.condition:
                 active = (session.state or {}).get('threadRuntimeStatus', {}).get('type') == 'active'
+                if not active and not session.queue_idle():
+                    raise QueueDispatchDeferred('작업 상태를 확인하고 있습니다. 메시지는 대기열에 남아 있습니다.')
                 if not active and entry.get('workMode') is not None and not (session.state.get('latestModel') or
                         (session.state.get('latestCollaborationMode') or {}).get('settings', {}).get('model')):
                     raise ValueError('모델 설정을 사용할 수 없습니다. 먼저 다시 연결하세요.')
             if active and session.runtime == 'cli' and (entry.get('attachments') or entry.get('references')):
                 raise ValueError('이 CLI 연결에서는 첨부 메시지를 실행 중인 작업에 바로 추가할 수 없습니다.')
-            dispatch = {**entry, 'mode': 'steer' if active else 'send'}
+            dispatch = {**entry, 'mode': 'steer' if active else 'send', 'queueAccount': expected_account}
             if active:
                 dispatch['workMode'] = None
             # 자동 대기열 처리와 같은 action_lock을 잡고, I/O 전에 불확정 상태를 영속화한다.
@@ -7347,7 +7422,7 @@ class Bridge:
                 if _delivery_account is not None:
                     turns = ordered_turns(session.state or {})
                     before_turn = delivery_turn_id(turns[-1]) if turns else None
-                if active and mode == "send":
+                if mode == "send" and (active or session.queue_started_turn and not session.queue_idle()):
                     if _delivery_account is not None:
                         raise DeliveryBlocked('Codex 正在执行，请稍后投递', wait=True)
                     raise SubmissionRejected("Codex 正在执行。请选择「排队发送」或「补充当前任务」。")
@@ -7455,7 +7530,7 @@ class Bridge:
             if self._settle_scope_queued(session, key):
                 return
             with session.condition:
-                if not session.connected or session.state.get("threadRuntimeStatus", {}).get("type") != "idle":
+                if not session.queue_idle():
                     return
             account = self._management_identity(session.id, refresh=True) if entry.get('queueAccount') else ''
             with self.goal_lock:
@@ -7537,15 +7612,16 @@ class Bridge:
         def verify_queue_target():
             if entry.get('queueAccount') and self._management_identity(session.id) != entry['queueAccount']:
                 raise QueueDispatchDeferred('계정 연결이 변경되었습니다. 원래 계정의 대기열에서 다시 확인하세요.')
-            if entry['mode'] == 'queue':
+            if entry['mode'] in ('queue', 'send'):
                 with session.condition:
-                    if not session.connected or session.state.get('threadRuntimeStatus', {}).get('type') != 'idle':
+                    if not session.queue_idle():
                         raise QueueDispatchDeferred('채팅이 다시 실행 중입니다. 작업이 끝나면 대기 메시지를 보냅니다.')
 
         write_options = {'before_write': verify_queue_target} if entry['mode'] == 'queue' or entry.get('queueAccount') else {}
         if entry["mode"] != "steer":
             response = self._call(session, "thread-follower-start-turn", {
                 "turnStart": {"request": request, "context": {"inheritThreadSettings": True, **context}}}, timeout=90, **write_options)
+            _remember_started_turn(session, response)
         else:
             response = self._call(session, "thread-follower-steer-turn", {
                 "input": request["input"], "clientUserMessageId": submission_id,

@@ -318,13 +318,47 @@ desktopSessions.onListEnter=()=>{clientNavigation.listReadDone=false;clientNavig
 desktopSessions.onListReady=(provider,value)=>{clientNavigation.acknowledgeList(provider,value);window.BridgeSyncPrefetch?.list(provider,value.sessions,row=>({
   scope:window.BridgeChatSyncCache.scope(provider,'local',row.id),provider,title:row.title,url:desktopSessions.path('sync',row.id,provider),request:api
 }));window.BridgeFeatures?.prefetchChat();};
-async function uploadAttachment(key,id,file){const separator=key.indexOf('|'),host=key.slice(0,separator),thread=key.slice(separator+1);const response=await fetch(sessionUrl(thread,'uploads',host)+'&id='+encodeURIComponent(id)+'&name='+encodeURIComponent(file.name),{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/octet-stream','X-CSRF-Token':csrf},body:file});const result=await response.json();if(!response.ok){if(response.status===401)authLost();const error=Error(result.error||t('附件上传失败，请重试'));error.retryable=response.status>=500||response.status===429;throw error;}return result;}
-async function uploadAttachmentWithRetry(key,id,file){if(window.BridgeSharedRelay)return uploadAttachment(key,id,file);let last;for(let attempt=0;attempt<3;attempt++){try{return await uploadAttachment(key,id,file);}catch(error){last=error;if(error.name==='AbortError'||error.retryable===false||attempt===2)throw error;await new Promise(resolve=>setTimeout(resolve,400*(attempt+1)));}}if(last instanceof TypeError)last.message=t('附件上传中断，请重试');throw last;}
-const attachments=new ChatAttachments({root:$('attachment-list'),button:$('attach-button'),anchor:()=>composerToolbar.anchor('attachments'),menuChoices:()=>composerToolbar.addChoices(),input:$('attachment-input'),chooseReference:()=>window.BridgeFileActions.pickReference(workbench),paste:$('message'),drop:$('composer'),preview:(key,id)=>{const at=key.indexOf('|'),host=key.slice(0,at),thread=key.slice(at+1);return hostUrl(sessionUrl(thread,'uploads/'+encodeURIComponent(id)+'/preview',host));},onDraftChange:()=>composerToolbar?.saveOfflineDraft(),onChange:()=>{if(currentId)refreshComposerSendControl();else composerToolbar?.requestSync();},thumbnail:async(key,id,file)=>{
+async function uploadAttachment(key,id,file,signal,current){
+  const separator=key.indexOf('|'),host=key.slice(0,separator),thread=key.slice(separator+1);
+  const response=await fetch(sessionUrl(thread,'uploads',host)+'&id='+encodeURIComponent(id)+'&name='+encodeURIComponent(file.name),
+    {method:'POST',signal,credentials:'same-origin',headers:{'Content-Type':'application/octet-stream','X-CSRF-Token':csrf},body:file});
+  const result=await response.json();
+  if(!response.ok){
+    if(response.status===401&&current())authLost();
+    const error=Error(result.error||t('附件上传失败，请重试'));
+    error.retryable=response.status>=500||response.status===429;
+    throw error;
+  }
+  return result;
+}
+function captureUploadScope(key){
+  const token=csrf,gateway=draftGateway,revision=codexAccountRevision;
+  const account=codexDraftScope?.account;
+  return ()=>token===csrf&&gateway===draftGateway&&revision===codexAccountRevision&&
+    (!account||chatKey()!==key||codexDraftScope?.account===account);
+}
+async function uploadAttachmentWithRetry(key,id,file,signal,scope=captureUploadScope(key)){
+  const limit=window.BridgeSharedRelay?1:3;
+  const current=()=>!signal?.aborted&&scope();
+  for(let attempt=0;attempt<limit;attempt++){
+    if(!current())break;
+    try{
+      const result=await uploadAttachment(key,id,file,signal,current);
+      if(current())return result;
+      break;
+    }catch(error){
+      if(!current()||error.name==='AbortError'||error.retryable===false||attempt+1===limit)throw error;
+      await new Promise(resolve=>setTimeout(resolve,400*(attempt+1)));
+    }
+  }
+  throw Error(t('附件上传中断，请重试'));
+}
+const attachments=new ChatAttachments({root:$('attachment-list'),button:$('attach-button'),anchor:()=>composerToolbar.anchor('attachments'),menuChoices:()=>composerToolbar.addChoices(),input:$('attachment-input'),chooseReference:()=>window.BridgeFileActions.pickReference(workbench),paste:$('message'),drop:$('composer'),preview:(key,id)=>{const at=key.indexOf('|'),host=key.slice(0,at),thread=key.slice(at+1);return hostUrl(sessionUrl(thread,'uploads/'+encodeURIComponent(id)+'/preview',host));},onDraftChange:()=>composerToolbar?.saveOfflineDraft(),onChange:()=>{if(currentId)refreshComposerSendControl();else composerToolbar?.requestSync();},captureUploadScope,thumbnail:async(key,id,file,current)=>{
   const separator=key.indexOf('|'),host=key.slice(0,separator),thread=key.slice(separator+1);
   const image=await attachments.thumbnailBlob(file);
+  if(!current())return;
   const response=await fetch(sessionUrl(thread,'uploads/'+encodeURIComponent(id)+'/thumb',host)+'&width='+image.width+'&height='+image.height,{method:'POST',credentials:'same-origin',headers:{'Content-Type':image.mime,'X-CSRF-Token':csrf},body:image.data});
-  const result=await response.json();if(!response.ok){if(response.status===401)authLost();throw Error(result.error||t('썸네일 업로드 실패'));}return result;
+  const result=await response.json();if(!response.ok){if(response.status===401&&current())authLost();throw Error(result.error||t('썸네일 업로드 실패'));}return result;
 },upload:uploadAttachmentWithRetry});
 workbench.attachReference=info=>attachments.addReference(info);
 function visibleChat(){return currentId&&!workbench.isFileVisible&&!document.hidden&&$('app').classList.contains('chat-open')?chatKey():null;}
@@ -1269,6 +1303,7 @@ function saveDraft(){
 }
 function bindCodexDraft(view){
   const account=view?.draftAccountIdentity||'';
+  if(currentId&&typeof attachments!=='undefined')attachments.bindAccount(chatKey(),account);
   if(!account&&codexDraftScope){saveDraft();sessionStorage.removeItem('draft:'+chatKey());sessionStorage.removeItem('skills:'+chatKey());codexDraftScope=null;codexDraftTouched=false;codexQuotes?.reset();$('message').value='';selectedSkills.clear();renderSkillPills();return;}
   if(!draftGateway||!account||!currentId||!composerDrafts)return;
   const scope={gateway:draftGateway,provider:'codex',account,host:currentHost,session:currentId};
@@ -1974,38 +2009,46 @@ function renderQueue(rows){
     if(row.attachments?.length)card.append(el('small','muted',t('附件：')+row.attachments.join('、')));
     if(row.status==='queued'){
       if(row.queueInputError)card.append(el('p','error',t(row.queueInputError)));
-      const key=JSON.stringify([target,host,account,row.id]);
+      const gateway=draftGateway,key=JSON.stringify([gateway,target,host,account,row.id]);
+      const sameQueue=()=>draftGateway===gateway&&currentId===target&&currentHost===host&&codexDraftScope?.account===account;
       if(row.canSendNow&&row.version){
         const now=el('button','plain',t('지금 보내기'));now.type='button';
         now.disabled=queuedSends.has(key)||!account||!currentAccess().canSend;
         now.onclick=async()=>{
-          if(now.disabled||!account||!currentAccess().canSend||queuedSends.has(key)||currentId!==target||currentHost!==host||codexDraftScope?.account!==account)return;
-          const timeline=chatTimeline,gateway=draftGateway;
-          const current=()=>chatTimeline===timeline&&!timeline?.abort?.signal.aborted&&draftGateway===gateway&&
-            currentId===target&&currentHost===host&&codexDraftScope?.account===account;
+          if(now.disabled||!account||!currentAccess().canSend||queuedSends.has(key)||!sameQueue())return;
+          const timeline=chatTimeline;
+          const current=()=>chatTimeline===timeline&&!timeline?.abort?.signal.aborted&&sameQueue();
           const attempt=uuid();
           const trace=startCodexSendRender(timeline,current,attempt,'queue-send',row.id,globalThis.performance?.now());
-          queuedSends.add(key);now.disabled=true;
+          queuedSends.add(key);now.disabled=true;edit.disabled=true;
           try{
             const result=await api(sessionUrl(target,'queue-send',host),{id:row.id,version:row.version,expectedAccount:account,
-              ...(trace?{diagnosticAttempt:attempt}:{})});
+              ...(trace?{diagnosticAttempt:attempt}:{})},undefined,current,false,{confirmSend:true});
             trace?.response(result.status==='accepted'?'accepted':result.status==='cancelled'?'rejected':'unknown');
             if(current()){
               if(result.status==='accepted'||result.status==='cancelled'){
-                refreshCodexSubmissionState(timeline,current);
                 state={...state,submissions:(state?.submissions||[]).filter(item=>item.id!==row.id)};
-                renderQueue(state.submissions);
               }
               toast(result.status==='accepted'?'대기 메시지를 보냈습니다.':result.status==='cancelled'?'대기 중인 메시지가 철회됨':'전송 결과가 확인되지 않았습니다. 대화 기록을 확인하세요.');
             }
           }catch(error){trace?.response('unknown');if(current())toast(error.message);}
-          finally{queuedSends.delete(key);if(now.isConnected)now.disabled=!currentAccess().canSend;}
+          finally{
+            queuedSends.delete(key);
+            // 전송 중 카드가 다시 그려졌거나 채팅을 닫았다가 다시 열었을 수 있다.
+            // 현재 목록으로 잠금을 해제하고 쓰기를 반복하지 않고 결과만 조회한다.
+            if(sameQueue()&&state){
+              renderQueue(state.submissions||[]);
+              const active=chatTimeline;
+              refreshCodexSubmissionState(active,()=>active===chatTimeline&&!active?.abort?.signal.aborted&&sameQueue(),
+                {preserveRecent:true});
+            }
+          }
         };
         card.append(now);
       }
       const edit=el('button','plain',t('다시 편집'));edit.type='button';
       edit.disabled=!account||!currentAccess().canSend||queuedSends.has(key);
-      edit.onclick=()=>{if(edit.disabled||currentId!==target||currentHost!==host||codexDraftScope?.account!==account)return;return openMessageManagement(row.id);};card.append(edit);
+      edit.onclick=()=>{if(edit.disabled||queuedSends.has(key)||!sameQueue())return;return openMessageManagement(row.id);};card.append(edit);
     }else{
       if(row.status==='unknown'&&typeof row.id==='string'&&row.id)uncertain.push([row.id,card]);
       card.append(el('p','muted',t('채팅 기록을 확인하세요. 게이트웨이는 이 메시지를 자동으로 다시 보내지 않습니다.')));
