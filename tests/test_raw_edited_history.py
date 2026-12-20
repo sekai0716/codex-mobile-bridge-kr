@@ -158,9 +158,75 @@ class RawEditedHistoryTests(unittest.TestCase):
         self.assertEqual(evidence['edited-turn']['userMessages'], {'question': EDIT_RECEIPT})
         self.assertEqual(full['persistedUserMessageIds'], [OLD_RECEIPT, EDIT_RECEIPT])
 
+    def test_append_before_pinning_caches_the_file_version_actually_read(self):
+        self.path.write_bytes(jsonl(turn('first', 'original')))
+        read = self.store._history_tail
+
+        def append(path, *args):
+            with path.open('ab') as stream:
+                stream.write(jsonl(turn('later', 'appended')))
+            return read(path, *args)
+
+        with self.metadata():
+            with patch.object(self.store, '_history_tail', append):
+                current = self.store.history(THREAD)
+            self.assertEqual([row['turnId'] for row in current['turns']], ['first', 'later'])
+            self.assertEqual(current['_historyRevision'], self.store.history_revision(THREAD))
+            with patch.object(self.store, '_history_tail', side_effect=AssertionError('lost pinned revision')):
+                self.assertEqual(self.store.history(THREAD)['turns'], current['turns'])
+
+    def test_temporarily_swapped_directory_cannot_seed_the_original_cache(self):
+        self.path.write_bytes(jsonl(turn('first', 'original')))
+        directory = self.path.parent
+        saved = self.home / 'saved'
+        temporary = self.home / 'alternate'
+        temporary.mkdir()
+        (temporary / self.path.name).write_bytes(jsonl(turn('other', 'replaced')))
+        read = self.store._history_tail
+
+        def switch(*args):
+            directory.rename(saved)
+            temporary.rename(directory)
+            return read(*args)
+
+        with self.metadata():
+            for limit in (None, 1):
+                with self.subTest(limit=limit):
+                    try:
+                        with patch.object(self.store, '_history_tail', switch), self.assertRaises(OSError):
+                            self.store.history(THREAD, turn_limit=limit)
+                    finally:
+                        if saved.exists():
+                            directory.rename(temporary)
+                            saved.rename(directory)
+                    current = self.store.history(THREAD, turn_limit=limit)
+                    self.assertEqual([row['turnId'] for row in current['turns']], ['first'])
+                    self.assertEqual(current['_historyRevision'], self.store.history_revision(THREAD))
+
+    def test_windows_edited_history_and_live_tail_use_the_same_revision(self):
+        self.path.write_bytes(jsonl([
+            *turn('first', 'first'), *turn('edit', 'old'), rollback(1),
+            *turn('edit', 'new', receipt=EDIT_RECEIPT),
+        ]))
+        with self.metadata(), patch('bridge.features.sessions.store.sys.platform', 'win32'):
+            revision = self.store.history_revision(THREAD)
+            device, inode, size, mtime, created = revision
+            handle = SimpleNamespace(st_dev=device, st_ino=inode, st_size=size, st_mtime_ns=mtime,
+                                     st_ctime_ns=created + 100, st_birthtime_ns=created)
+            with patch('bridge.features.sessions.store.os.fstat', return_value=handle):
+                for limit in (None, 1):
+                    with self.subTest(limit=limit):
+                        history = self.store.history(THREAD, turn_limit=limit)
+                        self.assertEqual(history['turns'][-1]['items'][1]['text'], 'Answer new')
+                        evidence = self.store.live_rollout_activity(THREAD, history['_historyRevision'])
+                        self.assertIsNotNone(evidence)
+                        self.assertEqual(evidence['edit']['userMessages'], {'question': EDIT_RECEIPT})
+                        self.assertEqual(history['_historyRevision'], revision)
+                        self.assertEqual(self.store.history(THREAD, turn_limit=limit)['_historyRevision'], revision)
+
     def test_live_tail_windows_handle_change_time_can_differ_from_path_creation_time(self):
         self.path.write_bytes(jsonl(turn('latest', 'new')))
-        with self.metadata():
+        with self.metadata(), patch('bridge.features.sessions.store.sys.platform', 'win32'):
             revision = self.store.history_revision(THREAD)
             device, inode, size, mtime, created = revision
             handle = SimpleNamespace(st_dev=device, st_ino=inode, st_size=size, st_mtime_ns=mtime,
@@ -168,11 +234,18 @@ class RawEditedHistoryTests(unittest.TestCase):
             with patch('bridge.features.sessions.store.os.fstat', return_value=handle):
                 with patch('bridge.features.sessions.store.sys.platform', 'linux'):
                     self.assertIsNone(self.store.live_rollout_activity(THREAD, revision))
-                with patch('bridge.features.sessions.store.sys.platform', 'win32'):
+                self.assertEqual(list(self.store.live_rollout_activity(THREAD, revision)), ['latest'])
+                for field in ('st_dev', 'st_ino', 'st_size', 'st_mtime_ns', 'st_birthtime_ns'):
+                    with self.subTest(field=field), patch.object(handle, field, getattr(handle, field) + 1):
+                        self.assertIsNone(self.store.live_rollout_activity(THREAD, revision))
+                # A matching change time cannot hide a different creation time.
+                with patch.object(handle, 'st_ctime_ns', created), patch.object(handle, 'st_birthtime_ns', created + 1):
+                    self.assertIsNone(self.store.live_rollout_activity(THREAD, revision))
+                # Older Python releases expose creation time only as ctime.
+                del handle.st_birthtime_ns
+                self.assertIsNone(self.store.live_rollout_activity(THREAD, revision))
+                with patch.object(handle, 'st_ctime_ns', created):
                     self.assertEqual(list(self.store.live_rollout_activity(THREAD, revision)), ['latest'])
-                    for field in ('st_dev', 'st_ino', 'st_size', 'st_mtime_ns', 'st_birthtime_ns'):
-                        with self.subTest(field=field), patch.object(handle, field, getattr(handle, field) + 1):
-                            self.assertIsNone(self.store.live_rollout_activity(THREAD, revision))
                     # The pathname must still match after reading through the pinned handle.
                     self.path.write_bytes(jsonl(turn('later', 'changed contents')))
                     self.assertIsNone(self.store.live_rollout_activity(THREAD, revision))

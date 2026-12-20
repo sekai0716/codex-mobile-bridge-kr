@@ -1,5 +1,6 @@
 import copy
 import json
+import os
 import sqlite3
 import tempfile
 import threading
@@ -422,6 +423,7 @@ class RolloutMessageTimeTests(unittest.TestCase):
             def __init__(self, stream): self.stream = stream
             def __enter__(self): return self
             def __exit__(self, *args): self.stream.close()
+            def fileno(self): return self.stream.fileno()
             def seek(self, offset): return self.stream.seek(offset)
             def read(self, size):
                 sizes.append(size)
@@ -437,6 +439,42 @@ class RolloutMessageTimeTests(unittest.TestCase):
             self.assertEqual(sizes, [512])
             self.assertEqual(self.store._indexed_message_times('other', self.path, self.path.stat()), {})
             self.assertEqual(sizes, [512, 512])
+
+    def test_swapped_handle_cannot_supply_times_or_usage_for_the_original_file(self):
+        self.write([*self.records(), {'type': 'event_msg', 'payload': {'type': 'token_count',
+                    'info': {'last_token_usage': {'total_tokens': 123}}}}])
+        other = self.home / 'other.jsonl'
+        other.write_bytes(self.path.read_bytes().replace(b'native-reply', b'other--reply').replace(b'123', b'456'))
+        stat = self.path.stat()
+        original = Path.open
+        with patch.object(Path, 'open', lambda path, *args, **kw: original(other, *args, **kw)):
+            with self.assertRaises(OSError):
+                self.store._indexed_message_times('thread', self.path, stat)
+            with patch.object(self.store, 'get', return_value=self.meta), self.assertRaises(OSError):
+                self.store.history_status('thread', include_usage=True)
+        self.assertFalse(self.store.history_cache)
+        self.assertIn(('turn', 'native-reply', 'agentMessage', 'assistant'),
+                      self.store._indexed_message_times('thread', self.path, stat))
+        with patch.object(self.store, 'get', return_value=self.meta):
+            self.assertEqual(self.store.history_status('thread', include_usage=True)['tokenUsage']['last']['totalTokens'], 123)
+
+    def test_same_file_rewrite_does_not_attach_new_usage_to_an_old_revision(self):
+        self.write([{'type': 'event_msg', 'payload': {'type': 'token_count',
+                    'info': {'last_token_usage': {'total_tokens': 123}}}}])
+        opened = Path.open
+        stamp = self.path.stat()
+        data = self.path.read_bytes()
+
+        def rewrite(path, *args, **kwargs):
+            with opened(path, 'wb') as stream:
+                stream.write(data.replace(b'123', b'456'))
+            os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns + 2_000_000_000))
+            return opened(path, *args, **kwargs)
+
+        with patch.object(self.store, 'get', return_value=self.meta):
+            with patch.object(Path, 'open', rewrite), self.assertRaises(OSError):
+                self.store.history_status('thread', include_usage=True)
+            self.assertEqual(self.store.history_status('thread', include_usage=True)['tokenUsage']['last']['totalTokens'], 456)
 
     def test_index_rejects_rollout_mutation_during_time_scan(self):
         self.write(self.records())

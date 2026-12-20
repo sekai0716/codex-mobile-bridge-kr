@@ -1,10 +1,14 @@
 """An edit keeps only the prefix named by the new rollout's history_base."""
 import json
+import os
 import sqlite3
+import sys
 import tempfile
+import time
 import unittest
 import uuid
 from pathlib import Path
+from unittest.mock import patch
 
 from bridge.features.sessions.store import SessionStore
 
@@ -43,7 +47,90 @@ class EditedHistoryTests(unittest.TestCase):
             self.assertEqual([t['turnId'] for t in snapshot['turns']], expected)
             self.assertEqual(snapshot['turnsPagination']['hasLoadedOldest'], count == 8)
 
-    def test_index_backfill_uses_physical_keys_and_excludes_the_replaced_turn(self):
+    def test_header_and_previous_segment_must_match_the_pinned_files(self):
+        alternate = self.home / 'other.jsonl'
+        alternate.write_bytes(self.root.read_bytes().replace(b'keep', b'fake'))
+        original = Path.open
+        header = self.store._segment_header
+        parent = self.store._parent_rollout
+
+        def different_header(path, *args):
+            with patch.object(Path, 'open', lambda _, *a, **kw: original(alternate, *a, **kw)):
+                return header(path, *args)
+
+        saved = self.home / 'saved.jsonl'
+
+        def different_parent(*args):
+            source = parent(*args)
+            self.root.rename(saved)
+            alternate.rename(self.root)
+            return source
+
+        for name, replacement in (('_segment_header', different_header), ('_parent_rollout', different_parent)):
+            for limit in (None, 2, 'transfer'):
+                with self.subTest(name=name, limit=limit):
+                    self.store.history_cache.clear()
+                    try:
+                        with patch.object(self.store, name, replacement), self.assertRaises(OSError):
+                            if limit == 'transfer':
+                                self.store.transfer_snapshot(self.thread)
+                            else:
+                                self.store.history(self.thread, turn_limit=limit)
+                    finally:
+                        if saved.exists():
+                            self.root.rename(alternate)
+                            saved.rename(self.root)
+                    self.assertFalse(self.store.history_cache)
+                    result = self.store.history(self.thread)
+                    self.assertEqual([row['turnId'] for row in result['turns']], ['earlier', 'keep', 'edited'])
+
+    def test_missing_or_changed_parent_does_not_freeze_the_edited_window(self):
+        saved = self.home / 'archived.jsonl'
+        self.root.rename(saved)
+        partial = self.store.history(self.thread)
+        self.assertFalse(partial['turnsPagination']['hasLoadedOldest'])
+        saved.rename(self.root)
+        self.assertEqual([row['turnId'] for row in self.store.history(self.thread)['turns']], ['earlier', 'keep', 'edited'])
+        other = self.home / 'replacement.jsonl'
+        other.write_bytes(self.root.read_bytes().replace(b'keep', b'next'))
+        other.replace(self.root)
+        self.assertEqual([row['turnId'] for row in self.store.history(self.thread)['turns']], ['earlier', 'next', 'edited'])
+
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'Requires a file change clock independent of mtime')
+    def test_same_length_parent_rewrite_with_restored_mtime_invalidates_pinned_reads(self):
+        original = self.root.stat()
+        snapshot = self.store.transfer_snapshot(self.thread)
+        read_tail = self.store._history_tail
+
+        def rewrite_after_pin(*args):
+            result = read_tail(*args)
+            time.sleep(0.02)
+            self.root.write_bytes(self.root.read_bytes().replace(b'keep', b'next'))
+            os.utime(self.root, ns=(original.st_atime_ns, original.st_mtime_ns))
+            self.assertNotEqual(self.root.stat().st_ctime_ns, original.st_ctime_ns)
+            return result
+
+        with self.subTest(read='history'), patch.object(self.store, '_history_tail', rewrite_after_pin):
+            with self.assertRaises(ValueError):
+                self.store.history(self.thread)
+        with self.subTest(read='transfer'), self.assertRaises(ValueError):
+            self.store.transfer_page(self.thread, snapshot['meta'], snapshot['segments'][0])
+        fresh = self.store.history(self.thread)
+        self.assertEqual([t['turnId'] for t in fresh['turns']], ['earlier', 'next', 'edited'])
+
+    def test_transfer_preserves_pinned_end_after_append_and_accepts_previous_format(self):
+        snapshot = self.store.transfer_snapshot(self.thread)
+        segment = snapshot['segments'][0]
+        legacy = [*segment[:5], segment[-1]]
+        with self.root.open('ab') as stream:
+            stream.write(b'{}\n')
+        for entry in (segment, legacy):
+            with self.subTest(fields=len(entry)):
+                page = self.store.transfer_page(self.thread, snapshot['meta'], entry)
+                self.assertEqual(page['next'], self.cut)
+                self.assertEqual([t['turnId'] for t in page['state']['turns']], ['earlier', 'keep'])
+
+    def _create_index(self):
         db = sqlite3.connect(self.home / 'thread_history_1.sqlite')
         self.addCleanup(db.close)
         db.executescript('''
@@ -61,6 +148,31 @@ class EditedHistoryTests(unittest.TestCase):
                 db.execute('INSERT INTO thread_items VALUES(?,?,?,?,?)', (key,turn,ordinal,ordinal,json.dumps(item)))
                 db.execute('INSERT INTO thread_turns VALUES(?,?,?,?,?,?,?,?)',
                            (key,turn,'completed',None,1,turn,ordinal,self.cut if turn=='replaced' else 0))
+        return db
+
+    def test_parent_label_does_not_leak_into_child_cache_after_replacement(self):
+        self._create_index()
+        original = self.root.read_bytes()
+        rows = original.splitlines(keepends=True)
+        context = b'{"type":"turn_context","payload":{"turn_id":"earlier","model":"before","effort":"high"}}'
+        rows[2] = context.ljust(len(rows[2]) - 1) + b'\n'
+        self.root.write_bytes(b''.join(rows))
+        self.assertEqual(self.root.stat().st_size, len(original))
+
+        def check_label(expected):
+            result = self.store.history(self.thread, item_limit=5)
+            self.assertEqual(result['historyReadSource'], 'native-index')
+            for window in (result, result['_historyMetadata']):
+                self.assertEqual(window['turns'][0]['_recordedReplyLabel'], expected)
+
+        check_label({'model': 'before', 'effort': 'high'})
+        other = self.home / 'replacement.jsonl'
+        other.write_bytes(original)
+        other.replace(self.root)
+        check_label({})
+
+    def test_index_backfill_uses_physical_keys_and_excludes_the_replaced_turn(self):
+        db = self._create_index()
         for size in (2, 5):
             result = self.store.history(self.thread, turn_limit=1, item_limit=size)
             self.assertEqual(result['historyReadSource'], 'native-index')

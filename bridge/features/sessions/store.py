@@ -20,7 +20,12 @@ LIVE_ROLLOUT_BYTES = 64 * 1024
 
 
 def _rollout_revision(stat):
-    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+    # Windows path stat and fstat can disagree on the meaning of ctime.
+    # Use creation time for both the saved window and live tail where available.
+    stamp = stat.st_ctime_ns
+    if sys.platform == 'win32':
+        stamp = getattr(stat, 'st_birthtime_ns', stamp)
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stamp
 
 
 def _retained_history_revision(snapshot):
@@ -195,17 +200,18 @@ def _records(lines):
             yield record
 
 
-def _verify_history_segment(stream, dev, ino, size, modified, *, error):
+def _verify_history_segment(stream, dev, ino, size, modified, changed=None, *, error):
     current = os.fstat(stream.fileno())
     if ((current.st_dev, current.st_ino) != (dev, ino) or current.st_size < size
-            or current.st_size == size and current.st_mtime_ns != modified):
+            or current.st_size == size and (current.st_mtime_ns != modified
+                                             or changed is not None and _rollout_revision(current)[-1] != changed)):
         raise ValueError(error)
 
 
 def _history_lines(segments):
     """Read the pinned prefix of each physical segment, holding at most one open file."""
     for path, stat, start, end in segments:
-        stamp = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns)
+        stamp = _rollout_revision(stat)
         with path.open('rb') as stream:
             _verify_history_segment(stream, *stamp, error='过程记录已变化，正在更新')
             stream.seek(start)
@@ -239,9 +245,32 @@ def _recorded_token_usage(payload):
     return None
 
 
-def _rollout_metadata_tail(path, size):
-    offset = max(0, size - ROLLOUT_TIME_BYTES)
+def _check_rollout_prefix(stamp, current):
+    # A growing rollout can still supply the prefix pinned by an earlier read.
+    if (not os.path.samestat(stamp, current) or current.st_size < stamp.st_size or
+            current.st_size == stamp.st_size and _rollout_revision(current) != _rollout_revision(stamp)):
+        raise OSError('过程记录已变化，正在更新')
+
+
+def _parents_current(parents):
+    try:
+        return all(_rollout_revision(path.stat()) == revision for path, revision in parents)
+    except OSError:
+        return False
+
+
+@contextmanager
+def _open_rollout_prefix(path, stamp):
     with path.open('rb') as stream:
+        _check_rollout_prefix(stamp, os.fstat(stream.fileno()))
+        yield stream
+        _check_rollout_prefix(stamp, os.fstat(stream.fileno()))
+
+
+def _rollout_metadata_tail(path, stat):
+    size = stat.st_size
+    offset = max(0, size - ROLLOUT_TIME_BYTES)
+    with _open_rollout_prefix(path, stat) as stream:
         stream.seek(offset)
         raw = stream.read(size - offset)
     # At a bounded start, the first record may already be partial.
@@ -1173,9 +1202,9 @@ class SessionStore:
             return (path, stat, offset, position), offset == 0, starts, excluded
 
     @staticmethod
-    def _segment_header(path):
-        with path.open('rb') as stream:
-            line = stream.readline(1024 * 1024)
+    def _segment_header(path, stamp):
+        with _open_rollout_prefix(path, stamp) as stream:
+            line = stream.readline(min(stamp.st_size, 1024 * 1024))
         try:
             record = json.loads(line)
         except (ValueError, UnicodeError):
@@ -1187,13 +1216,16 @@ class SessionStore:
         # An edit starts a new physical segment of the same logical thread.
         # Only the parent's records before the recorded byte boundary survive.
         parts, seen, end, excluded = [], set(), None, 0
+        parent_stamp = None
         while True:
             segment, complete, starts, excluded = self._rollout_range(
                 path, limit, end, thread_id=thread_id, excluded=excluded)
+            if parent_stamp is not None:
+                _check_rollout_prefix(parent_stamp, segment[1])
             parts.append(segment)
             if not complete:
                 break
-            header = self._segment_header(path)
+            header = self._segment_header(path, segment[1])
             base = header.get('history_base')
             if not base:
                 break
@@ -1212,10 +1244,11 @@ class SessionStore:
             end = base['end_byte_offset']
             if end == 0:
                 break
-            path = self._parent_rollout(thread_id, parent)
-            if path is None:
+            source = self._parent_rollout(thread_id, parent)
+            if source is None:
                 complete = False
                 break
+            path, parent_stamp = source
         parts.reverse()
         return parts, complete
 
@@ -1229,7 +1262,8 @@ class SessionStore:
                 resolved = path.resolve()
                 if resolved != path or not self._rollout_in_home(resolved):
                     continue
-                meta = self._segment_header(resolved)
+                stamp = resolved.stat()
+                meta = self._segment_header(resolved, stamp)
                 logical = meta.get('id')
                 if not isinstance(logical, str) or not re.fullmatch(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', logical):
                     continue
@@ -1237,10 +1271,10 @@ class SessionStore:
                     continue
                 if (path.name.endswith('-' + logical + '_' + parent + '.jsonl') or
                         logical == parent and path.name.endswith('-' + parent + '.jsonl')):
-                    matches.append(path)
+                    matches.append((path, stamp))
         return matches[0] if len(matches) == 1 else None
 
-    def _index_tail(self, conn, rollout, thread_id, size, limit, segments=None, *, metadata=False):
+    def _index_tail(self, conn, rollout, thread_id, stamp, limit, segments, *, metadata=False):
         # Newer rollouts can be branches: their filename supplies the physical
         # index key, while every segment's header identifies the logical chat.
         columns = {row[1] for row in conn.execute('PRAGMA table_info(thread_items)')}
@@ -1255,20 +1289,20 @@ class SessionStore:
             "NOT IN ('strictReviewNotice','sleep','enteredReviewMode','exitedReviewMode') "
         )
         segment = thread_id
-        header = self._segment_header(rollout)
+        size = stamp.st_size
+        header = self._segment_header(rollout, stamp)
         if header.get('history_base'):
             segment = rollout.stem.rsplit('_', 1)[-1]
             if not (header.get('id') == thread_id and
                     re.fullmatch(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', segment)
                     and rollout.name.endswith('-' + thread_id + '_' + segment + '.jsonl')):
                 return None
-        rows, seen, end, path = [], set(), None, rollout
+        rows, seen, end, source = [], set(), None, (rollout, stamp)
         while segment not in seen:
             seen.add(segment)
-            if segments is not None:
-                if end is not None and segment == thread_id:
-                    path = self._parent_rollout(thread_id, segment)
-                segments[segment] = (path, size)
+            if end is not None and segment == thread_id:
+                source = self._parent_rollout(thread_id, segment)
+            segments[segment] = (source, size)
             projection = conn.execute('SELECT next_rollout_byte_offset FROM thread_history_projection_state '
                                       'WHERE thread_id=?', (segment,)).fetchone()
             if projection is None or (end is None and projection[0] != size):
@@ -1298,10 +1332,10 @@ class SessionStore:
             if segment == thread_id:
                 header = {}  # Original physical index, possibly already compacted off disk.
             else:
-                path = self._parent_rollout(thread_id, segment)
-                if path is None:
+                source = self._parent_rollout(thread_id, segment)
+                if source is None:
                     return None
-                header = self._segment_header(path)
+                header = self._segment_header(*source)
         return None
 
     def history_revision(self, thread_id):
@@ -1319,7 +1353,7 @@ class SessionStore:
         revision = list(_rollout_revision(stat))
         result = {'revision': revision}
         if include_usage and revision != known_revision:
-            result['tokenUsage'] = _last_recorded_usage(_rollout_metadata_tail(rollout, stat.st_size), thread_id)
+            result['tokenUsage'] = _last_recorded_usage(_rollout_metadata_tail(rollout, stat), thread_id)
         return result
 
     def live_rollout_activity(self, thread_id, revision):
@@ -1329,13 +1363,7 @@ class SessionStore:
             raise ValueError('会话记录路径不在 Codex 数据目录中')
         with rollout.open('rb') as stream:
             stat = os.fstat(stream.fileno())
-            opened = list(_rollout_revision(stat))
-            # On Windows path stat can expose creation time as ctime while
-            # fstat reports change time. Match the same clock, then recheck
-            # the complete pathname revision after reading as usual.
-            if sys.platform == 'win32' and opened != revision and hasattr(stat, 'st_birthtime_ns'):
-                opened[-1] = stat.st_birthtime_ns
-            if opened != revision:
+            if list(_rollout_revision(stat)) != revision:
                 return None
             offset = max(0, stat.st_size - LIVE_ROLLOUT_BYTES)
             start = max(0, offset - 1)
@@ -1356,13 +1384,14 @@ class SessionStore:
         path = Path(meta['rollout_path']).resolve()
         if not self._rollout_in_home(path):
             raise ValueError('会话记录路径不在 Codex 数据目录中')
-        if not path.exists():
+        try:
+            stamp = path.stat()
+        except FileNotFoundError:
             return {'meta': meta, 'segments': [], 'nativeIndex': _retained_index_module().pin(self.home, thread_id),
                     'warnings': ['原始历史文件已缺失，已读取原生保存记录，较早内容可能不完整']}
         segments, seen, end = [], set(), None
         while True:
-            with path.open('rb') as stream:
-                stamp = os.fstat(stream.fileno())
+            with _open_rollout_prefix(path, stamp) as stream:
                 offset = stamp.st_size if end is None else end
                 if not 0 <= offset <= stamp.st_size:
                     raise ValueError('聊天历史分界点无效')
@@ -1376,8 +1405,8 @@ class SessionStore:
                     offset = start
                 if end is not None and offset != end:
                     raise ValueError('聊天历史分界点不在记录边界')
-            segments.append([str(path), stamp.st_dev, stamp.st_ino, stamp.st_size, stamp.st_mtime_ns, offset])
-            header = self._segment_header(path)
+            segments.append([str(path), *_rollout_revision(stamp), offset])
+            header = self._segment_header(path, stamp)
             base = header.get('history_base')
             if not base:
                 break
@@ -1390,11 +1419,12 @@ class SessionStore:
             if end == 0:
                 break
             seen.add(parent)
-            path = self._parent_rollout(thread_id, parent)
-            if path is None:
+            source = self._parent_rollout(thread_id, parent)
+            if source is None:
                 return {'meta': {key: meta.get(key) for key in ('name', 'title', 'cwd', 'model', 'model_provider')},
                         'segments': list(reversed(segments)),
                         'warnings': ['较早历史分段暂不可读取，已保留当前可读取部分，记录可能不完整']}
+            path, stamp = source
         return {'meta': {key: meta.get(key) for key in ('name', 'title', 'cwd', 'model', 'model_provider')},
                 'segments': list(reversed(segments))}
 
@@ -1411,13 +1441,16 @@ class SessionStore:
     def transfer_page(self, thread_id, meta, segment, offset=0, page_bytes=2 * 1024 * 1024, record_reader=None,
                       join_text=None):
         """Read complete turns from a pinned segment and preserve native row identities."""
-        name, dev, ino, size, modified, end = segment
+        # Older transfers have only four revision fields. The end offset stays last.
+        if len(segment) not in (6, 7):
+            raise ValueError('聊天记录已改写，请重新准备传输')
+        name, *stamp, end = segment
         path = Path(name)
         if not self._rollout_in_home(path) or path.resolve(strict=True) != path:
             raise ValueError('会话记录路径不在 Codex 数据目录中')
         records = []
         with path.open('rb') as stream:
-            _verify_history_segment(stream, dev, ino, size, modified, error='聊天记录已改写，请重新准备传输')
+            _verify_history_segment(stream, *stamp, error='聊天记录已改写，请重新准备传输')
             stream.seek(offset)
             while stream.tell() < end:
                 position = stream.tell()
@@ -1433,7 +1466,7 @@ class SessionStore:
                         break
                 if record.get('type') in ('event_msg', 'turn_context', 'response_item'):
                     records.append(record)
-            _verify_history_segment(stream, dev, ino, size, modified, error='聊天记录已改写，请重新准备传输')
+            _verify_history_segment(stream, *stamp, error='聊天记录已改写，请重新准备传输')
             next_offset = stream.tell()
         return {'state': self._decode_history(thread_id, meta, records, next_offset == end, join_text=join_text),
                 'next': next_offset}
@@ -1478,12 +1511,12 @@ class SessionStore:
                 segments, sources = {}, {}
                 columns = {row[1] for row in conn.execute('PRAGMA table_info(thread_turns)')}
                 has_offsets = 'rollout_byte_offset' in columns
-                rows = self._index_tail(conn, rollout, thread_id, rollout_stat.st_size, item_limit + 1, segments)
+                rows = self._index_tail(conn, rollout, thread_id, rollout_stat, item_limit + 1, segments)
                 if not rows:
                     return None
                 more = len(rows) > item_limit
                 selected = list(reversed(rows[:item_limit]))
-                metadata_rows = self._index_tail(conn, rollout, thread_id, rollout_stat.st_size,
+                metadata_rows = self._index_tail(conn, rollout, thread_id, rollout_stat,
                                                  100, segments, metadata=True) or []
                 turns, headers = {}, {}
 
@@ -1495,9 +1528,9 @@ class SessionStore:
                                               (row['thread_id'], row['turn_id'])).fetchone()
                         if header is None:
                             raise ValueError('Native item has no turn header')
-                        path, size = segments[row['thread_id']]
-                        if path is not None and type(header['rollout_byte_offset']) is int:
-                            sources[row['turn_id']] = (path, header['rollout_byte_offset'], size)
+                        source, size = segments[row['thread_id']]
+                        if source is not None and type(header['rollout_byte_offset']) is int:
+                            sources[row['turn_id']] = (*source, header['rollout_byte_offset'], size)
                         # Native index clocks use Unix seconds, like thread/read.
                         # Normalize here before joining rollout ISO completion times.
                         headers[row['turn_id']] = {'turnId': row['turn_id'], 'status': header['status'],
@@ -1559,9 +1592,11 @@ class SessionStore:
                         return None
             message_times, completed_turns, labels, token_usage = self._indexed_message_times(
                 thread_id, rollout, rollout_stat, include_usage=True)
-            for turn_id, (path, offset, end) in sources.items():
+            # Only the leaf revision owns the cached labels. Parents can change independently.
+            labels = dict(labels)
+            for turn_id, (path, stamp, offset, end) in sources.items():
                 if 0 <= offset < end:
-                    with path.open('rb') as stream:
+                    with _open_rollout_prefix(path, stamp) as stream:
                         stream.seek(offset)
                         turn_seen = False
                         while stream.tell() < end:
@@ -1599,7 +1634,7 @@ class SessionStore:
                 if turn['status'] in ('completed', 'interrupted', 'failed') and turn['turnId'] in completed_turns:
                     turn['completedAt'] = completed_turns[turn['turnId']]
             latest = rollout.stat()
-            if (latest.st_ino, latest.st_size, latest.st_mtime_ns) != (rollout_stat.st_ino, rollout_stat.st_size, rollout_stat.st_mtime_ns):
+            if _rollout_revision(latest) != _rollout_revision(rollout_stat):
                 return None
             return {'id': thread_id, **chat_title_fields(meta.get('name') or meta.get('title')), 'cwd': meta['cwd'],
                     'modelProvider': meta.get('model_provider'), 'latestModel': meta.get('model'),
@@ -1621,7 +1656,7 @@ class SessionStore:
             if key in self.history_cache:
                 self.history_cache.move_to_end(key)
                 return result(self.history_cache[key])
-        raw = _rollout_metadata_tail(rollout, stat.st_size)
+        raw = _rollout_metadata_tail(rollout, stat)
         usage = _last_recorded_usage(raw, thread_id)
         times = (*rollout_message_times(raw, thread_id, True, True), usage)
         self._cache_history(key, times)
@@ -1710,19 +1745,27 @@ class SessionStore:
             cached = self.history_cache.get(cache_key)
             if cached is not None:
                 self.history_cache.move_to_end(cache_key)
-        if cached is not None:
-            result = copy.deepcopy(cached)
+        if cached is not None and _parents_current(cached[0]):
+            result = copy.deepcopy(cached[1])
             result.update(chat_title_fields(meta.get('name') or meta.get('title')), cwd=meta['cwd'])
             result['modelProvider'] = meta.get('model_provider')
             if meta.get('model'):
                 result['latestModel'] = meta['model']
             return result
         segments, complete = self._history_tail(resolved, thread_id, turn_limit)
+        pinned = segments[-1][1]
+        if not os.path.samestat(stat, pinned):
+            raise OSError('过程记录已变化，正在更新')
         cacheable = sum(end - start for _, _, start, end in segments) <= 4 * 1024 * 1024
         result = self._decode_history(thread_id, meta, _records(_history_lines(segments)), complete)
-        # 조회 전 별도 stat이 아니라 파싱한 최신 세그먼트의 고정 위치를 표시한다.
-        result['_historyRevision'] = list(_rollout_revision(segments[-1][1]))
-        stored = self._cache_history(cache_key, result if cacheable else None)
+        # The leaf revision cannot tell us if an inherited segment was restored
+        # or replaced. Never retain a window that stopped at a missing parent.
+        parents = tuple((path, _rollout_revision(stamp)) for path, stamp, _, _ in segments[:-1])
+        cacheable = cacheable and (complete or segments[0][2] > 0) and _parents_current(parents)
+        # 조회 중 추가된 내용도 실제로 읽은 파일 버전에만 보관한다.
+        revision = _rollout_revision(pinned)
+        result['_historyRevision'] = list(revision)
+        stored = self._cache_history((resolved, revision, thread_id, turn_limit), (parents, result) if cacheable else None)
         return copy.deepcopy(result) if stored else result
 
     @staticmethod
