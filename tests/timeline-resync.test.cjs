@@ -454,6 +454,28 @@ test('a discarded process page ends the spinner and leaves its cursor available 
  sync.dispose();
 });
 
+test('resuming a history reader checks the old range even when the new window is deferred',async()=>{
+ const {ChatTimelineSync}=syncProjection(),abort=new AbortController(),calls=[];
+ const sync=new ChatTimelineSync({target:{},host:{abort,active:()=>true,following:false,renderSync(){},status(){}}});
+ const page=key=>({...liveRecent(key,[{...liveRow(key),key}]),before:key,hasMore:true,range:{start:key,end:key}});
+ sync.enabled=true;
+ sync.mergeRecent({...page('visible'),liveTail:true,liveInput:'visible'});
+ sync.keepRange({start:'visible',end:'visible'});
+ sync.read=async(mode,params)=>{
+  calls.push([mode,params.liveInput]);
+  if(mode==='recent')return page('elsewhere');
+  if(mode==='range')return page('visible');
+  abort.abort();
+  return {notModified:true};
+ };
+ sync.pause=async()=>{};
+ sync.resume();
+ await sync.updates();
+ assert.deepEqual(calls,[['recent',undefined],['range',undefined],['watch',undefined]]);
+ assert.equal(sync.deferred.sourceVersion,'elsewhere');
+ assert.equal(sync.rows[0].key,'visible');
+});
+
 test('a disjoint recent page paints immediately at the bottom and preserves a history reader cursor',()=>{
  const {ChatTimelineSync}=syncProjection(),abort=new AbortController(),renders=[];
  const sync=new ChatTimelineSync({target:{},host:{abort,active:()=>true,following:false,

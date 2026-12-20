@@ -263,7 +263,7 @@ class ChatTimelineSync {
     this.rows=this.rows.filter(row=>!removed.has(row.turnId));
     for(const key of removed)this.turns.delete(key);
     for(const [key,group] of this.processes)if(removed.has(group.turnId))this.processes.delete(key);
-    this.ranges.clear();this.deferred=null;this.recent=[];this.recentRange=null;this.version=null;
+    this.ranges.clear();this.deferred=null;this.recent=[];this.recentRange=null;this.version=null;this.liveInput=null;
     this.needsRefill=true;this.hasMore=false;this.before=null;
     this.paint({history:true});this.host.syncNotice?.();this.wake?.();
   }
@@ -304,7 +304,10 @@ class ChatTimelineSync {
     if(this.recentRead)return this.recentRead.result;
     const read={controller:new AbortController()};
     const {signal}=read.controller;
-    read.result=this.read('recent',{},source,signal).catch(error=>{
+    // 서버가 제안하고 현재 화면에 실제로 적용한 질문만 다음 실시간 조회에 사용한다.
+    const params=source==='live'&&this.liveInput&&!this.deferred&&!this.pendingEdit&&!this.host.cached&&
+      this.recent.some(row=>row.key===this.liveInput)?{liveInput:this.liveInput}:{};
+    read.result=this.read('recent',params,source,signal).catch(error=>{
       if(!signal.aborted)throw error;
       return null;
     }).finally(()=>{if(this.recentRead===read)this.recentRead=null;});
@@ -378,6 +381,7 @@ class ChatTimelineSync {
       if(this.recentRange&&recent.some(row=>!contains(row)))this.keepRange(this.recentRange);
       this.recent=index;this.recentRange=page.range;
       this.accept(page,{aliases,keepEditCursor:!!edit&&!!this.before});
+      this.liveInput=page.liveInput;
     }
     // 화면에 적용하거나 보류한 페이지의 버전만 감시에 넘긴다.
     this.version=page.sourceVersion||this.version;
@@ -501,7 +505,7 @@ class ChatTimelineSync {
     this.cancelHistory();
     this.cancelProcesses();
     this.rows=[];this.turns.clear();this.processes.clear();this.files.clear();this.ranges.clear();
-    this.recent=[];this.recentRange=null;this.before=null;this.hasMore=false;
+    this.recent=[];this.recentRange=null;this.before=null;this.hasMore=false;this.liveInput=null;
   }
   keepRange(range){if(range?.start&&range?.end)this.ranges.set(range.start,range);}
   observeRecent(page){
@@ -908,6 +912,7 @@ class ChatTimelineSync {
           group.previous=null;group.next=null;group.loadedVersion=null;group.recovering=true;
           group.edgePrefix=null;group.latestPrefixes=null;
           if(group.recoveredAt!==(this.version||group.version)){
+            this.liveInput=null;
             this.needsRefresh=true;this.cancelWatch();this.wake?.();
           }
         }else if(!retry&&group.open&&!this.target.offline&&!window.OfflineChatReader?.enabled&&transientChatRead(error)){
@@ -1056,6 +1061,7 @@ class ChatTimelineSync {
     history?.controller.abort();this.wake?.();
   }
   resume(){
+    this.liveInput=null;
     for(const group of this.processes.values())if(group.open&&group.error&&!group.denied){
       group.error=null;group.loadedVersion=null;group.previous=null;group.next=null;group.recoveredAt=null;
       group.edgePrefix=null;group.latestPrefixes=null;
@@ -1112,8 +1118,9 @@ class ChatTimelineSync {
           this.refreshRunning();
           if(!this.enabled||this.needsRefresh||recoverRecent){
             this.needsRefresh=false;
-            if(await this.start(this.enabled?'live':'manual'))recoverRecent=false;
-            this.refreshHistory();
+            const refreshed=await this.start(this.enabled?'live':'manual');
+            if(refreshed)recoverRecent=false;
+            if(!refreshed||!this.value?.liveTail)this.refreshHistory();
           }else{
             const needSubmissionState=this.host.submissionRefreshPending;
             const params=this.version&&!needSubmissionState?{ifVersion:this.version}:{},start=Date.now();
@@ -1132,7 +1139,9 @@ class ChatTimelineSync {
               const page=await this.readRecent('live');
               if(page&&watchActive()){
                 await this.mergeRecent(page,revisionAtRead);
-                this.refreshHistory();
+                // 좁은 실행 화면을 받을 때마다 과거 범위를 다시 읽지 않는다.
+                // 재연결과 실행 종료 시에는 보관한 범위를 다시 대조한다.
+                if(!page.liveTail)this.refreshHistory();
               }
             }
             if(params.waitMs&&update){this.waitSupported=update.waitSupported===true;if(this.waitSupported)delay=Math.max(0,250-(Date.now()-start));}

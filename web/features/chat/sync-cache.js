@@ -70,7 +70,7 @@
     return Number.isFinite(stamp)&&stamp>0?stamp:0;
   };
   const dayOf=stamp=>{if(!stamp)return '日期未知';const d=new Date(stamp);return [d.getFullYear(),String(d.getMonth()+1).padStart(2,'0'),String(d.getDate()).padStart(2,'0')].join('-');};
-  const pageKey=(mode,p)=>JSON.stringify([mode,...Object.entries(p||{}).filter(([key])=>!['version','ifVersion','known','omitTurn'].includes(key)).sort()]);
+  const pageKey=(mode,p)=>JSON.stringify([mode,...Object.entries(p||{}).filter(([key])=>!['version','ifVersion','known','omitTurn','liveInput'].includes(key)).sort()]);
   const native=()=>window.CodexBridgeNativeOffline;
   const isPhone=()=>!!(native()||typeof BridgeHost!=='undefined'&&BridgeHost.isNativeApp());
   const residentRowLimit=400;
@@ -186,6 +186,11 @@
       out.cold=!page;
       if(mode==='body'){out.body=page;return out;}
       let hints=[...memory.rows.values()].slice(-80);
+      if(mode==='recent'&&source==='live'&&params.liveInput){
+        // 긴 작업 페이지가 최근 80개 행을 모두 채워도 현재 질문을 먼저 확인한다.
+        const input=memory.rows.get(params.liveInput);
+        if(input)hints=[input,...hints.filter(row=>row.key!==input.key).slice(-79)];
+      }
       if(mode==='process'){
         const keys=new Map();
         for(const [key,page] of memory.pages){
@@ -239,6 +244,12 @@
       if(!stored)return page;
       for(const key of stored.deleted||[])memory.rows.delete(key);
       for(const row of stored.rows){memory.rows.delete(row.key);memory.rows.set(row.key,safeRow(row));}
+      if(mode==='recent')memory.liveInput=stored.liveInput;
+      // 현재 질문도 400개 한도에 포함하되 이전 작업을 읽는 동안에는 본문까지 유지한다.
+      if(memory.rows.size>residentRowLimit&&memory.rows.has(memory.liveInput)){
+        const input=memory.rows.get(memory.liveInput);
+        memory.rows.delete(input.key);memory.rows.set(input.key,input);
+      }
       while(memory.rows.size>residentRowLimit)memory.rows.delete(memory.rows.keys().next().value);
       if(validation.source==='manual')for(const row of stored.rows)memory.bans.delete(row.turnId);
       memory.pages.set(pageKey(mode,params),safePage(stored));

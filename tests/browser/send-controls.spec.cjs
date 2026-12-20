@@ -1155,6 +1155,55 @@ test('queued message exposes Send now and repeated clicks keep its ID and the cu
   expect(await page.evaluate(()=>sendControlsFixture.writes.length)).toBe(0);
 });
 
+test('live steering keeps earlier answers and reconciles history once the turn finishes',async({page})=>{
+  await prepare(page,[],true);
+  await page.waitForFunction(()=>sendControlsFixture.watching&&chatTimeline.sync.watch);
+  await page.evaluate(()=>{
+    const f=sendControlsFixture,sync=chatTimeline.sync,prior=window.fetch;
+    const earlier={key:'tail-prior',role:'assistant',kind:'agentMessage',phase:'final_answer',turnId:'older',
+      version:'old',text:'Previous answer'};
+    const question={key:'tail-input',role:'user',kind:'userMessage',originalQuestion:true,turnId:'run',
+      version:'input',text:'Original request'};
+    const guide={...question,key:'tail-guide',kind:'steeringUserMessage',originalQuestion:false,
+      version:'guide',text:'Change direction'};
+    const answer={...earlier,key:'tail-answer',turnId:'run',version:'answer',text:'Following the guide'};
+    const frame=(version,items)=>{
+      const rows=items.map((row,order)=>({...row,order}));
+      return {...f.page(),index:rows,rows,before:rows[0].key,hasMore:true,sourceVersion:version,
+        range:{start:rows[0].key,end:rows.at(-1).key},meta:{...f.meta,status:version==='done'?'idle':'active'},
+        turns:[{id:'run',status:version==='done'?'completed':'inProgress',processes:[]}]};
+    };
+    const response=value=>Promise.resolve(new Response(JSON.stringify(value),{headers:{'Content-Type':'application/json'}}));
+    f.ranges=0;
+    f.liveInputs=[];
+    window.fetch=(url,options)=>{
+      const query=new URL(url,location.href).searchParams,mode=query.get('mode');
+      if(mode==='watch'&&query.get('ifVersion')!==f.version)return response({version:f.version});
+      if(mode==='recent'){
+        f.liveInputs.push(query.get('liveInput'));
+        if(f.version==='guided')return response({...frame('guided',[question,guide]),liveInput:question.key,liveTail:true});
+        return response(frame('done',[earlier,question,guide,answer]));
+      }
+      if(mode==='range'){f.ranges++;return response(frame('history',[earlier,question]));}
+      return prior(url,options);
+    };
+    sync.clearWindow();
+    sync.mergeRecent({...frame('base',[earlier,question]),liveInput:question.key});
+    f.advance=version=>{f.version=version;sync.cancelWatch();sync.wake?.();};
+    f.version='guided';
+    sync.refreshLatest();
+  });
+  const messages=page.locator('#messages [data-key^="tail-"] .message-body');
+  await expect(messages).toHaveText(['Previous answer','Original request','Change direction']);
+  await page.waitForFunction(()=>sendControlsFixture.watching&&chatTimeline.sync.watch);
+  expect(await page.evaluate(()=>sendControlsFixture.liveInputs)).toEqual(['tail-input']);
+  expect(await page.evaluate(()=>sendControlsFixture.ranges)).toBe(0);
+  await page.evaluate(()=>sendControlsFixture.advance('done'));
+  await expect(messages).toHaveText(['Previous answer','Original request','Change direction','Following the guide']);
+  await expect.poll(()=>page.evaluate(()=>sendControlsFixture.ranges)).toBe(1);
+  for(const body of await messages.all())await expect(body).toBeVisible();
+});
+
 test('new Codex work appears while the browser still waits for an older process page',async({page})=>{
   await prepare(page,[],true);
   await page.evaluate(()=>{

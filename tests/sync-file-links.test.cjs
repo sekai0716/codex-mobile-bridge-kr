@@ -25,6 +25,29 @@ test('Codex history cache preserves saved titles that match the unnamed-chat tra
  }
 });
 
+test('live recent hints retain the current question after a long process page',async()=>{
+ const f=await fixture(),scope=f.cache.scope('codex','local','active');
+ const input={...f.row,key:'input',role:'user',originalQuestion:true};
+ const page={...f.page,rows:[input],index:[input],liveInput:input.key};
+ f.cache.onlinePage(scope,'recent',{},page,f.cache.onlineKnown(scope,'recent'));
+ const rows=Array.from({length:100},(_,i)=>({...f.row,key:'cmd'+i,role:'activity',order:i+1}));
+ const params={key:'group',before:'last'};
+ f.cache.onlinePage(scope,'process',params,{...f.page,rows,index:rows},f.cache.onlineKnown(scope,'process',params));
+ assert.equal(f.cache.onlineKnown(scope,'process',params).getAll('known').length,100);
+ for(let i=1;i<=5;i++){
+   const older={key:'group',before:'older-'+i};
+   const batch=rows.map(row=>({...row,key:i+'-'+row.key,order:row.order-i*100}));
+   f.cache.onlinePage(scope,'process',older,{...f.page,rows:batch,index:batch},f.cache.onlineKnown(scope,'process',older));
+ }
+ assert.equal(f.cache.memory(scope).rows.size,400);
+ assert.equal(f.cache.memory(scope).rows.get(input.key).text,input.text);
+ const hints=f.cache.onlineKnown(scope,'recent',{liveInput:input.key},'live').getAll('known');
+ assert.ok(hints.includes('input:content'));
+ assert.equal(new Set(hints).size,hints.length);
+ assert.ok(hints.length<=80);
+ assert.equal(f.cache.onlineKnown(scope,'process',{key:'group',before:'older-5'}).getAll('known').length,100);
+});
+
 test('live process and edit detail use valid query fields after clearing an unrelated turn',async()=>{
  const f=await fixture();
  f.cache.memory(f.scope).bans.add('removed');

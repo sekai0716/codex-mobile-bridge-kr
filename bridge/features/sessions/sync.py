@@ -25,7 +25,7 @@ def digest(value):
 def parse_query(query):
     mode = query.get('mode', ['recent'])[0]
     fields = {
-        'recent': {'limit', 'ifVersion', 'known', 'omitTurn', 'indexOnly', 'heldText'},
+        'recent': {'limit', 'ifVersion', 'known', 'omitTurn', 'indexOnly', 'heldText', 'liveInput'},
         'older': {'limit', 'before', 'ifVersion', 'known', 'omitTurn', 'indexOnly'},
         'range': {'limit', 'start', 'end', 'ifVersion', 'known', 'omitTurn', 'indexOnly'},
         'process': {'key', 'limit', 'before', 'after', 'ifVersion', 'known', 'indexOnly'},
@@ -163,10 +163,27 @@ def _conditional(index, rows, version, known=None, ifVersion=None):
             **({'reusedBytes': reused_bytes} if reused_bytes else {})}
 
 
-def page(timeline, mode, *, known=None, ifVersion=None, omitTurn=(), indexOnly=False, heldText=(), queue_revision=None, **options):
+def live_input(timeline):
+    """마지막 실행의 최초 입력만 실시간 페이지 연결 지점으로 사용한다."""
+    rows = timeline.conversation_rows
+    if rows and rows[-1].get('turnStatus') == 'inProgress':
+        for row in reversed(rows):
+            if row['turnId'] != rows[-1]['turnId']:
+                break
+            if row['key'] in timeline.initial_users:
+                return row
+    return None
+
+
+def page(timeline, mode, *, known=None, ifVersion=None, omitTurn=(), indexOnly=False, heldText=(), queue_revision=None,
+         liveInput=None, **options):
     if mode == 'range':
         options.setdefault('limit', 100)
     selected, before, has_more, complete = select_page(timeline, mode, **options)
+    if mode == 'recent' and liveInput and timeline.meta.get('syncLiveTail'):
+        # 잘린 과거 턴에서 만든 임시 작업 묶음이 기존 묶음 옆에 추가되지 않게 한다.
+        selected = [row for row in selected if row['turnId'] == selected[-1]['turnId']]
+        before, has_more = selected[0]['key'], True
     selected = _bounded_rows(selected)
     # Charge the contiguous page before dropping cached bodies, so cache
     # residency never changes the history boundary.

@@ -831,6 +831,185 @@ class CodexProviderSyncTests(unittest.TestCase):
                 resume.set()
             self.assertTrue(historical.result(5)['range']['complete'])
 
+    def test_live_steering_does_not_rebuild_old_tools_to_fill_twenty_messages(self):
+        from bridge.app.service import LiveSession
+
+        thread = test_bridge.THREAD
+        session = LiveSession(thread)
+        session.owner, session.connected = 'desktop', True
+        start = raw_example()[-1]['items'][0]
+        items = [start, *({'id': f'job-{i}', 'type': 'commandExecution', 'command': str(i)} for i in range(31))]
+        active = {'turnId': 'live', 'status': 'inProgress', 'items': items}
+        prior = raw_example()[:-1]
+        prior[-1]['items'][1:1] = [{'type': 'commandExecution', 'id': f'old-{i}', 'command': str(i)}
+                                  for i in range(4000)]
+        revision = [1, 2, 100, 100, 100]
+        session.state = {'id': thread, 'turns': [active], 'turnsPagination': {'hasLoadedOldest': False},
+                         'threadRuntimeStatus': {'type': 'active'}}
+
+        def saved(sid, *, turn_limit, item_limit):
+            left = item_limit
+            turns = []
+            for turn in reversed([*prior, active]):
+                if left <= 0:
+                    break
+                turns.append({**turn, 'items': turn['items'][-left:], '_itemsComplete': left >= len(turn['items'])})
+                left -= len(turn['items'])
+            return {'id': sid, 'turns': list(reversed(turns)), '_historyRevision': revision,
+                    'turnsPagination': {'hasLoadedOldest': left >= 0}, 'historyReadSource': 'native-index'}
+
+        def read(mode, **options):
+            return self.bridge.timeline_read(thread, 'sync', sync_mode=mode, **options)
+
+        with (patch.object(self.bridge, 'session', return_value=session),
+              patch.object(self.bridge, '_check_desktop_snapshot'),
+              patch.object(self.bridge.store, 'history_status', side_effect=lambda *a, **k: {'revision': revision}),
+              patch.object(self.bridge.store, 'live_rollout_activity', return_value={}),
+              patch.object(self.bridge.store, 'history', side_effect=saved) as history):
+            initial = read('recent')
+            # 20번째 대화가 답변이면 같은 턴의 원래 질문도 포함한다.
+            self.assertEqual(sum(map(sync.primary, initial['index'])), 21)
+            known = {row['key']: row['version'] for row in initial['index']}
+            anchor = initial['liveInput']
+            self.assertEqual(anchor, initial['index'][-2]['key'])
+            mode, args = sync.parse_query({'mode': ['recent'], 'liveInput': [anchor],
+                                           'known': [f'{key}:{version}' for key, version in known.items()]})
+            guide = {'id': 'guide', 'type': 'steeringUserMessage', 'status': 'accepted',
+                     'input': [{'type': 'text', 'text': 'new guide'}]}
+            active = {**active, 'items': [*items, guide, {'id': 'next', 'type': 'commandExecution', 'command': 'next'}]}
+            revision = [1, 2, 101, 101, 101]
+            with session.condition:
+                session.state = {**session.state, 'turns': [active]}
+                session.changed()
+            history.reset_mock()
+            latest = read(mode, **args)
+            self.assertTrue(latest['liveTail'])
+            self.assertEqual(latest['liveInput'], anchor)
+            self.assertEqual({row['turnId'] for row in latest['index']}, {'live'})
+            self.assertEqual(latest['before'], anchor)
+            self.assertEqual([row['text'] for row in latest['rows'] if row['role'] == 'user'], ['new guide'])
+            self.assertTrue(latest['hasMore'])
+            self.assertIn(initial['index'][-2]['key'], latest['unchanged'])
+            self.assertEqual([call.kwargs['item_limit'] for call in history.call_args_list], [40])
+            # 다른 화면의 키나 본문이 바뀐 입력은 현재 대화의 연결 지점으로 사용할 수 없다.
+            stale = {key: '0' * 24 for key in known}
+            self.assertEqual(sum(map(sync.primary, read('recent', liveInput=anchor, known=stale)['index'])), 20)
+            # 이전 화면의 디스크 캐시만 가진 첫 조회는 반드시 전체 페이지를 채운다.
+            reopened = read('recent', known=known)
+            self.assertNotIn('liveTail', reopened)
+            self.assertEqual(sum(map(sync.primary, reopened['index'])), 20)
+
+            # 데스크톱에는 없는 가이드가 저장본 마지막 40개 밖으로 밀려난 경우.
+            extra = [{'id': f'later-{i}', 'type': 'commandExecution', 'command': str(i)} for i in range(55)]
+            missing = {**guide, 'id': 'saved-guide', 'input': [{'type': 'text', 'text': 'recorded only'}]}
+            native = {**active, 'items': [*active['items'], *extra]}
+            active = {**active, 'items': [*active['items'], missing, *extra]}
+            revision = [1, 2, 102, 102, 102]
+            with session.condition:
+                session.state = {**session.state, 'turns': [native]}
+                session.changed()
+            history.reset_mock()
+            activity = {'live': {'userMessages': {'saved-guide': None}}}
+            with (patch.object(self.bridge.store, 'live_rollout_activity', return_value=activity),
+                  patch.object(self.bridge.store, 'history_revision', return_value=revision)):
+                recovered = read(mode, **args)
+            self.assertEqual([row['text'] for row in recovered['rows'] if row['role'] == 'user'],
+                             ['new guide', 'recorded only'])
+            self.assertEqual([call.kwargs['item_limit'] for call in history.call_args_list], [40, 140])
+
+            # 데스크톱이 긴 현재 턴의 끝만 제공할 때는 이미 확인한 해당 턴 길이를 활용한다.
+            active = {**active, 'items': [*active['items'], *(
+                {'id': f'long-{i}', 'type': 'commandExecution', 'command': str(i)} for i in range(800))]}
+            with session.condition:
+                last = {**active, 'items': active['items'][-15:], 'itemsPagination': {'hasLoadedOldest': False}}
+                session.state = {**session.state, 'turns': [last]}
+                session.changed()
+            revision = [1, 2, 103, 103, 103]
+            loaded = read(mode, **args)
+            self.assertEqual(loaded['liveInput'], anchor)
+            revision = [1, 2, 104, 104, 104]
+            history.reset_mock()
+            repeated = read(mode, **args)
+            self.assertEqual([row['key'] for row in repeated['index']], [row['key'] for row in loaded['index']])
+            self.assertEqual(len(history.call_args_list), 1)
+            self.assertLess(history.call_args.kwargs['item_limit'], 1000)
+            # 최신 읽기 도중에 과거 조회가 더 작은 창을 게시해도 같은 원본의
+            # 완전한 현재 턴은 한 번에 응답하고 과거 조회의 저장본은 건드리지 않는다.
+            session.set_history(saved(thread, turn_limit=2, item_limit=40))
+            revision = [1, 2, 105, 105, 105]
+            def concurrent_save(sid, **limits):
+                response = saved(sid, **limits)
+                session.set_history(saved(sid, turn_limit=2, item_limit=40))
+                return response
+            with (patch.object(self.bridge.store, 'history', side_effect=concurrent_save) as concurrent,
+                  patch.object(self.bridge.store, 'history_revision', return_value=revision)):
+                separate = read(mode, **args)
+            self.assertEqual(concurrent.call_count, 1)
+            self.assertTrue(separate['liveTail'])
+            self.assertEqual(separate['liveInput'], anchor)
+            self.assertEqual(len(session.history_state['turns'][-1]['items']), 40)
+            self.assertEqual([row['key'] for row in separate['index']], [row['key'] for row in loaded['index']])
+            session.set_history(saved(thread, turn_limit=2, item_limit=1000))
+            # 과거 조회가 공용 저장본을 좁힌 직후에도, 화면에 있던 묶음은 독립적으로 복원한다.
+            key = repeated['turns'][-1]['processes'][-1]['key']
+            latest = read('process', key=key, after='latest')
+            self.assertIsNotNone(latest['previous'])
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                for cursor in ({'before': latest['previous']}, {'after': 'latest'}):
+                    session.set_history(saved(thread, turn_limit=2, item_limit=40))
+                    with session.sync_history_lock:
+                        chunk = pool.submit(read, 'process', key=key, **cursor).result(3)
+                        previous = pool.submit(read, 'process', key=key, before=chunk['previous'], limit=100).result(3)
+                        again = pool.submit(read, 'process', key=key, before=previous['previous'], limit=100).result(3)
+                    self.assertEqual(len(chunk['rows']), 20)
+                    end = 800 if 'after' in cursor else 780
+                    self.assertEqual([row['text'] for row in again['rows'] + previous['rows'] + chunk['rows']],
+                                     [str(n) for n in range(end-220, end)])
+
+            # 독립 응답에서 새 가이드와 직후 작업이 처음 보인 경우에는 공용 창에 새 키가 없다.
+            revision = [1, 2, 106, 106, 106]
+            added = {**guide, 'id': 'new-input', 'input': [{'type': 'text', 'text': 'another guide'}]}
+            active = {**active, 'items': [*active['items'], added, *(
+                {'id': f'after-{i}', 'type': 'commandExecution', 'command': str(i)} for i in range(40))]}
+            with session.condition:
+                session.state = {**session.state, 'turns': [{**last, 'items': active['items'][-15:]}]}
+                session.changed()
+            with (patch.object(self.bridge.store, 'history', side_effect=concurrent_save),
+                  patch.object(self.bridge.store, 'history_revision', return_value=revision)):
+                changed = read(mode, **args)
+            changed_key = changed['turns'][-1]['processes'][-1]['key']
+            self.assertNotEqual(changed_key, key)
+            self.assertNotIn(changed_key, session.sync_timeline.process_groups)
+            history.reset_mock()
+            with (patch.object(self.bridge.store, 'history_revision', return_value=revision),
+                  ThreadPoolExecutor(max_workers=1) as pool, session.sync_history_lock):
+                last_page = pool.submit(read, 'process', key=changed_key, after='latest').result(3)
+                prev = pool.submit(read, 'process', key=changed_key, before=last_page['previous']).result(3)
+            self.assertEqual([row['text'] for row in prev['rows'] + last_page['rows']], [str(i) for i in range(40)])
+            self.assertEqual(history.call_count, 1)
+
+    def test_running_process_previous_page_bypasses_busy_range_reader(self):
+        thread = test_bridge.THREAD
+        items = [raw_example()[0]['items'][0], *({'id': str(i), 'type': 'commandExecution', 'command': str(i)}
+                                                  for i in range(56))]
+        self.fixture.state.update(turns=[{'turnId': 'run', 'status': 'inProgress', 'items': items}],
+                                  threadRuntimeStatus={'type': 'active'})
+        session = self.bridge.session(thread)
+        def read(mode, **options):
+            return self.bridge.timeline_read(thread, 'sync', sync_mode=mode, **options)
+
+        initial = read('recent')
+        group = initial['turns'][-1]['processes'][0]['key']
+        # 원본이 갱신돼도 최신 작업 한 페이지를 읽는 일이 화면의 과거 커서를 지우면 안 된다.
+        with session.condition:
+            session.changed()
+        page = read('process', key=group, after='latest')
+        self.assertIsNotNone(page['previous'])
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with session.sync_history_lock:
+                earlier = pool.submit(read, 'process', key=group, before=page['previous'], limit=100).result(2)
+        self.assertEqual([row['text'] for row in earlier['rows'] + page['rows']], [str(i) for i in range(56)])
+
     def test_recent_keeps_recovered_process_cursor_when_the_rollout_grows(self):
         thread = test_bridge.THREAD
         question = {'id': 'question', 'type': 'userMessage', 'content': [{'type': 'text', 'text': 'Question'}]}
