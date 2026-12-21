@@ -12,6 +12,35 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class PackagingArgumentsTests(unittest.TestCase):
+    def test_build_keeps_custom_library_paths_but_excludes_old_gateways(self):
+        from scripts.desktop_build_env import linux_build_env
+        old = '/tmp/Bridge App/resources/gateway/_internal'
+        env = {'LD_LIBRARY_PATH': f'{old}/:/opt/toolchain/lib:{old}',
+               'LD_LIBRARY_PATH_ORIG': old, 'LANG': 'ko_KR.UTF-8'}
+        self.assertEqual(linux_build_env(env), {'LD_LIBRARY_PATH': '/opt/toolchain/lib', 'LANG': 'ko_KR.UTF-8'})
+        self.assertEqual(env['LD_LIBRARY_PATH_ORIG'], old)
+        self.assertEqual(linux_build_env({'LD_LIBRARY_PATH': old}), {})
+        for value in (f'{old};/opt/custom/lib', f'/opt/custom/lib;{old}'):
+            self.assertEqual(linux_build_env({'LD_LIBRARY_PATH': value}),
+                             {'LD_LIBRARY_PATH': '/opt/custom/lib'})
+        clean = {'LD_LIBRARY_PATH': '/usr/local/lib:/opt/local/lib'}
+        self.assertEqual(linux_build_env(clean), clean)
+
+    def test_rejects_mismatched_bundled_libpython_before_packaging(self):
+        from scripts.desktop_build_env import check_libpython
+        with tempfile.TemporaryDirectory() as tmp:
+            lib = Path(tmp) / 'libpython3.12.so.1.0'
+            bundle = Path(tmp) / '_internal'
+            bundle.mkdir()
+            lib.write_bytes(b'new')
+            with self.assertRaisesRegex(RuntimeError, 'libpython'):
+                check_libpython(bundle, lib)
+            (bundle / lib.name).write_bytes(b'old')
+            with self.assertRaisesRegex(RuntimeError, 'libpython'):
+                check_libpython(bundle, lib)
+            (bundle / lib.name).write_bytes(lib.read_bytes())
+            check_libpython(bundle, lib)
+
     def test_generated_metadata_declares_the_runtime_data_format_for_version_switching(self):
         from bridge.features.updates import gateway
         tree = ast.parse((ROOT/'scripts/build-desktop.py').read_text())

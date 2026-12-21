@@ -20,7 +20,14 @@ module.exports=async context=>{
   const tunnel=JSON.parse(fs.readFileSync(path.join(bundled,'version.json'),'utf8'));
   const lock=JSON.parse(fs.readFileSync(path.join(root,'scripts/cloudflared-lock.json'),'utf8'));
   if(tunnel.platform!==platform||tunnel.arch!==({x64:'amd64',arm64:'arm64'}[arch])||tunnel.version!==lock.version)throw Error('Bundled cloudflared does not match the target; rebuild the gateway.');
-  fs.accessSync(path.join(bundled,platform==='win32'?'cloudflared.exe':'cloudflared'),fs.constants.R_OK);
+  const binary=path.join(bundled,platform==='win32'?'cloudflared.exe':'cloudflared');
+  fs.accessSync(binary,fs.constants.R_OK);
+  // macOS pins the .tgz archive. Linux and Windows pin the executable itself.
+  if(platform==='linux'||platform==='win32'){
+    const asset=platform==='win32'?`cloudflared-windows-${tunnel.arch}.exe`:`cloudflared-linux-${tunnel.arch}`;
+    const digest=require('node:crypto').createHash('sha256').update(fs.readFileSync(binary)).digest('hex');
+    if(digest!==tunnel.sha256||digest!==lock.assets?.[asset])throw Error('Bundled cloudflared SHA-256 mismatch; rebuild the gateway.');
+  }
   fs.accessSync(path.join(bundled,'LICENSE'),fs.constants.R_OK);
   if(platform==='win32'){
     const conpty=path.join(root,'dist/gateway/_internal/conpty');

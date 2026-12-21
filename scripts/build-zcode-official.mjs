@@ -11,6 +11,9 @@ const tools = resolve(process.argv[3] || join(root, '.tmp/zcode-official-build-t
 const revision = 'a9fe401eede6e6e5e01be9048679c206fe6f02d9';
 if (execFileSync('git', ['rev-parse', 'HEAD'], { cwd: source, encoding: 'utf8' }).trim() !== revision)
   throw Error('The official source checkout does not match the audited revision');
+const zod = JSON.parse(await readFile(join(tools, 'zod/package.json'), 'utf8'));
+if (zod.name !== 'zod' || zod.version !== '4.6.7')
+  throw Error('Install zod@4.6.7 in the official ZCode build tools directory');
 const { build } = await import(pathToFileURL(join(tools, 'esbuild/lib/main.js')));
 const output = join(root, 'desktop/features/zcode-official/vendor');
 await mkdir(output, { recursive: true });
@@ -29,6 +32,8 @@ export { ensureAgentV4ConnectionHandshake } from './packages/ui/src/v4/agentV4Co
   nodePaths: [tools], metafile: true, write: false, minify: true,
   legalComments: 'eof', define: { 'import.meta.env': '{"PROD":true}' },
   plugins: [{ name: 'official-workspace-packages', setup(api) {
+    // 원본 저장소의 node_modules가 빌드 명세에 기록한 Zod를 가리지 않도록 한다.
+    api.onResolve({ filter: /^zod$/ }, () => ({ path: join(tools, 'zod/index.js') }));
     api.onResolve({ filter: /^@\// }, args => ({ path: join(source, 'packages/ui/src', args.path.slice(2).replace(/\.js$/, '.ts')) }));
     api.onResolve({ filter: /^@zcode\// }, async args => {
       const [, name, ...subpath] = args.path.split('/');
@@ -48,6 +53,6 @@ await copyFile(join(tools, 'zod/LICENSE'), join(output, 'LICENSE.zod'));
 await writeFile(join(output, 'manifest.json'), JSON.stringify({ repository: 'https://github.com/zai-org/ZCode', revision,
   sha256: createHash('sha256').update(bytes).digest('hex'),
   sourceFiles: Object.keys(result.metafile.inputs).filter(path => path.startsWith('packages/')).sort(),
-  dependencies: { zod: JSON.parse(await readFile(join(tools, 'zod/package.json'), 'utf8')).version },
+  dependencies: { zod: zod.version },
 }, null, 2) + '\n');
 console.log('Built official ZCode protocol bundle: ' + bytes.length + ' bytes');

@@ -35,6 +35,6 @@ KaTeX 스크립트, 스타일 및 글꼴은 그대로 저장됩니다. `katex/`�
 
 ## PDF.js
 
-- 고정 버전：5.6.205（Apache-2.0，보다 `pdfjs/LICENSE`）。
+- 고정 버전은 6.5.438입니다. 라이선스는 Apache-2.0이며 `pdfjs/LICENSE`에서 확인할 수 있습니다.
 - 파일：legacy `pdfjs/pdf.min.mjs`、동일한 버전 `pdfjs/pdf.worker.min.mjs`、`pdfjs/cmaps/` 및 `pdfjs/standard_fonts/`。
 - CMap 표준 글꼴과 별도로 라이센스를 디렉토리에 보관하십시오. 모든 리소스는 게이트웨이와 함께 배포되며 사용되지 않습니다. CDN。모듈 worker 동시에 업데이트되어야 하며 중국어, 스캔 페이지, 혼합 페이지 크기, 텍스트 선택 및 휴대폰을 확인해야 합니다. WebView 호환성. 세부정보 보기[PDF/HTML 합의](../../.agents/notes/implemented/feature/2026-10-13-pdf-html-preview-and-source-mode.md)。

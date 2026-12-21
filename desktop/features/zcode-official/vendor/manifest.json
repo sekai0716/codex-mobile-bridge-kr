@@ -1,7 +1,7 @@
 {
   "repository": "https://github.com/zai-org/ZCode",
   "revision": "a9fe401eede6e6e5e01be9048679c206fe6f02d9",
-  "sha256": "d69d3e5008284bf683f8cf5f7da7865ef22a7d9cbc4e1771ce06f845257c5b9a",
+  "sha256": "e0fdabc0e8b7991685f4dee5084ff3d0df80c6f656964e07b0b1ae2feb8fc107",
   "sourceFiles": [
     "packages/client/src/webRemoteControlAcknowledgedRelayBatchQueue.ts",
     "packages/client/src/webRemoteControlAcknowledgedRelayDeadline.ts",
@@ -316,6 +316,6 @@
     "packages/ui/src/v4/transport.ts"
   ],
   "dependencies": {
-    "zod": "4.6.5"
+    "zod": "4.6.7"
   }
 }

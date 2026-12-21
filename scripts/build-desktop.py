@@ -5,14 +5,17 @@ import json
 import platform
 import subprocess
 import sys
+import sysconfig
 from importlib.metadata import distribution
 from pathlib import Path
 import certifi
 root = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(root))
 from bridge.features.updates.gateway import DATA_FORMAT
-subprocess.run([sys.executable, str(root/'scripts/build-client-helpers.py')], check=True)
-subprocess.run([sys.executable, str(root/'scripts/bundle-cloudflared.py')], check=True)
+from scripts.desktop_build_env import check_libpython, linux_build_env
+build_env = linux_build_env(os.environ) if sys.platform == 'linux' else None
+subprocess.run([sys.executable, str(root/'scripts/build-client-helpers.py')], check=True, env=build_env)
+subprocess.run([sys.executable, str(root/'scripts/bundle-cloudflared.py')], check=True, env=build_env)
 if sys.platform == 'win32':
     subprocess.run([sys.executable, str(root/'scripts/bundle-conpty.py')], check=True)
 command = [sys.executable, '-m', 'PyInstaller', '--noconfirm', '--clean', '--onedir', '--name', 'codex-mobile-gateway',
@@ -50,8 +53,12 @@ command.append(str(root/'desktop.py'))
 # PyInstaller isolated, but pass the unchanged argument list over stdin.
 subprocess.run([sys.executable, '-c',
                 'import json,sys;from PyInstaller.__main__ import run;run(json.load(sys.stdin))'],
-               input=json.dumps(command[3:]), text=True, cwd=root, check=True)
+               input=json.dumps(command[3:]), text=True, cwd=root, check=True, env=build_env)
 source = root/'dist/codex-mobile-gateway'
+if sys.platform == 'linux':
+    libdir, soname = sysconfig.get_config_vars('LIBDIR', 'INSTSONAME')
+    if libdir and soname and '.so' in soname and (Path(libdir) / soname).is_file():
+        check_libpython(source/'_internal', Path(libdir) / soname)
 import shutil
 shutil.rmtree(root/'dist/gateway', ignore_errors=True)
 source.rename(root/'dist/gateway')

@@ -1,0 +1,2 @@
+# The distributed bundle must retain the exact npm bytes, including line endings.
+web/vendor/mermaid/mermaid.min.js binary

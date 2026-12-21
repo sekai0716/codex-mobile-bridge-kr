@@ -136,7 +136,7 @@
   }
 
   window.BridgeMermaidRenderer = {
-    version:'10.9.8',
+    version:'13.0.0',
     render(source, options = {}) {
       const result = queue.then(() => renderOne(source, options));
       queue = result.catch(() => {});

@@ -20,6 +20,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 from bridge.api.assets import STATIC, served_asset_bytes  # noqa: E402
 from bridge.api.html_preview import SHELL_PATH as HTML_SHELL, SHELL_FILE as HTML_FILE, SHELL_CSP as HTML_CSP  # noqa: E402
+from bridge.api import mermaid_render  # noqa: E402
 from bridge.api.visualize import shell_bytes as visualize_shell, SHELL_CSP as VISUALIZE_CSP  # noqa: E402
 
 WEB = ROOT / 'web'
@@ -58,6 +59,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = urlsplit(self.path).path
+        if path == mermaid_render.SHELL_PATH:
+            origin = f'http://127.0.0.1:{self.server.server_port}'
+            self.output(mermaid_render.shell_bytes(WEB), 'text/html; charset=utf-8',
+                        policy=mermaid_render.shell_csp(origin))
+            return
         if path == HTML_SHELL:
             self.output((WEB / HTML_FILE).read_bytes(), 'text/html; charset=utf-8', policy=HTML_CSP)
             return
@@ -166,7 +172,7 @@ class Handler(BaseHTTPRequestHandler):
             if case == 'fast':
                 body = re.sub(rb'<link[^>]+data-bridge-href[^>]*>|<script[^>]+data-bridge-src[^>]*></script>', b'', body)
                 body = body.replace(b'</body>', b'<script data-bridge-src="/__ready.js"></script></body>')
-        elif path.endswith('.js'):
+        elif path.endswith('.js') and path not in mermaid_render.SCRIPT_PATHS:
             if case == 'runtime' and path == '/i18n.js':
                 body = b'throw new ReferenceError("synthetic runtime failure");\n' + body
             body += ('\nwindow.__startupTest.executed.push(' + json.dumps(path) + ');').encode()

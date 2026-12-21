@@ -737,6 +737,17 @@ test('Linux smoke cleanup preserves unexpected stop errors',async()=>{
     throw Error('owned gateway failed to stop');
   }),/failed to stop/);
 });
+test('Electron rebuild uses the tar API supported by its node-gyp header installer',()=>{
+  const {createRequire}=require('node:module');
+  const rebuild=createRequire(require.resolve('@electron/rebuild'));
+  const gyp=createRequire(rebuild.resolve('node-gyp'));
+  const expected=rebuild('node-gyp/package.json').dependencies.tar;
+  assert.ok(gyp('semver').satisfies(gyp('tar/package.json').version,expected),'tar must match node-gyp');
+  const runner=rebuild('node-gyp')();
+  runner.parseArgv(['node','node-gyp','install']);
+  assert.equal(runner.todo[0].name,'install');
+  assert.equal(typeof runner.commands.install,'function');
+});
 test('packaging rejects a gateway from another architecture, OS or version',async()=>{
   const fs=require('node:fs/promises'),os=require('node:os'),{Arch}=require('builder-util');
   const verify=require('../scripts/verify-build.cjs'),root=await fs.mkdtemp(path.join(os.tmpdir(),'gateway-build-'));
@@ -755,13 +766,21 @@ test('packaging rejects a gateway from another architecture, OS or version',asyn
     await write(valid);
     const bundled=path.join(root,'dist/gateway/_internal/cloudflared');
     await fs.mkdir(bundled,{recursive:true});await fs.mkdir(path.join(root,'scripts'));
-    await fs.writeFile(path.join(root,'scripts/cloudflared-lock.json'),JSON.stringify({version:'fixture'}));
-    await fs.writeFile(path.join(bundled,'version.json'),JSON.stringify({platform:'linux',arch:'arm64',version:'fixture'}));
+    const sha256=require('node:crypto').createHash('sha256').update('fixture').digest('hex');
+    const tunnel={platform:'linux',arch:'arm64',version:'fixture',sha256};
+    await fs.writeFile(path.join(root,'scripts/cloudflared-lock.json'),JSON.stringify({version:'fixture',assets:{'cloudflared-linux-arm64':sha256}}));
+    await fs.writeFile(path.join(bundled,'version.json'),JSON.stringify(tunnel));
     await fs.writeFile(path.join(bundled,'cloudflared'),'fixture');await fs.writeFile(path.join(bundled,'LICENSE'),'license');
     await verify(context);
-    await fs.writeFile(path.join(bundled,'version.json'),JSON.stringify({platform:'linux',arch:'amd64',version:'fixture'}));
+    await fs.writeFile(path.join(bundled,'cloudflared'),'replaced');
+    await assert.rejects(verify(context),/cloudflared SHA-256/);
+    const changed=require('node:crypto').createHash('sha256').update('replaced').digest('hex');
+    await fs.writeFile(path.join(bundled,'version.json'),JSON.stringify({...tunnel,sha256:changed}));
+    await assert.rejects(verify(context),/cloudflared SHA-256/);
+    await fs.writeFile(path.join(bundled,'cloudflared'),'fixture');
+    await fs.writeFile(path.join(bundled,'version.json'),JSON.stringify({...tunnel,arch:'amd64'}));
     await assert.rejects(verify(context),/cloudflared/);
-    await fs.writeFile(path.join(bundled,'version.json'),JSON.stringify({platform:'linux',arch:'arm64',version:'fixture'}));
+    await fs.writeFile(path.join(bundled,'version.json'),JSON.stringify(tunnel));
     await fs.unlink(path.join(root,'dist/gateway/codex-mobile-gateway'));
     await assert.rejects(verify(context),/ENOENT/);
   }finally{await fs.rm(root,{recursive:true,force:true});}
@@ -781,8 +800,9 @@ test('Windows packaging requires the complete locked ConPTY pair',async()=>{
     await fs.writeFile(path.join(root,'dist/gateway/codex-mobile-gateway.exe'),'fixture');
     for(const name of ['claude-bridge-helper.exe','codex-quit-helper.exe','codex-launcher.exe'])
       await fs.writeFile(path.join(runtime,'client-helpers',name),'fixture');
-    await fs.writeFile(path.join(root,'scripts/cloudflared-lock.json'),JSON.stringify({version:'fixture'}));
-    await fs.writeFile(path.join(runtime,'cloudflared/version.json'),JSON.stringify({platform:'win32',arch:'amd64',version:'fixture'}));
+    const sha256=require('node:crypto').createHash('sha256').update('fixture').digest('hex');
+    await fs.writeFile(path.join(root,'scripts/cloudflared-lock.json'),JSON.stringify({version:'fixture',assets:{'cloudflared-windows-amd64.exe':sha256}}));
+    await fs.writeFile(path.join(runtime,'cloudflared/version.json'),JSON.stringify({platform:'win32',arch:'amd64',version:'fixture',sha256}));
     await fs.writeFile(path.join(runtime,'cloudflared/cloudflared.exe'),'fixture');
     await fs.writeFile(path.join(runtime,'cloudflared/LICENSE'),'fixture');
     const conpty=path.join(runtime,'conpty');

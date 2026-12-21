@@ -1,5 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
 import { createRelay } from '../desktop/features/zcode-official/runtime.mjs';
 import { connectProtocol } from '../desktop/features/zcode-official/protocol.mjs';
 import { ChannelServer, ProxyChannel, ServiceChannels, Emitter,
@@ -9,6 +11,15 @@ const link = 'https://zcode.z.ai/remote/v4?sid=fixture-device&mid=fixture-machin
 const hello = { kind: 'hello', protocolVersion: 3, connectionId: 'fixture-connection',
   clientMode: 'web-remote-replayable', deliveryProfile: 'replayable', serverTime: Date.now(),
   capabilities: { nativeDialogs: false, localTerminal: false, binaryFrames: false, compression: 'none' }, auth: {} };
+
+test('official RPC bundle matches the manifest and the reviewed Zod release', async () => {
+  const dir = new URL('../desktop/features/zcode-official/vendor/', import.meta.url);
+  const manifest = JSON.parse(await readFile(new URL('manifest.json', dir), 'utf8'));
+  const bundle = (await readFile(new URL('zcode-official.mjs', dir), 'utf8')).replace(/\r\n/g, '\n');
+  assert.equal(manifest.dependencies.zod, '4.6.7');
+  assert.ok(bundle.includes('major:4,minor:6,patch:7'), 'the compiled bundle must include Zod 4.6.7');
+  assert.equal(createHash('sha256').update(bundle).digest('hex'), manifest.sha256);
+});
 
 function fixture({ owned = true, wrongBridge = false, large = false, incompatible = false, offlineReads = 0 } = {}) {
   let socket, server, relay, socketCount = 0, clientHello, deviceReads = 0;

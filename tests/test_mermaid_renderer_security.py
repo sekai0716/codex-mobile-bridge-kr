@@ -1,5 +1,6 @@
 """The Mermaid engine only runs in a fixed, authenticated sandboxed page."""
 import http.client
+import hashlib
 import unittest
 from pathlib import Path
 
@@ -7,6 +8,17 @@ import test_bridge as support
 from bridge.api.mermaid_render import shell_bytes, shell_csp
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+class MermaidDistributionTests(unittest.TestCase):
+    def test_known_bundle_matches_cache_version_and_contains_no_legacy_renderer(self):
+        vendor = ROOT / 'web/vendor/mermaid'
+        data = (vendor / 'mermaid.min.js').read_bytes()
+        self.assertEqual(hashlib.sha256(data).hexdigest(),
+                         'bf855332d909c8a5ec994c173e012110dea009ff1fc5d562cd736a76d4971bc5')
+        self.assertIn("version:'13.0.0'", (ROOT / 'web/shared/mermaid-renderer.js').read_text())
+        for legacy in (b'DOMPurify 3.4.2', b'js-yaml 4.1.0', b'0.16.45'):
+            self.assertFalse(legacy in data, legacy)
 
 
 class GatewayMermaidTests(unittest.TestCase):

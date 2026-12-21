@@ -15,7 +15,7 @@
       if (source.length > 65536 || /%%\s*\{|^\s*---\s*$/m.test(source))
         throw Error('Diagram configuration or size is unsupported');
       mermaid.initialize({startOnLoad:false, securityLevel:'strict', theme:theme === 'dark' ? 'dark' : 'default',
-        htmlLabels:false, flowchart:{htmlLabels:false}, maxTextSize:65536, maxEdges:500});
+        maxTextSize:65536, maxEdges:500});
       const result = await mermaid.render('bridge-mermaid-' + instance + '-' + ++sequence, source);
       if (typeof result.svg !== 'string' || result.svg.length > 2_000_000)
         throw Error('Diagram output is too large');
