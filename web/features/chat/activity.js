@@ -129,6 +129,7 @@ function chatNodesWithTurnCompletions(container,nodes,rows,{viewport,following=t
   for(const turn of turns.values()){
     const process=turn.rows.filter(({row,index})=>chatTurnProcessRow(row)&&
       (turn.answerIndex===undefined||index<turn.answerIndex));
+    for(const {row} of process)if(row.kind==='syncProcessPage')(turn.processKeys??=new Set()).add(row.processKey);
     if(turn.status==='completed'&&!process.length)continue;
     const running=turn.status==='inProgress',stopped=chatTurnStopped(turn.status);
     const locate=running&&!!turn.answerKey&&process.length>0;
@@ -139,7 +140,9 @@ function chatNodesWithTurnCompletions(container,nodes,rows,{viewport,following=t
     const key='turn-completion:'+turn.id;
     const foldable=process.length>0&&(turn.status==='completed'&&!!turn.answerKey||stopped&&!turn.answerKey);
     const control=existing.get(key)||document.createElement('button');
-    const finished=control.__chatTurn?.status==='inProgress'&&turn.status==='completed';
+    const previous=control.__chatTurn;
+    const wasOpen=previous?control.getAttribute('aria-expanded')!=='false':null;
+    const finished=previous?.status==='inProgress'&&turn.status==='completed';
     control.type='button';control.className='chat-turn-completion';control.dataset.key=key;control.__chatTurn=turn;
     control.classList.toggle('chat-turn-locator',locate);
     if(control.__chatAnswer!==turn.answerKey||running)control.__chatProcessOpen=undefined;
@@ -183,6 +186,7 @@ function chatNodesWithTurnCompletions(container,nodes,rows,{viewport,following=t
       const text=label+(foldable?(open?' ▴':' ▾'):locate?' ▾':'');
       if(control.textContent!==text)control.textContent=text;
       if(control.getAttribute('aria-label')!==label)control.setAttribute('aria-label',label);
+      return open;
     };
     const toggle=open=>{
       control.__chatProcessOpen=open;control.__chatRetained=false;update();
@@ -194,9 +198,13 @@ function chatNodesWithTurnCompletions(container,nodes,rows,{viewport,following=t
       if(locate){processNodes.find(node=>!node.hidden)?.scrollIntoView({block:'start'});return;}
       toggle(!(control.__chatProcessOpen??stopped));
     };
-    update();
+    const open=update();
     chatTurnClocks(control,running&&live?()=>{label=chatTurnCompletionLabel(turn,{live:true})||runningLabel;update();}:null);
-    if(finished&&foldable&&!control.__chatProcessOpen)onDisclosure?.(turn.id,false);
+    // 최종 답변이 나중에 오면 상태가 같아도 기록이 접히거나 다시 보일 수 있다.
+    // 사용자가 선택한 펼침 상태는 뒤늦게 추가되거나 교체된 묶음에도 적용한다.
+    const added=control.__chatProcessOpen!==undefined&&turn.processKeys&&
+      [...turn.processKeys].some(key=>!previous?.processKeys?.has(key));
+    if(wasOpen!==null&&(wasOpen!==open||added))onDisclosure?.(turn.id,open);
     if(processNodes.length)before.set(processNodes[0].dataset.key,control);
     else after.set(nodeForKey(turn.last)?.dataset.key??turn.last,control);
   }

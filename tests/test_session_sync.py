@@ -1010,6 +1010,100 @@ class CodexProviderSyncTests(unittest.TestCase):
                 earlier = pool.submit(read, 'process', key=group, before=page['previous'], limit=100).result(2)
         self.assertEqual([row['text'] for row in earlier['rows'] + page['rows']], [str(i) for i in range(56)])
 
+    def test_confirmed_completed_process_does_not_queue_behind_old_history(self):
+        thread = test_bridge.THREAD
+        items = [raw_example()[0]['items'][0], *({'id': str(i), 'type': 'commandExecution',
+                 'command': str(i), 'status': 'completed'} for i in range(145))]
+        self.fixture.state.update(turns=[{'turnId': 'done', 'status': 'completed', 'items': items}],
+                                  threadRuntimeStatus={'type': 'idle'})
+        session = self.bridge.session(thread)
+        def read(mode, **options):
+            return self.bridge.timeline_read(thread, 'sync', sync_mode=mode, **options)
+        group = read('recent')['turns'][-1]['processes'][0]['key']
+        with ThreadPoolExecutor(max_workers=1) as pool, session.sync_history_lock:
+            first = pool.submit(read, 'process', key=group, limit=100).result(2)
+            last = pool.submit(read, 'process', key=group, after=first['next'], limit=100).result(2)
+        self.assertIsNone(last['next'])
+        self.assertEqual([row['text'] for row in first['rows'] + last['rows']], [str(i) for i in range(145)])
+        self.opened_desktop.assert_not_called()
+
+    def test_slow_file_lookup_during_completed_read_does_not_block_live_process(self):
+        thread = test_bridge.THREAD
+        done, active = raw_example()[:2]
+        active.update(status='inProgress', items=active['items'][:2])
+        self.fixture.state.update(turns=[done, active], threadRuntimeStatus={'type': 'active'})
+        self.bridge.session(thread)
+        def read(mode, **options):
+            return self.bridge.timeline_read(thread, 'sync', sync_mode=mode, **options)
+        turns = read('recent')['turns']
+        first, latest = (turn['processes'][0]['key'] for turn in turns[-2:])
+        entered, release = threading.Event(), threading.Event()
+        def delayed_files(*args):
+            if threading.current_thread().name.startswith('finished-files'):
+                entered.set()
+                if not release.wait(6):
+                    raise TimeoutError('file test not released')
+            return {}
+        with (ThreadPoolExecutor(max_workers=1, thread_name_prefix='finished-files') as saved,
+              ThreadPoolExecutor(max_workers=1) as live, patch('bridge.app.service.artifact_paths', delayed_files)):
+            historical = saved.submit(read, 'process', key=first)
+            try:
+                self.assertTrue(entered.wait(2))
+                page = live.submit(read, 'process', key=latest, after='latest').result(2)
+                self.assertEqual(page['rows'][0]['turnId'], active['turnId'])
+            finally:
+                release.set()
+            self.assertEqual(historical.result(2)['rows'][0]['turnId'], done['turnId'])
+
+    def test_completed_process_rechecks_source_owner_and_partial_turns(self):
+        thread = test_bridge.THREAD
+        self.fixture.state['turns'] = raw_example()
+        session = self.bridge.session(thread)
+        def read(mode, **options):
+            return self.bridge.timeline_read(thread, 'sync', sync_mode=mode, **options)
+        initial = read('recent')
+        turn = initial['turns'][-1]
+        key = turn['processes'][0]['key']
+        projection = session.sync_timeline
+        owner, revision = projection.meta['syncProcessSource']
+        for change in [{'syncPartialTurns': {turn['id']}}, {'syncStaleSource': True},
+                       {'syncProcessSource': (('other', 0), revision)}, {'syncProcessSource': (owner, 'obsolete')}]:
+            with self.subTest(fields=change.keys()), patch.dict(projection.meta, change), \
+                    patch.object(self.bridge, '_sync_history_source', wraps=self.bridge._sync_history_source) as history:
+                page = read('process', key=key)
+                self.assertTrue(any(row['text'] == 'echo' for row in page['rows']))
+                history.assert_called_once()
+        original = self.bridge._timeline_projection
+        def changed(*args, **kwargs):
+            value = original(*args, **kwargs)
+            if kwargs.get('recent_process'):
+                with session.condition:
+                    session.changed()
+                value['rows'] = []
+            return value
+        with patch.object(self.bridge, '_timeline_projection', side_effect=changed):
+            self.assertTrue(read('process', key=key)['rows'])
+
+    def test_process_wait_includes_reacquiring_the_index_before_cursor_validation(self):
+        thread = test_bridge.THREAD
+        session = self.bridge.session(thread)
+        trace = {'wait_ms': 125.0}
+        with patch('bridge.app.service.time') as clock, self.assertRaises(sync.SyncCursorChanged):
+            clock.monotonic.side_effect = [10.0, 10.25]
+            self.bridge._timeline_projection(session, thread, 'sync', 'process', None, False,
+                                             {'key': 'no-such-group'}, recent_process=True,
+                                             recent_sequence=-1, process_trace=trace)
+        self.assertEqual(trace['wait_ms'], 375.0)
+
+    def test_process_failure_diagnostics_do_not_record_chat_data(self):
+        with patch.object(self.bridge, 'session', side_effect=TimeoutError('private reason')), \
+                self.assertLogs('bridge.app.service', level='WARNING') as log:
+            with self.assertRaises(TimeoutError):
+                self.bridge.timeline_read('private thread', 'sync', sync_mode='process',
+                                          key='private key', before='private cursor')
+        self.assertRegex(log.output[0], 'direction=earlier path=session outcome=timeout wait_ms=.* elapsed_ms=')
+        self.assertNotIn('private', log.output[0])
+
     def test_recent_keeps_recovered_process_cursor_when_the_rollout_grows(self):
         thread = test_bridge.THREAD
         question = {'id': 'question', 'type': 'userMessage', 'content': [{'type': 'text', 'text': 'Question'}]}

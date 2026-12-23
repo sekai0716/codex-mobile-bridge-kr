@@ -6221,14 +6221,46 @@ class Bridge:
 
     def timeline_read(self, thread_id, mode='page', **options):
         sync_mode = options.pop('sync_mode', None)
+        if sync_mode != 'process':
+            return self._read_timeline(thread_id, mode, sync_mode, options)
+        started = time.monotonic()
+        trace = {'path': 'session', 'wait_ms': 0.0}
+        direction = ('earlier' if options.get('before') else 'latest' if options.get('after') == 'latest'
+                     else 'later' if options.get('after') else 'first')
+        outcome = 'error'
+        try:
+            result = self._read_timeline(thread_id, mode, sync_mode, options, trace)
+            outcome = 'ok'
+            return result
+        except history_sync.SyncCursorChanged:
+            outcome = 'cursor_changed'
+            raise
+        except TimeoutError:
+            outcome = 'timeout'
+            raise
+        except (OSError, StoreUnavailable, RemoteUnavailable):
+            outcome = 'source_unavailable'
+            raise
+        finally:
+            # 기록의 내용, 요청 주소와 채팅 식별자는 로그에 남기지 않는다.
+            elapsed = (time.monotonic() - started) * 1000
+            if outcome != 'ok' or elapsed >= 1000:
+                logging.getLogger(__name__).warning(
+                    'Chat process sync direction=%s path=%s outcome=%s wait_ms=%.1f elapsed_ms=%.1f',
+                    direction, trace['path'], outcome, trace['wait_ms'], elapsed)
+
+    def _read_timeline(self, thread_id, mode, sync_mode, options, trace=None):
         recent_started = time.monotonic() if sync_mode == 'recent' and self.local else None
         session = (self.session(thread_id, background=True, attach=False) if sync_mode
                    else self.session(thread_id, background=True))
         recover_live_process = False
-        if sync_mode == 'process' and (options.get('after') == 'latest' or self.local and options.get('before')):
+        if sync_mode == 'process' and (options.get('after') == 'latest' or self.local):
             # The live process button is served from its confirmed current
             # index even when a separate history range is being reconstructed.
+            waiting = time.monotonic()
+            trace['path'] = 'recent'
             with session.recent_lock:
+                trace['wait_ms'] = (time.monotonic() - waiting) * 1000
                 projection = session.sync_timeline
                 group = projection.process_groups.get(options['key'])
                 partial = group and (group[0]['turnId'] in projection.meta.get('syncPartialTurns', ()) if self.local
@@ -6237,19 +6269,40 @@ class Bridge:
                 # 별도의 전체 기록 조회가 끝나기를 기다릴 필요가 없다.
                 before = options.get('before')
                 source = projection.meta.get('syncProcessSource')
+                sequence = projection.sequence
                 with session.condition:
                     owner = self._recent_process_owner(session)
                     hint = self._live_window(session) if self.local else None
-                    recover_live_process = bool(hint and options['key'] in hint.groups)
-                if (group and not partial and group[-1].get('turnStatus') == 'inProgress'
-                        and (not before or source and source[0] == owner and any(row['key'] == before for row in group))):
-                    try:
-                        return self._timeline_projection(session, thread_id, mode, sync_mode, None, False,
-                                                         options, recent_process=True)
-                    except history_sync.SyncCursorChanged:
-                        # 과거 조회가 저장본의 일부만 게시한 사이에도 실행 중인 묶음을
-                        # 복원한다. 최근 화면과 과거 범위 양쪽의 읽기 대기열을 피한다.
-                        recover_live_process = recover_live_process or bool(self.local and source and source[0] == owner)
+                    live_read = bool(before or options.get('after') == 'latest')
+                    recover_live_process = bool(live_read and hint and options['key'] in hint.groups)
+                    # 완료된 작업은 동일한 연결에서 읽은 온전한 턴과 같은 원본일 때만 재사용한다.
+                    finished = (self.local and group and not partial and group[-1].get('turnStatus') == 'completed'
+                                and group[-1].get('turnCompletionKnown') is not False and owner and source
+                                and source[0] == owner and source[1] is not None and not projection.meta.get('syncStaleSource')
+                                and session.sequence == sequence)
+                running = (live_read and group and not partial and group[-1].get('turnStatus') == 'inProgress'
+                           and (not before or source and source[0] == owner and any(row['key'] == before for row in group)))
+            # 파일 경로 확인은 네트워크 드라이브를 기다릴 수 있다. 투영 자체가
+            # 잠금을 다시 잡고 색인을 확인하며, 파일 조회 중에는 최신 창을 놓아 둔다.
+            if running or finished:
+                try:
+                    result = self._timeline_projection(session, thread_id, mode, sync_mode, None, False,
+                                                       options, recent_process=True, recent_sequence=sequence,
+                                                       process_trace=trace)
+                except history_sync.SyncCursorChanged:
+                    # 과거 조회가 저장본의 일부만 게시한 사이에도 실행 중인 묶음을 복원한다.
+                    recover_live_process = recover_live_process or bool(running and self.local and source and source[0] == owner)
+                else:
+                    valid_source = running
+                    if finished:
+                        try:
+                            valid_source = self.store.history_revision(thread_id) == source[1]
+                        except (OSError, StoreUnavailable, RemoteUnavailable):
+                            valid_source = False
+                    with session.condition:
+                        if valid_source and self._recent_process_owner(session) == owner and (
+                                running or session.sequence == sequence):
+                            return result
         if sync_mode == 'watch':
             sync_revision, _, _, _ = self._sync_history_source(session, sync_mode, options)
             self._refresh_async(session)
@@ -6269,13 +6322,18 @@ class Bridge:
             source_lock = session.sync_history_lock
         # 같은 화면 인덱스에 늦게 끝난 요청이 이전 스냅샷을 덮지 않게 한다.
         # 최신과 과거 조회는 서로의 디스크·SSH 읽기가 끝날 때까지 기다리지 않는다.
+        if trace is not None:
+            trace['path'] = 'live_history' if recover_live_process else 'history'
+            waiting = time.monotonic()
         with source_lock:
+            if trace is not None:
+                trace['wait_ms'] += (time.monotonic() - waiting) * 1000
             sync_revision, sync_view, observation, history_evidence = (self._sync_history_source(session, sync_mode, options)
                                                                         if sync_mode else (None, None, None, None))
             source_ready = time.monotonic() if recent_started is not None else None
             result = self._timeline_projection(session, thread_id, mode, sync_mode, sync_revision, goal_available, options,
                                                sync_view=sync_view, observation=observation,
-                                               history_evidence=history_evidence)
+                                               history_evidence=history_evidence, process_trace=trace)
         if recent_started is not None:
             finished = time.monotonic()
             if finished - recent_started >= 1:
@@ -6285,7 +6343,8 @@ class Bridge:
         return result
 
     def _timeline_projection(self, session, thread_id, mode, sync_mode, sync_revision, goal_available, options,
-                             *, recent_process=False, sync_view=None, observation=None, history_evidence=None):
+                             *, recent_process=False, recent_sequence=None, sync_view=None, observation=None,
+                             history_evidence=None, process_trace=None):
         conversation = options.get('projection') == 'conversation' or mode == 'process' or bool(sync_mode)
         use_recent = sync_mode == 'recent' or recent_process
         if mode == 'detail':
@@ -6305,7 +6364,11 @@ class Bridge:
                 saved = self._saved_history(session)
                 session.set_history(saved)
         index_lock = session.recent_lock if use_recent else session.timeline_lock
+        if process_trace is not None:
+            waiting = time.monotonic()
         with index_lock:
+            if process_trace is not None:
+                process_trace['wait_ms'] += (time.monotonic() - waiting) * 1000
             stale_source = False
             if history_evidence is not None:
                 try:
@@ -6324,6 +6387,8 @@ class Bridge:
                 projection = Timeline(session.tool_image_cache)
             else:
                 projection = session.sync_timeline if use_recent else session.history_timeline if sync_mode else session.timeline
+            if recent_process and (projection.sequence != recent_sequence or options['key'] not in projection.process_groups):
+                raise history_sync.SyncCursorChanged('The process group has moved')
             if sync_view is not None:
                 display = sync_view
             else:

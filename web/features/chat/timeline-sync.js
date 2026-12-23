@@ -267,11 +267,11 @@ class ChatTimelineSync {
     this.needsRefill=true;this.hasMore=false;this.before=null;
     this.paint({history:true});this.host.syncNotice?.();this.wake?.();
   }
-  async read(mode,params={},source='manual',signal,canStore){
+  async read(mode,params={},source='manual',signal,canStore,onProgress){
     signal??=mode==='body'?(this.bodyReads??=new AbortController()).signal:this.abort?.signal;
     const revision=this.clearRevision;
     let page;
-    try{page=await window.BridgeChatSync.read(this.target,mode,params,source,()=>this.active()&&!signal?.aborted&&revision===this.clearRevision,signal,canStore);}
+    try{page=await window.BridgeChatSync.read(this.target,mode,params,source,()=>this.active()&&!signal?.aborted&&revision===this.clearRevision,signal,canStore,onProgress);}
     catch(error){
       if(mode==='body'&&source==='manual'&&error.code==='sync_cursor_changed'&&!signal?.aborted&&
           revision===this.clearRevision&&this.active())this.refreshBodySource(params);
@@ -681,13 +681,17 @@ class ChatTimelineSync {
     }
     const overlap=input.some(row=>prior.some(previous=>previous.key===row.key));
     this.rows=mergeChatSyncRows(prior,input,{older:history,range,current,olderBefore});
-    const activeKeys=new Set(this.rows.map(row=>row.key));
+    const positions=new Map(),answers=new Map();
+    for(const [index,row] of this.rows.entries()){
+      positions.set(row.key,index);
+      if(row.role==='assistant'&&chatFinalAnswer(row))answers.set(row.turnId,index);
+    }
     const openReplacements=new Set(),expandedAliases=new Set();
-    for(const [key,group] of this.processes)if(!activeKeys.has(key)){
+    for(const [key,group] of this.processes)if(!positions.has(key)){
       const status=this.turns.get(group.turnId)?.status;
       // 입력이 확정되면 직후 작업만 새 커서에서 다시 연다. 다른 묶음은 펼치지 않는다.
       if(group.open&&aliases?.has(key))expandedAliases.add(aliases.get(key).key);
-      if(!cached&&(!history||range)&&deleted.has(key)&&group.open&&(status==='completed'||chatTurnStopped(status)))
+      if(!cached&&(!history||range)&&deleted.has(key)&&group.open&&!group.afterAnswer&&(status==='completed'||chatTurnStopped(status)))
         openReplacements.add(group.turnId);
       this.cancelProcess(group);this.processes.delete(key);
     }
@@ -698,7 +702,7 @@ class ChatTimelineSync {
         this.turns.set(turn.id,{...previous,...turn,completionKnown:unknown?false:turn.completionKnown});
       }
       for(const descriptor of turn.processes||[]){
-        if(!activeKeys.has(descriptor.key))continue;
+        if(!positions.has(descriptor.key))continue;
         const group=this.processes.get(descriptor.key)||{rows:[],turnId:turn.id,open:expandedAliases.has(descriptor.key)};
         if(!history||!group.cursor||!keepCurrent(descriptor.key)){
           if(group.cursor&&group.cursor!==descriptor.processCursor){
@@ -719,6 +723,17 @@ class ChatTimelineSync {
         }
         this.processes.set(descriptor.key,group);
       }
+    }
+    // 완료 버튼은 최종 답변 앞의 작업만 접는다. 뒤에 붙은 메모리 출처 등은 별도로 읽는다.
+    for(const [key,group] of this.processes){
+      const answer=answers.get(group.turnId),index=positions.get(key);
+      group.beforeAnswer=answer!==undefined&&index<answer;
+      if(group.afterAnswer&&group.beforeAnswer&&this.turns.get(group.turnId)?.status==='completed'){
+        this.cancelProcess(group);
+        group.open=false;
+      }
+      group.afterAnswer=answer!==undefined&&index>answer;
+      if(group.afterAnswer){group.open=true;group.closedByUser=false;}
     }
     if(openReplacements.size){
       // 최근 페이지는 삭제를 확정하지 않는다. 뒤따르는 범위 조회가 이전 그룹을
@@ -778,24 +793,38 @@ class ChatTimelineSync {
     this.processProjectionDirty=false;
   }
   refreshRunning(){
+    let repaint=false;
     for(const [key,group] of this.processes){
       const turn=this.turns.get(group.turnId),status=turn?.completionKnown===false&&turn.status==='completed'?undefined:turn?.status;
-      if(status==='inProgress')group.open=true;
-      if(group.denied||group.error==='recent'&&group.failedVersion===group.version)continue;
-      // 완료본은 처음부터 정방향으로 읽는다. 이전 실행본의 역방향 조회가
-      // 끝나지 않거나 실패해도 새 버전의 첫 페이지를 막지 않게 한다.
-      if(status==='completed'&&group.runningWindow&&group.loadedVersion!==group.version&&
-         !group.recovering&&!this.target.offline&&(group.backfill||group.loading?.direction==='earlier'||group.error==='earlier')){
+      if(status==='inProgress')group.open=group.wasRunning=true;
+      // 권한 거부 등으로 조회를 보류해도 상태 전환은 그 시점에 처리한다.
+      // 그래야 다음 감시 응답이 사용자의 새 수동 재시도를 취소하지 않는다.
+      const ended=group.wasRunning&&(status==='completed'||chatTurnStopped(status));
+      if(ended)group.wasRunning=false;
+      if(group.denied||group.recovering||!group.open&&group.closedByUser)continue;
+      // 화면은 중단된 작업과 최종 답변이 없는 완료 기록을 처음부터 펼쳐 둔다.
+      const folded=status==='completed'&&group.beforeAnswer;
+      if(chatTurnStopped(status)||status==='completed'&&!folded)group.open=true;
+      const hadError=!!group.error;
+      // 내용 버전에는 완료 상태가 포함되지 않는다. 전환 시 한 번만 실패한 실행본을
+      // 정리하고, 이미 보이는 행은 완료본의 첫 페이지가 확인될 때까지 유지한다.
+      if(ended&&!this.target.offline&&(group.loading||group.backfill||group.error||group.previous||group.next)){
+        repaint||=this.processLoading(group)||!!group.previous||!!group.next;
         this.cancelProcess(group);
-        group.error=null;
+        group.error=null;group.loadedVersion=null;group.previous=null;group.next=null;
+        group.edgePrefix=null;group.latestPrefixes=null;
       }
+      if(group.error==='recent'&&group.failedVersion===group.version)continue;
+      // 새 버전이 느림 표시 이후에 도착해도 진행 중이던 조회의 만료를 기다리지 않는다.
+      if(group.loading?.slow&&group.loading.latest&&group.loading.version!==group.version&&group.loading.restart?.())continue;
       if((status==='inProgress'||chatTurnStopped(status)&&group.runningWindow)&&group.loadedVersion!==group.version){
         this.readProcess(key,'recent',this.target.offline?'manual':'live');
-      }else if(status!=='inProgress'&&!group.loadedVersion&&(status!=='completed'||!this.rows.some(row=>
-        row.turnId===group.turnId&&chatFinalAnswer(row)))){
+      }else if(status!=='inProgress'&&!group.loadedVersion&&!folded){
         this.readProcess(key,'recent','manual');
       }
+      repaint||=hadError&&!group.error;
     }
+    if(repaint)this.paint({process:true});
   }
   // 최신 창이 이동해도 앞쪽 기록이 같으면 이미 읽은 범위와 진행 중인 조회를 유지한다.
   joinProcessWindow(group,page){
@@ -816,7 +845,7 @@ class ChatTimelineSync {
     if(prior&&prefixes)group.rows=[];
     return false;
   }
-  async readProcess(key,direction,source='manual',retry=false){
+  async readProcess(key,direction,source='manual',retry=null){
     const group=this.processes.get(key);
     if(!group?.cursor||group.denied||group.recovering&&group.error||this.host.cached&&!this.target.offline||!this.active())return;
     // 이전 경계를 검증할 수 있을 때만 최신 요청과 이전 요청을 하나씩 병행한다.
@@ -824,6 +853,12 @@ class ChatTimelineSync {
     const slot=backfill?'backfill':'loading',previous=group[slot],version=group.version;
     if(group.backfill&&direction!=='recent')return;
     if(previous&&(source!=='live'||direction!=='recent'||previous.direction==='recent'||previous.version===version))return;
+    if(direction==='recent'&&group.error===direction&&group.failedVersion!==version){
+      clearTimeout(group.retryTimer);
+      group.error=null;
+    }
+    // 자동으로 교체한 요청도 같은 페이지 순회에 속한다. 수동 재시도는 새로 시작한다.
+    const seen=retry?.seen??group.filling?.seen;
     const controller=new AbortController();
     const loading=group[slot]={direction,version,controller};
     previous?.controller.abort();
@@ -834,15 +869,34 @@ class ChatTimelineSync {
     const current=()=>!controller.signal.aborted&&this.active()&&group[slot]===loading&&
       group.cursor===query.key&&this.processes.get(key)===group;
     const sameEdge=page=>!backfill||group.previous===query.before&&page?.processPrefixes?.[query.before]===group.edgePrefix;
-    // 느린 조회도 계속 받을 수 있게 둔다. 사용자가 직접 다시 시도할 때만 해당 조회를 교체한다.
-    const slow=setTimeout(()=>{
+    loading.latest=query.after==='latest';
+    // 한 번의 무응답에 한해 교체한다. 연속 갱신마다 취소하면 느린 연결에서 한 페이지도 끝나지 않는다.
+    loading.restart=()=>{
+      if(retry||!current()||!group.open||group.denied||group.recovering||group.error===direction||
+         this.target.offline||window.OfflineChatReader?.enabled||this.nativeNetworkAvailable===false)return false;
+      group[slot]=null;group.filling=null;
+      controller.abort();
+      void this.readProcess(key,direction,source,{seen});
+      this.paint({process:true});
+      return true;
+    };
+    let slow;
+    const watchProgress=()=>{
+      clearTimeout(slow);
       if(!current())return;
-      loading.slow=true;
-      if(group.open)this.paint({process:true});
-    },4000);
+      if(loading.slow){loading.slow=false;this.paint({process:true});}
+      slow=setTimeout(()=>{
+        if(!current())return;
+        if(loading.latest&&group.version!==version&&loading.restart())return;
+        loading.slow=true;
+        if(group.open)this.paint({process:true});
+        if(!retry&&!this.target.offline)slow=setTimeout(loading.restart,4000);
+      },4000);
+    };
+    watchProgress();
     try{
       const page=await this.read('process',query,source,controller.signal,
-        result=>current()&&group.version===version&&sameEdge(result));
+        result=>current()&&group.version===version&&sameEdge(result),watchProgress);
       if(!current())return;
       if(!page){
         // 첫 페이지가 폐기되면 이전·다음 커서도 없다. 빈 묶음 안에 다시 읽을 경로를 남긴다.
@@ -855,6 +909,9 @@ class ChatTimelineSync {
       const currentVersion=group.version===version;
       if(!sameEdge(page))
         throw Object.assign(Error('Process history changed'),{code:'sync_cursor_changed'});
+      // 교체한 요청은 이전 채우기 루프의 반복 검사 밖에서 끝날 수 있다.
+      if(direction==='earlier'&&query.before&&page.previous===query.before||
+         direction==='later'&&query.after&&page.next===query.after)throw Error('Process page did not advance');
       // 같은 그룹의 최근 결과는 표시하되, 갱신된 버전의 삭제와 페이지 경계까지 확정하지 않는다.
       if(!currentVersion&&!backfill&&query.after!=='latest')return;
       const joined=currentVersion&&direction==='recent'&&this.joinProcessWindow(group,page);
@@ -907,7 +964,7 @@ class ChatTimelineSync {
         // 최신 페이지와 이전 페이지가 병행돼도 권한 거부는 다른 요청의 복구로 지우지 않는다.
         if(denied){
           group.denied=true;group.recovering=false;
-          clearTimeout(group.retryTimer);
+          this.cancelProcess(group);
         }else if(error.code==='sync_cursor_changed'){
           group.previous=null;group.next=null;group.loadedVersion=null;group.recovering=true;
           group.edgePrefix=null;group.latestPrefixes=null;
@@ -923,7 +980,7 @@ class ChatTimelineSync {
                group.error!==direction||group[slot]||window.OfflineChatReader?.enabled)return;
             if(direction==='earlier'&&group.previous!==query.before||direction==='later'&&group.next!==query.after)return;
             group.error=null;
-            void this.readProcess(key,direction,'manual',true);
+            void this.readProcess(key,direction,'manual',{seen});
             this.paint({process:true});
           },800);
         }
@@ -934,15 +991,15 @@ class ChatTimelineSync {
       if(group[slot]===loading){
         const wasLoading=this.processLoading(group);
         group[slot]=null;
-        if(group.open&&!group.filling&&!group.error)void this.fillProcess(key);
+        if(group.open&&!group.filling&&!group.error)void this.fillProcess(key,seen);
         this.settleProcessProjection(key,group,wasLoading);
       }
     }
   }
-  async fillProcess(key){
+  async fillProcess(key,seen=new Set()){
     const group=this.processes.get(key);
     if(!group||group.filling||group.loading||group.backfill||group.error)return;
-    const filling=group.filling={},seen=new Set();
+    const filling=group.filling={seen};
     try{
       while(group.open&&group.filling===filling&&this.processes.get(key)===group&&this.active()&&(!this.host.cached||this.target.offline)){
         const direction=group.loadedVersion!==group.version?'recent':group.previous?'earlier':group.next?'later':null;
@@ -966,14 +1023,16 @@ class ChatTimelineSync {
   }
   processAction(key,direction){
     const group=this.processes.get(key);if(!group)return;
-    const slot=group.backfill?.slow?'backfill':group.loading?.slow?'loading':null;
-    if(!slot&&!group.error&&(group.backfill||group.loading||group.filling))return;
+    const stalled=['loading','backfill'].filter(slot=>group[slot]?.slow);
+    if(!stalled.length&&!group.error&&(group.backfill||group.loading||group.filling))return;
     clearTimeout(group.retryTimer);
-    const requested=group.error||(slot?group[slot].direction:direction);
-    if(slot&&!group.error){
-      const stalled=group[slot];
+    // 한 버튼에 두 방향이 함께 표시된다. 멈춘 요청만 취소하고 최신 창이 확인한 경계에서 과거를 잇는다.
+    const requested=group.loading?.slow&&group.loading.direction==='recent'?'recent':
+      group.error||group[stalled[0]]?.direction||direction;
+    for(const slot of stalled){
+      const read=group[slot];
       group[slot]=null;group.filling=null;
-      stalled.controller.abort();
+      read.controller.abort();
     }
     const lostCursor=requested==='earlier'&&!group.previous||requested==='later'&&!group.next;
     group.open=true;group.recovering=false;group.recoveredAt=null;
@@ -985,10 +1044,11 @@ class ChatTimelineSync {
     const status=this.turns.get(turnId)?.status;
     let reset=false;
     for(const [key,group] of this.processes){
-      if(group.turnId!==turnId)continue;
+      if(group.turnId!==turnId||group.afterAnswer)continue;
       if(!open&&this.processLoading(group))reset=true;
       if(open&&!group.open&&(group.loading?.slow||group.backfill?.slow))reset=true;
       group.open=open;
+      group.closedByUser=!open&&chatTurnStopped(status);
       if(!open&&status==='completed'&&(group.runningWindow||group.loading||group.backfill)){
         group.rows=[];group.previous=null;group.next=null;group.runningWindow=false;group.loadedVersion=null;
         group.provisional=null;
@@ -1063,6 +1123,7 @@ class ChatTimelineSync {
   resume(){
     this.liveInput=null;
     for(const group of this.processes.values())if(group.open&&group.error&&!group.denied){
+      this.processProjectionDirty=true;
       group.error=null;group.loadedVersion=null;group.previous=null;group.next=null;group.recoveredAt=null;
       group.edgePrefix=null;group.latestPrefixes=null;
     }
@@ -1099,6 +1160,12 @@ class ChatTimelineSync {
           // 네트워크가 계속 온라인이어도 이전 네트워크의 요청은 취소하고 현재 채팅만 갱신한다.
           if(networkChanged){recoverRecent=true;this.cancelReads({refreshProcessView:true});}
           this.resume();
+          // 복귀 직후 최신 대화 조회가 느려도 펼쳐 둔 작업의 중단된 페이지는 바로 잇는다.
+          for(const [key,group] of this.processes){
+            if(!group.open||group.denied||group.recovering)continue;
+            void this.fillProcess(key);
+            this.processProjectionDirty||=this.processLoading(group);
+          }
         }
       }
       if(active)this.settleCancelledProcessView();

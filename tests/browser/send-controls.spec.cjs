@@ -1242,9 +1242,10 @@ test('new Codex work appears while the browser still waits for an older process 
   await expect(page.getByText('Superseded history',{exact:true})).toHaveCount(0);
 });
 
-test('foreground recovery clears a cancelled process spinner without needing a fresh chat page',async({page})=>{
+for(const manual of [false,true])test('foreground recovery clears a cancelled process spinner without needing a fresh chat page: '+
+  (manual?'manual retry after a second stall':'automatic resume'),async({page})=>{
   await prepare(page,[],true);
-  await page.evaluate(()=>{
+  await page.evaluate(manual=>{
     const fixture=sendControlsFixture,fetchBefore=window.fetch,turnId='cancelled-process-turn';
     const progress=(key,text)=>({key,text,turnId,role:'assistant',kind:'agentMessage',phase:'commentary',order:2,version:key});
     const input={key:'process-input',turnId,role:'user',kind:'userMessage',order:0,version:'input',text:'Current input'};
@@ -1266,7 +1267,7 @@ test('foreground recovery clears a cancelled process spinner without needing a f
           if(!query.get('before'))return Promise.resolve(response({
             rows:[progress('current-work','Visible current work')],previous:'previous-work'
           }));
-          if(++fixture.continuations===1)return new Promise((_,reject)=>{
+          if(++fixture.continuations===1||manual&&fixture.continuations===2)return new Promise((_,reject)=>{
             options.signal.addEventListener('abort',()=>{
               fixture.cancelledContinuation=true;
               reject(new DOMException('aborted','AbortError'));
@@ -1280,7 +1281,7 @@ test('foreground recovery clears a cancelled process spinner without needing a f
     const rows=[input,process];
     chatTimeline.sync.mergeRecent({...fixture.page(),rows,index:rows,meta:{...fixture.meta,status:'active'},
       turns:[{id:turnId,status:'inProgress',processes:[process]}],sourceVersion:'active-process-v1'});
-  });
+  },manual);
   const spinner=page.locator('#messages span.chat-process-page[role=status]');
   await expect(spinner).toBeVisible();
   await page.waitForFunction(()=>sendControlsFixture.continuations===1);
@@ -1294,12 +1295,19 @@ test('foreground recovery clears a cancelled process spinner without needing a f
     window.dispatchEvent(new Event('bridge-chat-foreground'));
   });
   await page.waitForFunction(()=>sendControlsFixture.resumeReads>0&&sendControlsFixture.resumeWatches>0);
+  const retry=page.locator('#messages button.chat-process-page:visible');
+  if(manual){
+    await expect(retry).toContainText('다시 시도',{timeout:6500});
+    await expect(retry).toBeVisible({timeout:6500});
+    await retry.click();
+  }
   await expect(spinner).toHaveCount(0);
-  await page.locator('#messages button.chat-process-page:visible').click();
   await expect(page.locator('#messages .message-body').filter({hasText:/^(Retried previous work|Visible current work)$/}))
     .toHaveText(['Retried previous work','Visible current work']);
   await expect(spinner).toHaveCount(0);
-  expect(await page.evaluate(()=>sendControlsFixture.continuations)).toBe(2);
+  await expect(retry).toHaveCount(0);
+  expect(await page.evaluate(()=>sendControlsFixture.continuations)).toBe(manual?3:2);
+  expect(await page.evaluate(()=>sendControlsFixture.writes.length)).toBe(0);
 });
 
 test('a late history range preserves a revised message after it leaves the recent window',async({page})=>{
@@ -1597,6 +1605,63 @@ test('slow process retry restarts only the missing page and ignores the original
     .toHaveText([/Recovered work/,/Current work/]);
   expect(await page.evaluate(()=>sendControlsFixture.processQueries)).toEqual(['latest','previous','previous']);
   expect(await page.evaluate(()=>sendControlsFixture.writes.length)).toBe(0);
+});
+
+for(const scenario of ['normal','stalled latest','both stalled'])test('process rows stay ordered and visible: '+scenario,async({page})=>{
+  await prepare(page,[],true);
+  await page.waitForFunction(()=>sendControlsFixture.watching&&chatTimeline.sync.watch);
+  await page.evaluate(scenario=>{
+    const f=sendControlsFixture,prior=window.fetch,turnId='ordered-progress',sync=chatTimeline.sync;
+    const input={key:'question',turnId,role:'user',kind:'userMessage',text:'Check ordering',originalQuestion:true,order:0,version:'q'};
+    const step=i=>({key:'k'+i,turnId,role:'assistant',kind:'agentMessage',phase:'commentary',text:'Step '+i,order:i,version:'r'+i});
+    const reply=data=>new Response(JSON.stringify(data),{headers:{'Content-Type':'application/json'}});
+    f.reads=[];f.late=[];
+    window.fetch=(url,options)=>{
+      const query=new URL(url,location.href).searchParams;
+      if(query.get('mode')!=='process'||query.get('key')!=='ordered')return prior(url,options);
+      const older=query.has('before'),both=scenario==='both stalled';
+      const rows=older?[step(1)]:Array.from({length:f.version+1},(_,i)=>step(i+1)).slice(both?1:0);
+      const value={index:rows,rows,previous:both&&!older?'k2':null,processPrefixes:{k2:'same'}};
+      f.reads.push(older?'older':'latest');
+      if(f.reads.length===2&&scenario!=='normal'||both&&f.reads.length===3){
+        return new Promise(resolve=>f.late.push(()=>resolve(reply({rows:[step(99)]}))));
+      }
+      return Promise.resolve(reply(value));
+    };
+    f.change=version=>{
+      f.version=version;
+      const group={turnId,key:'ordered',processCursor:'ordered',role:'activity',kind:'processPage',order:1,version:'p'+version};
+      const rows=[input,group];
+      sync.mergeRecent({...f.page(),meta:{...f.meta,status:'active'},index:rows,rows,sourceVersion:'s'+version,
+        turns:[{id:turnId,status:'inProgress',processes:[group]}]});
+    };
+    sync.clearWindow();f.change(1);
+  },scenario);
+  const messages=page.locator('#messages'),pager=messages.locator('.chat-process-page:visible');
+  await expect(messages.getByText('Step 2',{exact:true})).toBeVisible();
+  if(scenario==='both stalled')await page.waitForFunction(()=>sendControlsFixture.reads.length===2);
+  await page.evaluate(()=>sendControlsFixture.change(2));
+  if(scenario==='stalled latest'){
+    await page.waitForFunction(()=>sendControlsFixture.late.length===1);
+    await page.evaluate(()=>sendControlsFixture.change(3));
+  }
+  if(scenario==='both stalled'){
+    const retry=messages.locator('button.chat-process-page:visible');
+    await expect(retry).toBeVisible({timeout:6500});
+    await retry.click();
+  }
+  const count=scenario==='stalled latest'?4:3;
+  await expect(messages.getByText('Step '+count,{exact:true})).toBeVisible({timeout:scenario==='both stalled'?2000:6500});
+  await expect(pager).toHaveCount(0);
+  await page.evaluate(async()=>{
+    sendControlsFixture.late.forEach(finish=>finish());
+    await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+  });
+  expect((await messages.innerText()).match(/Check ordering|Step \d+/g)).toEqual(['Check ordering','Step 1','Step 2','Step 3',
+    ...(count===4?['Step 4']:[])]);
+  expect(await page.evaluate(()=>sendControlsFixture.writes.length)).toBe(0);
+  expect(await page.evaluate(()=>sendControlsFixture.reads)).toEqual(scenario==='normal'?['latest','latest']:
+    scenario==='both stalled'?['latest','older','latest','latest','older']:['latest','latest','latest']);
 });
 
 test('closing a process or cancelling its reads stops pending image retries',async({page})=>{
@@ -2550,4 +2615,38 @@ test('Codex queue count follows the original session across visibility, focus an
   await expect(badge).toHaveText('Codex 대기열 · 1');
   await badge.click();
   await expect(dialog.locator('[data-id]')).toHaveText('다른 계정의 대기 메시지');
+});
+
+test('first open recovers visible failed and completed work without a final answer',async({page})=>{
+  await prepare(page,[],true);
+  await page.waitForFunction(()=>sendControlsFixture.watching&&chatTimeline.sync.watch);
+  await page.evaluate(()=>{
+    const f=sendControlsFixture,prior=window.fetch,sync=chatTimeline.sync,rows=[],turns=[];
+    f.reads={failed:0,completed:0};
+    window.fetch=(url,options)=>{
+      const q=new URL(url,location.href).searchParams,key=q.get('key');
+      if(q.get('mode')!=='process'||!Object.hasOwn(f.reads,key))return prior(url,options);
+      if(++f.reads[key]===1)return new Promise(()=>{});
+      const row={turnId:key,key:key+'-step',role:'assistant',kind:'agentMessage',phase:'commentary',
+        text:'Recovered '+key,order:1,version:'saved'};
+      return Promise.resolve(new Response(JSON.stringify({rows:[row],index:[row]}),{headers:{'Content-Type':'application/json'}}));
+    };
+    for(const status of ['failed','completed']){
+      const group={turnId:status,key:status,processCursor:status,role:'activity',kind:'processPage',order:rows.length+1,version:'v1'};
+      rows.push({key:status+'-input',turnId:status,role:'user',kind:'userMessage',text:'Start '+status,
+        originalQuestion:true,order:rows.length,version:'q'},group);
+      turns.push({id:status,status,processes:[group]});
+    }
+    sync.clearWindow();
+    sync.mergeRecent({...f.page(),index:rows,rows,turns,sourceVersion:'first-open'});
+  });
+  const messages=page.locator('#messages');
+  await expect(messages.locator('button.chat-process-page:visible')).toHaveCount(2,{timeout:6500});
+  for(const status of ['failed','completed'])
+    await expect(messages.getByText('Recovered '+status,{exact:true})).toBeVisible({timeout:6500});
+  await expect(messages.locator('.chat-process-page:visible')).toHaveCount(0);
+  expect((await messages.innerText()).match(/(?:Start|Recovered) (?:failed|completed)/g)).toEqual([
+    'Start failed','Recovered failed','Start completed','Recovered completed']);
+  expect(await page.evaluate(()=>sendControlsFixture.reads)).toEqual({failed:2,completed:2});
+  expect(await page.evaluate(()=>sendControlsFixture.writes.length)).toBe(0);
 });

@@ -1452,6 +1452,61 @@ test('slow backfill keeps the current page and can be restarted without a late o
  assert.ok(!f.pager().pageSlow);
 });
 
+test('an exhausted older retry cannot block recovery of the latest window',async t=>{
+ t.mock.timers.enable({apis:['setTimeout']});
+ const f=scrollingProcess();t.after(()=>f.sync.dispose());
+ await f.publish();
+ const read=f.sync.read;
+ let slow;
+ f.sync.read=(mode,query,source,signal,canStore)=>{
+  if(!slow){slow=signal;return new Promise(()=>{});}
+  return read(mode,query,source,signal,canStore);
+ };
+ await f.publish(1);
+ for(let i=0;i<2;i++){
+  f.pending[i].reject(Object.assign(Error('unavailable'),{status:503}));
+  await new Promise(setImmediate);t.mock.timers.tick(800);await new Promise(setImmediate);
+ }
+ await f.publish(1);
+ t.mock.timers.tick(4000);await new Promise(setImmediate);
+ assert.equal(slow.aborted,true);
+ assert.equal(f.group().rows.at(-1).key,'k241');
+ assert.equal(f.pager().pageError,true);
+ assert.equal(f.pending.length,2);
+ f.sync.processAction('group','later');await new Promise(setImmediate);
+ assert.equal(f.reads.at(-1).before,'k220');
+ for(let i=2;i<=4;i++){f.pending[i].resolve();await new Promise(setImmediate);}
+ assert.equal(f.pager().pageVisible,false);
+ assert.deepEqual(Array.from(f.group().rows,r=>r.key),Array.from({length:242},(_,i)=>'k'+i));
+});
+
+test('one click recovers simultaneous stalled reads, including a failed older page',async t=>{
+ t.mock.timers.enable({apis:['setTimeout']});
+ for(const failed of [false,true]){
+  const f=scrollingProcess();t.after(()=>f.sync.dispose());
+  await f.publish();
+  const read=f.sync.read,stalled=Promise.withResolvers();
+  let slow;
+  f.sync.read=(mode,query,source,signal,canStore)=>{
+   if(!slow){slow=signal;return stalled.promise;}
+   return read(mode,query,source,signal,canStore);
+  };
+  await f.publish(1);
+  if(failed){f.pending[0].reject(Error('offline'));await new Promise(setImmediate);}
+  t.mock.timers.tick(4000);await new Promise(setImmediate);
+  assert.ok(f.pager().pageError||f.pager().pageSlow);
+  f.sync.processAction('group','later');await new Promise(setImmediate);
+  assert.ok(slow.aborted);
+  if(!failed)assert.ok(f.pending[0].signal.aborted);
+  assert.equal(f.group().rows.at(-1).key,'k240');
+  assert.equal(f.pager().pageSlow,false);
+  for(let i=1;i<=3;i++){f.pending[i].resolve();await new Promise(setImmediate);}
+  stalled.resolve({rows:[{key:'obsolete'}]});f.pending[0].resolve();await new Promise(setImmediate);
+  assert.deepEqual(Array.from(f.group().rows,r=>r.key),Array.from({length:241},(_,i)=>'k'+i));
+  assert.equal(f.pager().pageVisible,false);
+ }
+});
+
 test('concurrent process failures retain a denial even if the other read is transient',async t=>{
  t.mock.timers.enable({apis:['setTimeout']});
  for(const denied of ['recent','earlier']){

@@ -39,12 +39,14 @@ async function readChatSyncWithDeadline(mode,signal,load){
   try{return await Promise.race([stopped,load(controller.signal,restartDeadline)]);}
   finally{clearTimeout(timer);signal?.removeEventListener('abort',cancel);}
 }
-async function readChatSync(target,mode,params={},source='manual',isActive=chatSyncForeground,signal,canStore){
+async function readChatSync(target,mode,params={},source='manual',isActive=chatSyncForeground,signal,canStore,onProgress){
   const cache=window.BridgeChatSyncCache,offline=window.OfflineChatReader?.enabled;
   const history=source!=='prefetch'&&!offline&&cache?.beginHistoryRead?.(target.scope,mode);
   if(history)signal?.addEventListener('abort',history.close,{once:true});
   try{
-    const load=(requestSignal,onScanProgress)=>readChatSyncPage(target,mode,params,source,isActive,requestSignal,cache,{history,canStore},onScanProgress);
+    const load=(requestSignal,onScanProgress)=>readChatSyncPage(target,mode,params,source,isActive,requestSignal,cache,{history,canStore},()=>{
+      onScanProgress?.();onProgress?.();
+    });
     // 보관함의 작업·본문 조회도 응답을 기다리다 화면에 남지 않게 취소와 기한을 적용한다.
     if(!offline||mode==='process'||mode==='body')return await readChatSyncWithDeadline(mode,signal,load);
     return await load(signal);
