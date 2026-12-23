@@ -193,6 +193,7 @@ class Accounts:
         self.login_cancel = threading.Event()
         self.thread = None
         self.desktop_preparation = {'state': 'idle'}
+        self.windows_restart_mode = lambda: 'ask'
 
     @property
     def independent(self):
@@ -1081,10 +1082,13 @@ class Accounts:
                 self.state = {'phase': 'complete', 'requestId': request_id, 'targetId': row['id'],
                               'error': None, 'cliSync': {'status': 'verified'}}
                 return self.public()
-            executable = self.index.get('desktopExecutable') or DesktopApp.discover(self.runtime)
-            if not executable:
-                raise ValueError('请先在桌面端指定 Codex 桌面程序路径')
-            app = DesktopApp(executable, self.home)
+            if sys.platform == 'win32':
+                app = self._desktop_runtime_app()
+            else:
+                executable = self.index.get('desktopExecutable') or DesktopApp.discover(self.runtime)
+                if not executable:
+                    raise ValueError('请先在桌面端指定 Codex 桌面程序路径')
+                app = DesktopApp(executable, self.home)
             app.validate(self.runtime)
             ledger[request_id] = row['id']
             private_json(self.root/'requests.json', ledger)
@@ -1100,7 +1104,7 @@ class Accounts:
         if sys.platform not in SUPPORTED_PLATFORMS or getattr(self.bridge, 'host', 'local') != 'local':
             raise ValueError('此入口不支持 Codex 原生连接初始化')
         required = {'action', 'confirmed', 'tasksConfirmed', 'requestId'}
-        if (set(value) - {'acknowledgeUnavailable'} != required or value.get('confirmed') is not True
+        if (set(value) - {'acknowledgeUnavailable', 'restartPrompt'} != required or value.get('confirmed') is not True
                 or value.get('tasksConfirmed') is not True
                 or 'acknowledgeUnavailable' in value and value['acknowledgeUnavailable'] is not True):
             raise ValueError('请确认所有桌面任务已结束，并同意重启 Codex 桌面应用')
@@ -1116,6 +1120,10 @@ class Accounts:
             if self.state.get('operation') == 'desktopRuntime' and self.state.get('requestId') == request_id:
                 return self.public()
             self.assert_editable()
+            prompt = value.get('restartPrompt')
+            if 'restartPrompt' in value and (sys.platform != 'win32' or self.windows_restart_mode() != 'ask'
+                    or not isinstance(prompt, str) or not prompt or self.desktop_preparation.get('restartPrompt') != prompt):
+                raise ValueError('Codex 실행 상태가 변경되었습니다. 연결 상태를 다시 확인하세요.')
             acknowledged = value.get('acknowledgeUnavailable') is True
             if acknowledged and not (self.state.get('operation') == 'desktopRuntime'
                                      and self.state.get('phase') == 'failed'
@@ -1127,17 +1135,29 @@ class Accounts:
             app = self._desktop_runtime_app()
             app.validate(self.runtime)
             from bridge.clients.codex.desktop_runtime import validate_runtime, launcher_settings
-            validate_runtime(self.runtime)
+            validate_runtime(self._desktop_cli(app))
             launcher_settings(app.executable)
             self.state = {'phase': 'preparing', 'operation': 'desktopRuntime', 'requestId': request_id, 'error': None}
             self.phase('preparing')
-            self.thread = threading.Thread(target=self._initialize_desktop_runtime, args=(app, acknowledged), daemon=True)
+            self.thread = threading.Thread(target=self._initialize_desktop_runtime, args=(app, acknowledged),
+                                           kwargs={'expected_prompt': prompt}, daemon=True)
             self.thread.start()
             return self.public()
 
+    def _desktop_cli(self, app):
+        if sys.platform == 'win32':
+            from bridge.clients.codex.windows_recovery import desktop_cli
+            return desktop_cli(app.executable, self.runtime)
+        return self.runtime
+
     def _desktop_runtime_app(self):
         executable = self.index.get('desktopExecutable') or DesktopApp.discover(self.runtime)
-        return DesktopApp(executable or DesktopApp.scan(self.runtime, self.home), self.home)
+        if sys.platform == 'win32':
+            from bridge.clients.codex.windows_recovery import selected_executable, current_application
+            executable = selected_executable(executable, self.runtime,
+                                             sessions=getattr(self.bridge, 'desktop_sessions', None))
+        app = DesktopApp(executable or DesktopApp.scan(self.runtime, self.home), self.home)
+        return current_application(app, self.runtime) if sys.platform == 'win32' else app
 
     def prepare_shared_desktop_reconnect(self):
         """Reuse the guarded lifecycle to prepare the original desktop profile."""
@@ -1188,14 +1208,20 @@ class Accounts:
         launch_commands = commands(main) if main else {}
         for pid, identity in identities.items():
             if sys.platform == 'win32':
+                from bridge.platforms.windows.package_runtime import require_gui_identity
+                require_gui_identity(app.executable, pid)
                 record = {'processStartTime': str(identity['created'])}
             elif sys.platform == 'linux':
                 record = {'processIdentity': {key: identity[key] for key in ('bootId', 'startTicks')}}
             else:
                 record = {'processIdentity': {'uniqueId': identity['birth'][0], 'startSeconds': identity['started'][0],
                                               'startMicroseconds': identity['started'][1]}}
-            environment, _ = read_process_environment(pid, record, app.executable,
-                ('CODEX_HOME', 'CODEX_SQLITE_HOME', 'CODEX_ELECTRON_USER_DATA_PATH', 'HOME', 'USERPROFILE'))
+            names = ('CODEX_HOME', 'CODEX_SQLITE_HOME', 'CODEX_ELECTRON_USER_DATA_PATH', 'HOME', 'USERPROFILE')
+            if sys.platform == 'win32':
+                names += ('CMB_CODEX_DESKTOP_CONFIGURATION',)
+            environment, _ = read_process_environment(pid, record, app.executable, names)
+            if sys.platform == 'win32' and environment.get('CMB_CODEX_DESKTOP_CONFIGURATION'):
+                state = {**state, 'relayLaunch': True}
             user_home = environment.get('USERPROFILE' if sys.platform == 'win32' else 'HOME') or Path.home()
             home = Path(environment.get('CODEX_HOME') or Path(user_home)/'.codex').resolve()
             sqlite_home = Path(environment.get('CODEX_SQLITE_HOME') or home).resolve()
@@ -1224,7 +1250,7 @@ class Accounts:
             stop_client(descriptor, state=current, expected_identities=owners)
 
     def _initialize_desktop_runtime(self, app, acknowledged=False, *, automatic=False, cancelled=lambda: False,
-                                    allow_cold_start=True, require_shared=False):
+                                    allow_cold_start=True, require_shared=False, expected_prompt=None):
         from bridge.clients.codex.desktop_runtime import configure, connect, initialization_lock, DesktopRuntimeBusy
         from bridge.clients.codex.desktop_runtime import preparation, record_preparation, settings
         from bridge.clients.codex.app_server import AppServerUnavailable
@@ -1232,6 +1258,8 @@ class Accounts:
         descriptor = {'id': 'codex', 'installed': True, 'executable': str(app.executable), 'dataDirectory': str(self.home)}
 
         def ordinary_launch():
+            if sys.platform == 'win32':
+                return {'ordinaryLaunch': False}
             from bridge.clients.codex.desktop_runtime import enable_ordinary_launch
             try:
                 return {'ordinaryLaunch': enable_ordinary_launch(self.home, app.executable)}
@@ -1241,7 +1269,12 @@ class Accounts:
 
         try:
             with self.gate, self.bridge.account.lock, initialization_lock(self.home):
-                preparation_error = None
+                preparation_error = migration_error = None
+                if sys.platform == 'win32':
+                    from bridge.clients.codex import windows_recovery
+                    migration_error = windows_recovery.migrate_dispatcher(self.home)
+                    if not automatic and migration_error:
+                        raise ValueError('기존 Codex 시작 경로를 확인하지 못했습니다. '+migration_error)
                 if automatic:
                     if 'instance' not in self.desktop_preparation:
                         self.desktop_preparation = {'state': 'checking'}
@@ -1257,7 +1290,14 @@ class Accounts:
                         if prior and prior['state'] == 'pending':
                             record_preparation(self.home, prior['requestId'], complete=True)
                         self.desktop_preparation = {'state': 'ready', 'route':'shared', **ordinary_launch()}
+                        if migration_error:
+                            self.desktop_preparation['ordinaryLaunchError'] = migration_error
                         return False
+                    if sys.platform == 'win32':
+                        if migration_error:
+                            raise ValueError('기존 Codex 시작 경로를 확인하지 못했습니다. '+migration_error)
+                        app = windows_recovery.current_application(app, self.runtime)
+                        descriptor['executable'] = str(app.executable)
                     prior = preparation(self.home)
                     if prior and prior['state'] == 'pending':
                         self.desktop_preparation = {'state': 'failed', 'reason': '上次原生连接准备结果待核对，请在账号管理中重新准备；不会自动重复重启'}
@@ -1265,7 +1305,7 @@ class Accounts:
                     app.validate(self.runtime)
                     from bridge.clients.codex.desktop_runtime import validate_runtime, launcher_settings
                     try:
-                        validate_runtime(self.runtime)
+                        validate_runtime(self._desktop_cli(app))
                         launcher_settings(app.executable)
                     except ValueError as exc:
                         # An unsupported shared transport must not prevent an
@@ -1276,6 +1316,9 @@ class Accounts:
                         preparation_error = exc
                 state, identities = self._desktop_runtime_snapshot(app, descriptor)
                 route = None
+                if expected_prompt and (not identities or self.windows_restart_mode() != 'ask'
+                        or windows_recovery.prompt_id(next(iter(identities.values()))) != expected_prompt):
+                    raise ValueError('Codex 실행 상태가 변경되었습니다. 연결 상태를 다시 확인하세요.')
                 if sys.platform == 'win32' and state['running'] and identities:
                     from bridge.clients.codex.windows_recovery import ready_route, restart_notice
                     route = ready_route(self.home)
@@ -1289,28 +1332,41 @@ class Accounts:
                             self.phase('complete', error=None)
                         return False
                     if automatic:
-                        self.desktop_preparation = restart_notice(self.home, owner,
-                                                                  self.desktop_preparation)
-                        return True
+                        mode = self.windows_restart_mode()
+                        generation = {'pid': owner['pid'], 'created': owner['created']}
+                        if mode == 'manual' or state.get('relayLaunch') or route or preparation_error:
+                            self.desktop_preparation = restart_notice(self.home, owner, self.desktop_preparation)
+                            return True
                 if automatic and not state['running'] and not allow_cold_start:
                     self.desktop_preparation = {'state': 'waiting', 'reason': '等待 Codex 启动后自动恢复原生连接'}
                     return True
                 if preparation_error and state['running']:
                     raise preparation_error
                 try:
-                    self.bridge.assert_desktop_idle(allow_stopped_app=not state['running'], desktop_only=True,
+                    audited = self.bridge.assert_desktop_idle(allow_stopped_app=not state['running'], desktop_only=True,
                         desktop_executable=app.executable,
                         **({'timeout': 3} if automatic else {}))
+                    if (sys.platform == 'win32' and identities and audited in ('direct', 'shared')
+                            and (audited == 'shared' or not route)):
+                        self.desktop_preparation = {'state': 'ready', 'route': audited}
+                        if not automatic:
+                            self.phase('complete', error=None)
+                        return False
                 except (TaskStateUnavailable, TaskAuditIncomplete) as exc:
                     if automatic:
                         self.desktop_preparation = {'state': 'waiting', 'reason': str(exc), 'taskStateUnavailable': True}
+                        if sys.platform == 'win32' and identities:
+                            self.desktop_preparation.update(instance=generation,
+                                reason='작업 상태를 확인할 수 없어 자동 재시작을 보류했습니다. 작업을 마친 뒤 연결 초기화를 선택하세요.')
+                            if mode == 'ask':
+                                self.desktop_preparation['restartPrompt'] = windows_recovery.prompt_id(owner)
                         return True
                     if not acknowledged:
                         self.phase('failed', error=str(exc), taskStateUnavailable=True)
                         return
                     # Consent covers unknown tasks, never a new queued/unknown
                     # write or a known busy owner found by the fresh audit.
-                    self.idle(pending_only=True)
+                    self.idle(pending_only=sys.platform != 'win32')
                 except ValueError as exc:
                     if not automatic:
                         raise
@@ -1322,13 +1378,15 @@ class Accounts:
                 if automatic:
                     if self.bridge.closed.is_set() or cancelled():
                         return False
+                    if sys.platform == 'win32' and identities:
+                        self.desktop_preparation = {'state': 'waiting', 'instance': generation,
+                            'reason': 'Codex 재시작 확인을 기다리고 있습니다.',
+                            'restartPrompt': windows_recovery.prompt_id(owner)}
+                        return True
                     self.state = {'phase': 'preparing', 'operation': 'desktopRuntime', 'automatic': True,
                                   'requestId': str(uuid.uuid4()), 'error': None}
                     self.phase('preparing')
                     self.desktop_preparation = {'state': 'preparing'}
-                # This receipt must precede stop/configure/start and live beside
-                # the shared lock, not in a gateway-specific account directory.
-                record_preparation(self.home, self.state['requestId'])
                 windows_sandbox = None
                 windows_servers = []
                 if sys.platform == 'win32' and identities and not preparation_error:
@@ -1351,13 +1409,32 @@ class Accounts:
                                         windows_servers.append(owner)
                         except (OSError, ValueError, subprocess.SubprocessError):
                             pass  # An unavailable sample leaves the native policy unspecified.
-                if state['running']:
-                    final_route = ready_route(self.home) if sys.platform == 'win32' and identities else None
+                if sys.platform == 'win32' and state['running'] and identities:
+                    final_route = ready_route(self.home)
+                    if not final_route and expected_prompt:
+                        try:
+                            audited = self.bridge.assert_desktop_idle(desktop_only=True, desktop_executable=app.executable, timeout=3)
+                            if audited in ('direct', 'shared'):
+                                final_route = audited
+                        except (TaskStateUnavailable, TaskAuditIncomplete, ValueError) as exc:
+                            unknown = isinstance(exc, (TaskStateUnavailable, TaskAuditIncomplete))
+                            if not (acknowledged and unknown):
+                                self.phase('failed', error=str(exc), taskStateUnavailable=unknown)
+                                return False
                     if final_route == 'shared' or final_route == 'direct' and route is None:
                         self.desktop_preparation = {'state': 'ready', 'route': final_route}
-                        record_preparation(self.home, self.state['requestId'], complete=True)
                         self.phase('complete', error=None)
                         return False
+                    if expected_prompt:
+                        self.idle()
+                        final, final_owners = self._desktop_runtime_snapshot(app, descriptor)
+                        if (final_owners != identities or set(final['pids']) != set(state['pids'])
+                                or final.get('relayLaunch') or self.windows_restart_mode() != 'ask'
+                                or self.bridge.closed.is_set() or cancelled()):
+                            raise ValueError('Codex 실행 상태가 변경되었습니다. 연결 상태를 다시 확인하세요.')
+                # Record only actual attempts. A cancelled probe must not block a future recovery.
+                record_preparation(self.home, self.state['requestId'])
+                if state['running']:
                     self.phase('stopping')
                     stop_client(descriptor, state=current,
                                 **({'expected_identities': identities} if sys.platform in ('linux','win32') else {}))
@@ -1370,16 +1447,19 @@ class Accounts:
                     raise ValueError('Codex 桌面已被重新启动，请重新初始化连接')
                 if automatic and (self.bridge.closed.is_set() or cancelled()):
                     raise ValueError('网关已停止准备，原生连接尚未完成；请在账号管理中重新准备')
-                if not preparation_error:
-                    self.phase('applying')
-                    configure(self.home, app.executable, self.runtime,
-                              **({'windows_sandbox': windows_sandbox} if windows_sandbox is not None else {}))
-                if automatic and (self.bridge.closed.is_set() or cancelled()):
-                    raise ValueError('网关已停止准备，尚未启动 Codex；请在账号管理中重新准备')
-                self.phase('starting')
-                app.start()
-                self.phase('verifying')
-                self.wait_ready(app, native_runtime=not preparation_error)
+                recovery = (windows_recovery.recover_launch(app, lambda: self.bridge.closed.is_set() or cancelled())
+                            if sys.platform == 'win32' and not preparation_error else nullcontext())
+                with recovery:
+                    if not preparation_error:
+                        self.phase('applying')
+                        configure(self.home, app.executable, self._desktop_cli(app),
+                                  **({'windows_sandbox': windows_sandbox} if windows_sandbox is not None else {}))
+                    if automatic and (self.bridge.closed.is_set() or cancelled()):
+                        raise ValueError('网关已停止准备，尚未启动 Codex；请在账号管理中重新准备')
+                    self.phase('starting')
+                    app.start()
+                    self.phase('verifying')
+                    self.wait_ready(app, native_runtime=not preparation_error)
                 record_preparation(self.home, self.state['requestId'], complete=True)
                 self.phase('complete', error=None)
                 self.desktop_preparation = ({'state': 'failed', 'reason': str(preparation_error)}
@@ -1572,6 +1652,9 @@ class Accounts:
         before = None
         stopped = False
         try:
+            if sys.platform == 'win32':
+                from bridge.clients.codex.windows_recovery import check_account_launch
+                check_account_launch(app, self.home, self.runtime)
             before = self.snapshot_files()
             self.retain_current(before)
             folder = self.prepare(row, before)
@@ -1683,10 +1766,33 @@ class Accounts:
             def run():
                 try:
                     with self.bridge.account.lock, self.desktop_runtime_lifecycle():
-                        app = DesktopApp(backup['desktopExecutable'], self.home)
+                        app = previous = DesktopApp(backup['desktopExecutable'], self.home)
+                        rebind = None
+                        if sys.platform == 'win32':
+                            from bridge.clients.codex.windows_recovery import recovery_application
+                            app, rebind = recovery_application(app, self.home, self.runtime)
                         app.validate(self.runtime)
-                        self._stop_desktop_for_account_change(app)
+                        changed_app = previous.executable != app.executable
+                        if changed_app:
+                            # Recovery consent concerned the previous image. Never
+                            # send a quit request to an independently opened update.
+                            if previous.processes() or app.processes():
+                                raise ValueError('업데이트된 Codex를 종료한 뒤 복구하세요.')
+                        else:
+                            self._stop_desktop_for_account_change(app)
                         self.wait_stopped()
+                        if changed_app and (previous.processes() or app.processes()):
+                            raise ValueError('Codex 실행 상태가 변경되었습니다. 다시 확인하세요.')
+                        if rebind:
+                            from bridge.clients.codex.desktop_runtime import settings, configure
+                            if settings(self.home) != rebind or app.processes():
+                                raise ValueError('Codex 실행 상태가 변경되었습니다. 다시 확인하세요.')
+                            configure(self.home, app.executable, self._desktop_cli(app),
+                                      windows_sandbox=rebind.get('windowsSandboxService'))
+                        if changed_app and (previous.processes() or app.processes()):
+                            raise ValueError('Codex 실행 상태가 변경되었습니다. 다시 확인하세요.')
+                        # Windows process queries can block. Recheck file ownership
+                        # and external edits after the last query, just before writing.
                         self.require_managed_writes()
                         if 'writtenConfig' in backup and self.snapshot_files()['config.toml'] not in (backup['writtenConfig'], backup['files']['config.toml']):
                             raise ValueError('配置已被其他工具修改，禁止覆盖恢复')

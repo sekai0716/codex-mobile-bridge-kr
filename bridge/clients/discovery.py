@@ -30,6 +30,11 @@ def inventory_current(config, preferences):
             not all(isinstance(rows.get(name), dict) for name in ('codex', 'claude', 'deepseek')) or
             config.get('discoveryPreferences') != inventory_preferences(preferences)):
         return False
+    if sys.platform == 'win32':
+        from bridge.platforms.windows.package_runtime import FAMILY
+        codex = rows['codex']
+        if codex.get('packageFamilyName') == FAMILY and codex.get('applicationUserModelId') == FAMILY+'!Skydive':
+            return False
     for row in rows.values():
         if not isinstance(row, dict):
             return False
@@ -169,11 +174,14 @@ def discover_clients(preferences=None, *, platform=None, home=None, env=None, ap
                 metadata.setdefault(path, {}).update({key: value for key, value in row.items() if key != 'executable'})
             selected = preferences.get('desktopInstallation', {}) if provider == 'codex' else {}
             if explicit and selected.get('executable') == str(explicit) and selected.get('packageFamilyName'):
+                from bridge.platforms.windows.package_runtime import FAMILY, APP_ID
+                app_id = selected.get('applicationUserModelId')
+                if selected['packageFamilyName'] == FAMILY and app_id == FAMILY+'!Skydive':
+                    app_id = APP_ID  # Older inventories kept the last manifest entry for ChatGPT.exe.
                 matches = [path for path, info in metadata.items()
                            if info.get('packageFamilyName') == selected['packageFamilyName']
                            and info.get('applicationUserModelId') and
-                           (not selected.get('applicationUserModelId') or
-                            info['applicationUserModelId'] == selected['applicationUserModelId'])]
+                           (not app_id or info['applicationUserModelId'] == app_id)]
                 if len(matches) == 1:
                     candidates.insert(0, matches[0])
             candidates += list(native.candidates(provider, APP_NAMES[provider], home, env))

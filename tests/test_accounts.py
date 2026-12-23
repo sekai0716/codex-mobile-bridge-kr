@@ -399,6 +399,50 @@ class AccountsTests(unittest.TestCase):
             self.manager.recover({'confirmed':True});wait_for_account_worker(self)
         self.assertEqual(events,['restore','start']);self.assertEqual(self.manager.state['phase'],'restored')
 
+    def test_store_update_during_recovery_never_quits_a_new_desktop_or_changes_its_files(self):
+        backup = self.manager.root/'rollback.json'
+        private_json(backup, {'files':self.original,'desktopExecutable':str(self.app.executable)})
+        private_bytes(self.home/'config.toml', b'model="interrupted"')
+        before = self.manager.snapshot_files()
+        self.app.processes.return_value = []
+        new = Mock(executable=self.home/'updated/ChatGPT.exe')
+        for states in ([[907]], [[], [907]], [[], [], [907]]):
+            self.manager.phase('interrupted')
+            new.processes.side_effect = states
+            with patch('bridge.features.accounts.accounts.sys',SimpleNamespace(platform='win32')), \
+                 patch('bridge.features.accounts.accounts.DesktopApp',return_value=self.app), \
+                 patch('bridge.clients.codex.windows_recovery.recovery_application',return_value=(new,None)):
+                self.manager.recover({'confirmed':True})
+                wait_for_account_worker(self)
+            self.assertEqual(self.manager.state['phase'],'interrupted')
+            self.assertEqual(self.manager.snapshot_files(),before)
+            new.stop.assert_not_called()
+            new.start.assert_not_called()
+            self.assertTrue(backup.exists())
+
+    def test_recovery_preserves_external_edit_during_last_windows_process_probe(self):
+        backup = self.manager.root/'rollback.json'
+        private_json(backup, {'files':self.original,'desktopExecutable':str(self.app.executable),
+                              'writtenConfig':self.original['config.toml']})
+        self.app.processes.return_value = []
+        new = Mock(executable=self.home/'updated/ChatGPT.exe')
+        external = b'model="edited-during-probe"'
+        def inspect_new():
+            if new.processes.call_count == 3:
+                private_bytes(self.home/'config.toml',external)
+            return []
+        new.processes.side_effect = inspect_new
+        self.manager.phase('interrupted')
+        with patch('bridge.features.accounts.accounts.sys',SimpleNamespace(platform='win32')), \
+             patch('bridge.features.accounts.accounts.DesktopApp',return_value=self.app), \
+             patch('bridge.clients.codex.windows_recovery.recovery_application',return_value=(new,None)):
+            self.manager.recover({'confirmed':True})
+            wait_for_account_worker(self)
+        self.assertEqual(self.manager.state['phase'],'interrupted')
+        self.assertEqual((self.home/'config.toml').read_bytes(),external)
+        new.start.assert_not_called()
+        self.assertTrue(backup.exists())
+
     def test_manual_recovery_restores_files_without_the_old_profile(self):
         backup = self.manager.root/'rollback.json'
         private_json(backup, {'files': self.original, 'activeId': 'f'*32,

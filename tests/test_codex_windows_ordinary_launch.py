@@ -39,6 +39,145 @@ class WindowsOrdinaryLaunchTests(unittest.TestCase):
         self.dispatcher = {'pid':4, 'parent':2, 'image':str(self.helper), 'created':4}
         self.parent = {'pid':2, 'parent':1, 'image':os.path.normcase(str(self.application)), 'created':2}
 
+    def test_production_never_registers_a_windows_user_cli(self):
+        with patch.object(runtime.sys, 'platform', 'win32'), patch.object(codex_launch, 'install') as install:
+            self.assertFalse(runtime.enable_ordinary_launch(self.home, self.application))
+            install.assert_not_called()
+
+    def test_retire_only_matching_legacy_dispatcher_and_recheck_before_delete(self):
+        import sys
+        registry = Mock(KEY_QUERY_VALUE=1, KEY_SET_VALUE=2, REG_SZ=1)
+        from unittest.mock import MagicMock
+        registry.OpenKey.return_value = MagicMock()
+        with patch.dict(sys.modules, winreg=registry), patch.object(codex_launch,'_notify_environment') as notify, \
+             patch.object(codex_launch.local_service,'read_record',return_value=self.record), \
+             patch.object(codex_launch,'get_environment') as read:
+            read.return_value = str(self.cli)
+            self.assertFalse(codex_launch.retire_user_dispatcher(self.root))
+            read.return_value = str(self.helper)
+            registry.QueryValueEx.return_value = (str(self.cli),1)
+            self.assertFalse(codex_launch.retire_user_dispatcher(self.root))
+            registry.QueryValueEx.return_value = (str(self.helper),1)
+            self.assertTrue(codex_launch.retire_user_dispatcher(self.root))
+            self.helper.write_bytes(b'changed')
+            self.assertFalse(codex_launch.retire_user_dispatcher(self.root))
+            registry.DeleteValue.assert_called_once()
+            notify.assert_called_once()
+
+    def test_recovery_uses_registered_gui_only_after_confirmed_exit(self):
+        from bridge.clients.codex import windows_recovery as recovery
+        app = SimpleNamespace(home=(self.home/'.codex').resolve(),executable=self.application,processes=Mock(return_value=[]))
+        with patch.object(Path,'home',return_value=self.home), \
+             patch.dict(os.environ,{'SystemRoot':str(self.home)}), \
+             patch('bridge.platforms.windows.discovery_ext.application_user_model_id',return_value=APP_ID), \
+             patch.object(runtime,'wait_stopped') as wait, patch.object(recovery,'ready_route',return_value=None), \
+             patch.object(recovery.subprocess,'CREATE_NO_WINDOW',0,create=True), \
+             patch.object(recovery.subprocess,'Popen') as start:
+            with self.assertRaisesRegex(ValueError,'handshake'):
+                with recovery.recover_launch(app,lambda:False):
+                    raise ValueError('handshake')
+            wait.assert_called_once_with(app.home)
+            self.assertEqual(start.call_args.args[0][-1],'shell:AppsFolder\\'+APP_ID)
+            app.processes.return_value=[101]
+            with self.assertRaisesRegex(ValueError,'handshake'):
+                with recovery.recover_launch(app,lambda:False):
+                    raise ValueError('handshake')
+            start.assert_called_once()
+            app.processes.side_effect = [[],[102]]
+            with self.assertRaisesRegex(ValueError,'handshake'):
+                with recovery.recover_launch(app,lambda:False):
+                    raise ValueError('handshake')
+            start.assert_called_once()
+
+    def test_store_update_rebinds_verified_gui_and_cli_together(self):
+        from bridge.clients.codex.windows_recovery import current_application
+        old = SimpleNamespace(home=self.home,executable=self.home/'OpenAI.Codex_old_x64__2p2nqsd0c76g0/app/ChatGPT.exe',
+                              processes=Mock(return_value=[]))
+        with patch('bridge.platforms.windows.discovery_ext.codex_alias_target',return_value=self.application), \
+             patch('bridge.platforms.windows.discovery_ext.application_execution_alias',
+                   return_value=self.home/'chatgpt-desktop.exe') as alias:
+            self.assertEqual(current_application(old,self.cli).executable,self.application)
+            old.executable.parent.mkdir(parents=True)
+            old.executable.write_bytes(b'old')
+            self.assertEqual(current_application(old,self.cli).executable,self.application)
+            old.processes.return_value = [301]
+            with self.assertRaises(ValueError):
+                current_application(old,self.cli)
+            old.processes.return_value = []
+            stale = old.executable.parent/'resources/codex.exe'
+            stale.parent.mkdir()
+            stale.write_bytes(b'old')
+            with self.assertRaises(ValueError):
+                current_application(old,stale)
+            alias.return_value = None
+            with self.assertRaises(ValueError):
+                current_application(old,self.cli)
+
+    def test_interrupted_account_rollback_can_rebind_only_the_previous_bundled_pair(self):
+        from bridge.clients.codex.windows_recovery import recovery_application
+        old = self.home/'OpenAI.Codex_123_x64__2p2nqsd0c76g0/app/ChatGPT.exe'
+        new = self.home/'OpenAI.Codex_456_x64__2p2nqsd0c76g0/app/ChatGPT.exe'
+        previous = SimpleNamespace(executable=old,home=self.home)
+        current = SimpleNamespace(executable=new,home=self.home)
+        cli = new.parent/'resources/codex.exe'
+        cli.parent.mkdir(parents=True)
+        cli.write_bytes(b'fixture')
+        saved = {**self.config,'application':str(old),'sandboxFamily':FAMILY,'cli':str(old.parent/'resources/codex.exe')}
+        with patch('bridge.clients.codex.windows_recovery.current_application',return_value=current), \
+             patch.object(runtime,'settings',return_value=saved), patch.object(runtime,'launcher_settings'), \
+             patch.object(runtime,'validate_runtime') as validate:
+            self.assertEqual(recovery_application(previous,self.home,cli),(current,saved))
+            validate.assert_called_once_with(str(cli))
+            saved['cli'] = str(self.cli)
+            with patch.object(runtime,'launch_environment',side_effect=ValueError('stale')):
+                with self.assertRaisesRegex(ValueError,'stale'):
+                    recovery_application(previous,self.home,cli)
+
+    def test_downloaded_cli_never_becomes_the_packaged_desktop_runtime(self):
+        from bridge.clients.codex.windows_recovery import desktop_cli
+        app = self.home/'OpenAI.Codex_123_x64__2p2nqsd0c76g0/app/ChatGPT.exe'
+        bundled = app.parent/'resources/codex.exe'
+        cache = self.home/'OpenAI/Codex/bin/v1/codex.exe'
+        for path in (bundled, cache):
+            path.parent.mkdir(parents=True)
+            path.write_bytes(b'cli')
+        with patch.dict(os.environ, {'LOCALAPPDATA':str(self.home)}):
+            self.assertEqual(desktop_cli(app,cache),str(bundled))
+            with self.assertRaises(ValueError):
+                desktop_cli(app,self.cli)
+
+    def test_same_package_skydive_is_not_a_desktop_quit_target(self):
+        from bridge.platforms.windows.package_runtime import require_gui_identity
+        app = self.home/'OpenAI.Codex_123_x64__2p2nqsd0c76g0/app/ChatGPT.exe'
+        with patch('bridge.platforms.windows.package_runtime.process_app_id',side_effect=[APP_ID,FAMILY+'!Skydive']):
+            require_gui_identity(app,17)
+            with self.assertRaises(ValueError):
+                require_gui_identity(app,19)
+
+    def test_official_app_and_skydive_share_executable_but_not_launch_identity(self):
+        from bridge.platforms.windows import discovery_ext as discovery
+        (self.cli.parent/'app.asar').write_bytes(b'fixture')
+        inventory = {'packages':[{'Name':'OpenAI.Codex','InstallLocation':str(self.home),'PackageFamilyName':FAMILY}]}
+        manifest = self.home/'AppxManifest.xml'
+        entry = '<Application Id="{}" Executable="App/ChatGPT.exe"><VisualElements/></Application>'
+        with patch.object(discovery,'windows_installations',return_value=inventory):
+            for ids in (('Skydive','App'),('App','Skydive'),('Skydive',)):
+                manifest.write_text('<Package><Applications>'+''.join(entry.format(i) for i in ids)
+                                    +'</Applications></Package>', encoding='utf-8')
+                self.assertEqual(discovery.application_user_model_id(self.application), APP_ID if 'App' in ids else '')
+                candidates = list(discovery.registered_candidates('codex',inventory))
+                self.assertNotIn(FAMILY+'!Skydive', [row.get('applicationUserModelId') for row in candidates])
+
+    def test_bundled_cli_stamp_changes_when_package_registration_moves(self):
+        from bridge.platforms.windows import discovery
+        old = self.home/'OpenAI.Codex_1.2.3.4_x64__2p2nqsd0c76g0/app/resources/codex.exe'
+        with patch.object(discovery,'package_registration_fingerprint',
+                          side_effect=[{FAMILY:['first']},{FAMILY:['second']},OSError('unavailable')]):
+            before = discovery.codex_runtime_stamp(old)
+            after = discovery.codex_runtime_stamp(old,before)
+            self.assertNotEqual(before,after)
+            self.assertEqual(discovery.codex_runtime_stamp(old,after),after)
+
     def test_install_keeps_third_party_override_and_never_writes_configuration(self):
         with patch.object(codex_launch.local_service, 'directory', side_effect=lambda path,**kw:Path(path)), \
              patch.object(codex_launch, 'get_environment', return_value='/other/tool.exe'), \

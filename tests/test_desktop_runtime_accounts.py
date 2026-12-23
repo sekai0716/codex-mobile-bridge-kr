@@ -508,6 +508,103 @@ class DesktopRuntimeAccountsTests(unittest.TestCase):
         self.mocks['stop'].assert_not_called()
         self.app.start.assert_not_called()
 
+    def windows_monitor(self, mode='ask', *, relay=False):
+        self.manager.windows_restart_mode = lambda: mode
+        self.mocks['connect'].return_value = None
+        self.owner = dict(self.identity, created=1254, parent=10, session=1)
+        self.monitor_state = {**self.running, 'relayLaunch': relay}
+        snapshot = Mock(return_value=(self.monitor_state, {41:self.owner}))
+        for item in (patch.object(accounts_module, 'sys', SimpleNamespace(platform='win32')),
+                     patch.object(self.manager, '_desktop_runtime_snapshot', snapshot),
+                     patch('bridge.clients.codex.windows_recovery.migrate_dispatcher', return_value=None),
+                     patch('bridge.clients.codex.windows_recovery.dispatcher_version', return_value='unknown'),
+                     patch('bridge.platforms.windows.discovery_ext.application_user_model_id', return_value='')):
+            item.start()
+            self.addCleanup(item.stop)
+        return snapshot
+
+    def test_windows_monitor_restarts_only_after_explicit_confirmation_without_registering_a_launcher(self):
+        snapshot = self.windows_monitor()
+        snapshot.side_effect = [(self.monitor_state, {41:self.owner})]*4 + [(self.stopped, {})]
+        self.mocks['connect'].side_effect = [None, Mock(), Mock()]
+        self.bridge.assert_desktop_idle.side_effect = TaskStateUnavailable('no IPC')
+        self.assertTrue(self.manager.prepare_desktop_runtime(self.app, allow_cold_start=False))
+        self.mocks['stop'].assert_not_called()
+        self.value.update(restartPrompt=self.manager.desktop_preparation['restartPrompt'],acknowledgeUnavailable=True)
+        self.run_initialization()
+        self.assertEqual(self.manager.state['phase'],'complete')
+        self.assertFalse(self.manager.prepare_desktop_runtime(self.app, allow_cold_start=False))
+        self.assertEqual(self.bridge.assert_desktop_idle.call_count, 3)
+        self.mocks['stop'].assert_called_once()
+        self.app.start.assert_called_once()
+        self.mocks['ordinary_launch'].assert_not_called()
+        self.assertEqual(self.manager.desktop_preparation['route'], 'shared')
+
+    def test_windows_monitor_does_not_restart_a_relay_or_manual_session(self):
+        self.windows_monitor('manual')
+        self.assertTrue(self.manager.prepare_desktop_runtime(self.app))
+        self.manager.windows_restart_mode = lambda: 'ask'
+        self.monitor_state['relayLaunch'] = True
+        self.assertTrue(self.manager.prepare_desktop_runtime(self.app))
+        self.bridge.assert_desktop_idle.assert_not_called()
+        self.mocks['stop'].assert_not_called()
+
+    def test_windows_monitor_rechecks_connection_and_work_before_exit(self):
+        self.windows_monitor()
+        self.mocks['windows_route'].side_effect = [None,None,'direct']
+        self.bridge.assert_desktop_idle.side_effect = TaskStateUnavailable('unknown')
+        self.assertTrue(self.manager.prepare_desktop_runtime(self.app))
+        self.assertTrue(self.manager.desktop_preparation['taskStateUnavailable'])
+        self.value.update(restartPrompt=self.manager.desktop_preparation['restartPrompt'],acknowledgeUnavailable=True)
+        self.run_initialization()
+        self.assertEqual(self.manager.desktop_preparation['route'], 'direct')
+        self.mocks['stop'].assert_not_called()
+        self.app.start.assert_not_called()
+
+    def test_windows_idle_audit_reconnected_before_quit(self):
+        self.windows_monitor()
+        for results in (['shared'], ['direct']):
+            self.bridge.assert_desktop_idle.side_effect = results
+            self.assertFalse(self.manager.prepare_desktop_runtime(self.app))
+            self.assertEqual(self.manager.desktop_preparation['route'],results[-1])
+        self.mocks['stop'].assert_not_called()
+        self.app.start.assert_not_called()
+
+    def test_windows_prompt_cannot_override_new_work(self):
+        self.windows_monitor('ask')
+        self.bridge.assert_desktop_idle.side_effect = [TaskStateUnavailable('unknown'),
+            TaskStateUnavailable('unknown'), ValueError('active task')]
+        self.assertTrue(self.manager.prepare_desktop_runtime(self.app))
+        self.value.update(restartPrompt=self.manager.desktop_preparation['restartPrompt'],acknowledgeUnavailable=True)
+        self.run_initialization()
+        self.assertEqual(self.manager.state['phase'], 'failed')
+        self.assertIn('active task', self.manager.state['error'])
+        self.mocks['stop'].assert_not_called()
+
+    def test_windows_monitor_defers_busy_and_unknown_tasks(self):
+        self.windows_monitor()
+        for err in (TaskStateUnavailable('no IPC'),TaskAuditIncomplete('timeout'), ValueError('running')):
+            self.bridge.assert_desktop_idle.side_effect = err
+            self.assertTrue(self.manager.prepare_desktop_runtime(self.app))
+            self.assertEqual('restartPrompt' in self.manager.desktop_preparation,
+                             isinstance(err,(TaskStateUnavailable, TaskAuditIncomplete)))
+        self.mocks['stop'].assert_not_called()
+        self.app.start.assert_not_called()
+
+    def test_windows_restart_confirmation_is_bound_to_the_observed_generation(self):
+        self.windows_monitor('ask')
+        self.bridge.assert_desktop_idle.side_effect = TaskStateUnavailable('unknown')
+        self.assertTrue(self.manager.prepare_desktop_runtime(self.app))
+        token = self.manager.desktop_preparation['restartPrompt']
+        self.assertTrue(self.manager.prepare_desktop_runtime(self.app))
+        self.assertEqual(self.manager.desktop_preparation['restartPrompt'], token)
+        self.owner['created'] += 1
+        self.value.update(restartPrompt=token,acknowledgeUnavailable=True)
+        self.run_initialization()
+        self.assertEqual(self.manager.state['phase'], 'failed')
+        self.mocks['stop'].assert_not_called()
+        self.app.start.assert_not_called()
+
     def test_windows_unconfirmed_quit_never_configures_or_launches_a_second_app(self):
         self.mocks['identity'].return_value = {'pid': 41, 'image': os.path.normcase(str(self.app.executable)), 'created': 12345, 'session': 1, 'parent': 10}
         self.mocks['stop'].side_effect = ValueError('native confirmation pending')

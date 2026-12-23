@@ -76,6 +76,13 @@ def codex_runtime_stamp(executable, previous=None, env=None):
     if not executable:
         return None
     executable = Path(executable)
+    if (executable.name.lower() == 'codex.exe' and executable.parent.name.lower() == 'resources'
+            and executable.parent.parent.parent.name.casefold().startswith('openai.codex_')):
+        from .package_runtime import FAMILY
+        try:
+            return tuple(package_registration_fingerprint([FAMILY])[FAMILY])
+        except OSError:
+            return previous
     env = os.environ if env is None else env
     local = Path(env.get('LOCALAPPDATA', str(Path.home()/'AppData/Local')))
     root = local/'OpenAI/Codex/bin'

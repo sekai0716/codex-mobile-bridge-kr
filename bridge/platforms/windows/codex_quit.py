@@ -98,6 +98,10 @@ def _snapshot(executable, deadline):
             if len(kinds) > 1 or kinds and kinds[0] not in CHILD_TYPES:
                 raise ValueError(CHANGED)
             if not kinds:
+                from .package_runtime import require_gui_identity
+                if any(arg.partition('=')[0].casefold() == '--open-skydive' for arg in arguments[1:]):
+                    raise ValueError(CHANGED)
+                require_gui_identity(executable, pid)
                 main.append(pid)
         if Path(executable).name.casefold() == 'zcode.exe' and main:
             from .zcode_pipe import main_processes

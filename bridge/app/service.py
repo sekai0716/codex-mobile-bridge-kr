@@ -2093,6 +2093,9 @@ class Bridge:
                 raise TaskStateUnavailable(unknown)
             if metadata_error:
                 raise TaskStateUnavailable('无法读取 Codex 桌面和 SSH 会话，请检查连接后重试') from metadata_error
+            if desktop_only and sys.platform == 'win32':
+                # The audit itself can be the first successful reconnect.
+                return 'shared' if getattr(ipc, 'hosted', False) else 'direct'
         except TaskAuditIncomplete:
             # A stalled historical lookup must not conceal a busy snapshot
             # already delivered by another owner during this same audit.

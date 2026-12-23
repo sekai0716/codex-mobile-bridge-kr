@@ -15,6 +15,42 @@ const ClientIdentity=(()=>{
 })();
 const ClientLifecycle=(()=>{
   let sequence=0;
+  const restartModes=[['ask','재시작 전에 묻기'],['manual','수동으로만 복구']];
+  function mountRestartMode(parent,client,disabled,save,onError){
+    if(client.id!=='codex'||!restartModes.some(([id])=>id===client.codexRestartMode))return;
+    const label=document.createElement('label'),select=document.createElement('select');
+    label.className='codex-restart-mode';
+    label.textContent=BridgeI18n.t('Codex 연결이 끊겼을 때');
+    for(const [id,caption] of restartModes){
+      const option=document.createElement('option');option.value=id;option.textContent=BridgeI18n.t(caption);select.append(option);
+    }
+    select.value=client.codexRestartMode;select.disabled=!!disabled;
+    select.onchange=async()=>{
+      const mode=select.value;
+      select.disabled=true;
+      try{
+        const result=await save({action:'codex-restart-mode',mode});
+        if(result?.codexRestartMode!==mode)throw Error(BridgeI18n.t('재시작 설정을 확인할 수 없습니다.'));
+        client.codexRestartMode=mode;
+      }catch(error){select.value=client.codexRestartMode;onError(error.message);}
+      finally{select.disabled=!!disabled;}
+    };
+    label.append(select);parent.append(label);
+  }
+  const prompted=new Set();
+  function takeRestartPrompt(client){
+    const id=client?.restartPrompt;
+    if(client?.id!=='codex'||client.codexRestartMode!=='ask'||!id||!client.enabled||!client.running||
+       client.connected||!client.canInitializeDesktop||document.hidden||document.querySelector?.('dialog[open]'))return false;
+    if(prompted.has(id))return false;
+    try{
+      if(sessionStorage.getItem('codex-restart-prompt')===id)return false;
+      sessionStorage.setItem('codex-restart-prompt',id);
+    }catch{} // Some embedded web views disable session storage.
+    prompted.add(id);
+    if(prompted.size>32)prompted.delete(prompted.values().next().value);
+    return true;
+  }
   function connectionModes(client){return Array.isArray(client?.connectionModes)?client.connectionModes.filter(mode=>typeof mode?.id==='string'&&mode.id&&typeof mode.label==='string'):[];}
   function connectionModeLabel(client){return connectionModes(client).find(mode=>mode.id===client.connectionMode)?.label||'';}
   function connection(client={}){
@@ -201,6 +237,6 @@ const ClientLifecycle=(()=>{
       dialog.addEventListener('cancel',event=>{event.preventDefault();finish(null);});dialog.addEventListener('close',()=>{dialog.remove();resolve(choice);},{once:true});document.body.append(dialog);dialog.showModal();cancel.focus();
     });
   }
-  return {chooseDisable,chooseForce,chooseInitialize,mountConnectionModes,confirmConnectionMode,connectionModes,connectionModeLabel,initializationFields,codexInitialization,connection,connectWsl,request,failure,failureMessage,retryLabel,reconcile,sessionNotice};
+  return {mountRestartMode,takeRestartPrompt,chooseDisable,chooseForce,chooseInitialize,mountConnectionModes,confirmConnectionMode,connectionModes,connectionModeLabel,initializationFields,codexInitialization,connection,connectWsl,request,failure,failureMessage,retryLabel,reconcile,sessionNotice};
 })();
 if(typeof module!=='undefined')module.exports={...ClientLifecycle,ClientIdentity};

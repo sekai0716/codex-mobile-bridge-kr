@@ -18,6 +18,24 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class ClientLifecycleTests(unittest.TestCase):
+    def test_windows_codex_restart_mode_persists_without_launching_or_enabling_a_client(self):
+        manager = self.manager
+        value = {'action':'codex-restart-mode', 'mode':'ask'}
+        self.bridge.host = 'local'
+        with patch('bridge.clients.manager.sys', SimpleNamespace(platform='win32')):
+            self.assertEqual(manager.windows_restart_mode(), 'ask')
+            before = deepcopy(manager.config)
+            for mode in ('manual','ask'):
+                self.assertEqual(manager.control({**value,'mode':mode}), {'codexRestartMode':mode})
+                self.assertEqual(json.loads(manager.config_path.read_text(encoding='utf-8')),
+                                 {**before,'codexRestartMode':mode})
+            for invalid in ({**value,'mode':'invalid'},{**value,'mode':True},{**value,'enabled':True}):
+                with self.assertRaises(ValueError):
+                    manager.control(invalid)
+            self.assertEqual(manager.windows_restart_mode(), 'ask')
+        with self.assertRaises(ValueError):
+            manager.control(value)
+
     def test_codex_running_and_configured_is_not_connection_evidence(self):
         self.running = True
         self.bridge.desktop_connection_ready = Mock(return_value=False)

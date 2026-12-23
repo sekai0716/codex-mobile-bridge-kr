@@ -790,9 +790,15 @@ class Handler(BaseHTTPRequestHandler):
                     value = self.read_json()
                     if value == {'action': 'scan-wsl'}:
                         return self.output(200, manager.scan_wsl())
+                    if isinstance(value, dict) and value.get('action') == 'codex-restart-mode':
+                        if self.server.auth.config.get('mode') == 'none':
+                            raise PermissionError('Codex 재시작 설정을 변경하려면 비밀번호 보호를 활성화하세요.')
+                        if set(value) != {'action', 'mode'} or value['mode'] not in ('ask', 'manual'):
+                            raise ValueError('Codex 재시작 설정이 올바르지 않습니다.')
+                        return self.output(200, manager.set_windows_restart_mode(value))
                     allowed = {'provider', 'enabled', 'quitDesktop', 'initializeDesktop', 'connectionMode', 'forceDesktop', 'forceConfirmed', 'acknowledgeUnavailable'}
                     if isinstance(value, dict) and value.get('provider') == 'codex' and value.get('initializeDesktop') is True:
-                        allowed |= {'requestId', 'confirmed', 'tasksConfirmed'}
+                        allowed |= {'requestId', 'confirmed', 'tasksConfirmed', 'restartPrompt'}
                         if (not {'requestId', 'confirmed', 'tasksConfirmed'} <= set(value)
                                 or value.get('enabled') is not True or value.get('confirmed') is not True
                                 or value.get('tasksConfirmed') is not True):

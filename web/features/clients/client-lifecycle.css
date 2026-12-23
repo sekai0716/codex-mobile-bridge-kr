@@ -1,4 +1,6 @@
 .client-disable-dialog{box-sizing:border-box;width:min(520px,calc(100vw - 32px));max-height:85dvh;overflow:auto;padding:20px;border:1px solid var(--line,#dfe3eb);border-radius:16px;background:var(--raised,#fff);color:var(--text,#202124)}
+.codex-restart-mode{display:grid;gap:.35rem;margin-block:.5rem;font-size:.9em;min-width:0}
+.codex-restart-mode select{max-width:100%;min-width:0;font:inherit;color:inherit;background:inherit;padding:.35rem}
 .client-disable-dialog::backdrop{background:#0006}
 .client-disable-dialog button{font:inherit;padding:9px 13px;border:1px solid var(--line,#dfe3eb);border-radius:8px;background:var(--raised,#fff);color:inherit;cursor:pointer}
 .client-disable-dialog button:disabled{opacity:.5;cursor:default}

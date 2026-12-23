@@ -2,6 +2,10 @@
 // Registered UI messages only. Chat text, commands and file names are not language-pack inputs.
 (()=>{
 const messages={
+  "Codex 연결이 끊겼을 때": "When Codex disconnects",
+  "재시작 전에 묻기": "Ask before restarting",
+  "수동으로만 복구": "Manual recovery only",
+  "재시작 설정을 확인할 수 없습니다.": "Could not verify the restart preference.",
   "桌面客户端": "Desktop app",
   "Codex 原生共享连接尚未就绪，可在账号管理中查看自动准备状态；不会另起运行时重试写入": "The Codex shared connection is not ready. Check its status in Account Management. No new runtime was started and the write was not retried.",
   "Codex 原生连接尚未就绪，请重新初始化连接": "The native Codex connection is not ready. Initialize the connection again.",

@@ -222,7 +222,11 @@ class ClientNavigation {
     if(this.loading||this.pending.size||this.choosing||document.getElementById('app').hidden)return;
     this.loading=true;const revision=this.revision;
     try{const data=await ClientLifecycle.request(signal=>this.request('/api/clients',undefined,signal),{timeout:this.statusTimeout??10000,uncertain:false,message:'클라이언트 상태를 제때 읽을 수 없습니다. 다시 새로고침해 보세요.'});if(revision===this.revision){this.statusPending=data.pending===true;if(data.refreshError)throw Error(data.refreshError);if(!this.statusPending){ClientLifecycle.reconcile(this.operationFailures,this.managementClients(data.clients));this.applyClients(data);}}}
-    catch(error){this.notify(error.message);}finally{this.loading=false;this.paint();}
+    catch(error){this.notify(error.message);return;}finally{this.loading=false;this.paint();}
+    if(revision===this.revision&&!this.statusPending&&!this.pending.size&&!this.choosing&&!this.hasUncertain()&&this.gatewayRunning!==false){
+      const app=this.managementClients().find(row=>row.id==='codex');
+      if(app?.restartPrompt&&this.connection(app).canInitialize&&ClientLifecycle.takeRestartPrompt(app))await this.initialize('codex',app.restartPrompt);
+    }
     if(this.clientsKnown&&this.pendingChatLink&&!document.getElementById('app').hidden){const {hash,openCodex}=this.pendingChatLink;this.pendingChatLink=null;try{await this.openChatLink(hash,openCodex);}catch(error){this.notify(error.message);}}
   }
   clear(){this.revision++;this.clients=[];this.clientsKnown=false;this.enabledClients=null;this.pendingChatLink=null;this.choosing=null;this.pending.clear();this.operationFailures?.clear();this.swipeSnapshots.clear();}
@@ -291,7 +295,7 @@ class ClientNavigation {
     if(isCodexClient(target.provider))await openCodex(target.id,target.host);else await this.view.open(target.id);
     return true;
   }
-  async initialize(id){
+  async initialize(id,restartPrompt){
     const client=this.managementClients().find(row=>row.id===id),state=client&&this.connection(client);if(this.gatewayRunning===false||this.pending.size||this.choosing||this.hasUncertain()||!state||!(state.canInitialize||state.canStartDesktop))return;
     this.choosing=id;++this.revision;this.paint();let confirmed=false;
     try{confirmed=await ClientLifecycle.chooseInitialize(client);}finally{this.choosing=null;this.paint();}
@@ -299,7 +303,8 @@ class ClientNavigation {
       this.pending.add(id);this.operationFailures??=new Map();this.operationFailures.delete(id);++this.revision;this.paint();
       try{
         await ClientLifecycle.request(signal=>this.request('/api/clients',{
-          provider:'codex',enabled:true,initializeDesktop:true,...ClientLifecycle.codexInitialization(confirmed)},signal),{timeout:this.lifecycleTimeout??45000});
+          provider:'codex',enabled:true,initializeDesktop:true,...ClientLifecycle.codexInitialization(confirmed),
+          ...(restartPrompt?{restartPrompt}:{})},signal),{timeout:this.lifecycleTimeout??45000});
         this.notify('正在初始化 Codex 连接');
       }catch(error){this.operationFailures.set(id,ClientLifecycle.failure('initialize',error));this.notify(error.message);}
       finally{this.pending.delete(id);++this.revision;await this.refresh();}
@@ -429,6 +434,12 @@ class ClientNavigation {
       toggle.append(document.createElement('span'));control.append(toggle,label);row.append(this.icon(client.id),text,control);parent.append(row);
       toggle.onclick=()=>this.toggle(client.id,!client.enabled).catch(error=>this.notify(error.message));
       if(!window.BridgeSharedRelay&&!failure&&(state.canConnectWsl||this.connectingWsl===client.id)&&this.gatewayRunning!==false){const connect=document.createElement('button');connect.type='button';connect.textContent=BridgeI18n.t(this.connectingWsl===client.id?'연결 중입니다. 잠시 기다려 주세요…':'WSL 시작 및 연결');connect.disabled=this.pending.size>0||!!this.choosing||this.hasUncertain();connect.onclick=()=>this.connectWsl(client.id).catch(error=>this.notify(error.message));control.append(connect);}
+      if(client.codexRestartMode)ClientLifecycle.mountRestartMode(text,client,this.gatewayRunning===false||this.pending.size>0||!!this.choosing||this.hasUncertain(),
+        async value=>{
+          this.choosing='codex-restart-mode';++this.revision;
+          try{return await this.request('/api/clients',value);}
+          finally{this.choosing=null;++this.revision;void this.refresh();}
+        },message=>this.notify(message));
       if(ClientLifecycle.connectionModes(client).length>1){const methods=document.createElement('div');text.append(methods);ClientLifecycle.mountConnectionModes(methods).update(client,{disabled:this.pending.size>0||!!this.choosing||this.hasUncertain(),select:mode=>this.selectConnectionMode(client.id,mode).catch(error=>this.notify(error.message))});}
       if(!client.enabled&&client.running&&client.canQuitDesktop!==false&&this.gatewayRunning!==false){const quit=document.createElement('button');quit.type='button';quit.textContent=BridgeI18n.t('데스크톱 앱 닫기…');quit.disabled=this.pending.size>0||!!this.choosing||this.hasUncertain();quit.onclick=()=>this.toggle(client.id,false).catch(error=>this.notify(error.message));control.append(quit);}
       if(client.enabled){const open=document.createElement('button');open.type='button';open.textContent=BridgeI18n.t('채팅 보기');open.onclick=()=>{manager.dialog.close();this.choose(client.id).catch(error=>this.notify(error.message));};control.append(open);}

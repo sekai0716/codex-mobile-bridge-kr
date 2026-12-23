@@ -320,21 +320,9 @@ def ordinary_launch_helper():
 def enable_ordinary_launch(home, application):
     """Prepare normal GUI opening without changing the App or restarting it."""
     if sys.platform == 'win32':
-        value = settings(home)
-        if value is None:
-            return False
-        if value['application'] != os.path.normcase(str(Path(application).resolve())):
-            raise DesktopRuntimeOutdated('Codex 程序已变化，请重新初始化共享接入')
-        from bridge.platforms.windows.codex_launch import install
-        with exclusive_lock(home, 'ordinary-launch'):
-            command = [sys.executable]
-            if not getattr(sys, 'frozen', False):
-                command.append(str(project_root()/'desktop.py'))
-            command += ['codex-desktop-launch', '--configuration', str(directory(home)/'settings.json'), '--']
-            install(directory(home), value, ordinary_launch_helper(), command)
-            if value['launcher'] != str(Path(sys.executable).resolve()):
-                _write(directory(home)/'settings.json', json.dumps({**value, 'launcher': str(Path(sys.executable).resolve())}))
-        return True
+        # Explorer must always be able to open the official App on its own.
+        # Only launch_environment() supplies a process-local CLI override.
+        return False
     if sys.platform == 'linux':
         from bridge.platforms.linux.codex_launch import install
         install(application, home, directory(home)/'codex-cli')
@@ -508,6 +496,9 @@ def connect(home, cli):
         if value is None:
             return None
         record = _read(directory(home) / 'active.json')
+        if sys.platform == 'win32' and value['cli'] != str(Path(cli).resolve()):
+            from .windows_recovery import desktop_cli
+            cli = desktop_cli(value['application'], cli)
         if sys.platform == 'linux' and (value.get('transport') != 'desktop-stdio'
                                         or record.get('transport') != 'desktop-stdio'):
             raise ValueError('Legacy desktop runtime must be prepared again')

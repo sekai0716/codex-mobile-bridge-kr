@@ -70,6 +70,15 @@ class DesktopConnectionsPanel {
     this.clients=clients;this.instanceError=value.instanceError||'';
     this.inventoryAvailable=value.inventoryAvailable??this.inventoryAvailable;
     this.gatewayRunning=value.gatewayRunning??this.gatewayRunning;this.windowsSession=value.windowsSession??this.windowsSession;
+    this.offerCodexRestart();
+  }
+  offerCodexRestart(){
+    if(!this.clientsPending&&!this.clientsError&&!this.busy&&!this.scanning&&!this.choosingClient&&this.gatewayRunning&&!this.hasUncertain()){
+      const app=this.managementClients().find(client=>client.id==='codex');
+      if(app?.restartPrompt&&(app.selectable??app.configured)&&this.connection(app).canInitialize&&ClientLifecycle.takeRestartPrompt(app)){
+        void this.toggleClient('codex',true,{initializeDesktop:true,restartPrompt:app.restartPrompt});
+      }
+    }
   }
   async loadClients(){
     await this.refreshClients();
@@ -115,6 +124,7 @@ class DesktopConnectionsPanel {
     try{const value=await this.api.desktopSessions({action:'scan',setup:false,inventoryOnly:!manual});if(value.clients){this.applyClientSnapshot(value);gotSnapshot=true;}this.scanError=!!value.errors?.length;this.scanMessage=this.scanError?value.errors.map(row=>row.distribution+'：'+BridgeI18n.t(row.error)).join('\n'):'스캔이 완료되었습니다. 연결 상태는 아래와 같습니다.';}
     catch(error){this.scanMessage=error.message;this.scanError=true;if(manual)this.feedback(error.message,true);}
     finally{this.scanning=false;this.renderScan();if(gotSnapshot)this.renderClients();else await this.refreshClients(true);await this.refresh();}
+    if(gotSnapshot)this.offerCodexRestart();
     await this.showClaudeSetup(true);
   }
   async showClaudeSetup(automatic=false){
@@ -166,7 +176,7 @@ class DesktopConnectionsPanel {
     const button=document.getElementById('refresh-clients');if(button){button.disabled=!!this.scanning||!!this.busy||!!this.choosingClient;button.dataset.i18n=this.scanning?'正在扫描…':'重新扫描';button.textContent=BridgeI18n.t(button.dataset.i18n);}
     this.root.querySelectorAll('[data-desktop-action]').forEach(button=>button.disabled=!!this.scanning||!!this.busy||!!this.choosingClient||(button.dataset.desktopAction!=='scan'&&this.hasUncertain()));
   }
-  async toggleClient(id,enabled,{initializeDesktop=false,connectionMode}={}){
+  async toggleClient(id,enabled,{initializeDesktop=false,connectionMode,restartPrompt}={}){
     const client=this.managementClients().find(row=>row.id===id);
     if(this.busy||this.scanning||this.choosingClient||this.hasUncertain()||!client||(enabled&&!(client.selectable??client.configured)))return;
     let choice;
@@ -180,7 +190,8 @@ class DesktopConnectionsPanel {
     if(id==='codex'&&initializeDesktop){
       this.busy=true;this.operationFailures??=new Map();this.operationFailures.delete(id);this.renderClients();
       try{
-        await ClientLifecycle.request(()=>this.api.accounts({action:'initializeDesktopRuntime',...ClientLifecycle.codexInitialization(choice)}),{timeout:this.lifecycleTimeout??45000});
+        await ClientLifecycle.request(()=>this.api.accounts({action:'initializeDesktopRuntime',...ClientLifecycle.codexInitialization(choice),
+          ...(restartPrompt?{restartPrompt}:{})}),{timeout:this.lifecycleTimeout??45000});
         this.feedback(BridgeI18n.t('正在初始化 Codex 连接'));
       }catch(error){this.operationFailures.set(id,ClientLifecycle.failure('initialize',error,'desktop'));this.feedback(error.message,true);}
       finally{this.busy=false;await this.refreshClients(true);}
@@ -276,6 +287,12 @@ class DesktopConnectionsPanel {
       const access=node('td'),toggle=node('input');toggle.type='checkbox';toggle.className='client-toggle';toggle.checked=client.enabled;toggle.disabled=(!client.enabled&&!(client.selectable??client.configured))||this.scanning||this.busy||!!this.choosingClient;toggle.setAttribute('aria-label',t('할 수 있게 하다')+' '+client.name);toggle.title=t(client.reason);toggle.onchange=()=>this.toggleClient(client.id,toggle.checked);access.append(toggle,node('small',this.pendingClient?.id===client.id?(this.gatewayRunning===false?'절약…':this.pendingClient.enabled?(client.id==='claude'?'연결 중…':'앱을 여는 중…'):this.pendingClient.forceDesktop?'백그라운드에서 강제 종료 중…':this.pendingClient.quitDesktop?'앱을 종료하는 중…':'액세스를 비활성화하는 중…'):client.setupStatus==='unsupported'?'없는':client.enabled?(this.gatewayRunning===false?'게이트웨이로 시작':'사용'):!client.installed&&!client.configured?'설정 필요':'사용 안 함'));
       toggle.disabled=toggle.disabled||this.hasUncertain();const state=this.connection(client),failure=this.operationFailures?.get(client.id),status=node('td'),stateLabel=node('span',state.label,state.waiting?'state-pending client-connection-waiting':state.ready?'state-ready':state.error?'state-error':state.action?'state-pending':'');if(state.modeLabel)stateLabel.textContent+=' · '+BridgeI18n.t(state.modeLabel);stateLabel.setAttribute('role','status');stateLabel.setAttribute('aria-busy',String(state.waiting));status.append(stateLabel,node('small',failure?ClientLifecycle.failureMessage(failure):state.reason));
       const account=node('td');account.dataset.clientAccount=client.id;
+      if(client.codexRestartMode)ClientLifecycle.mountRestartMode(identity,client,this.gatewayRunning===false||this.busy||this.scanning||!!this.choosingClient||this.hasUncertain(),
+        async value=>{
+          this.choosingClient='codex-restart-mode';
+          try{return await this.api.desktopSessions(value);}
+          finally{this.choosingClient=null;void this.refreshClients(true);}
+        },message=>this.feedback(message,true));
       if(client.id!=='codex')account.append(node('span',client.configured?'已配置':'待配置'),node('small',client.accountNotice|| (client.kind==='codex-local'?'独立管理账号与 API':['wsl-cli','wsl-claude-cli'].includes(client.kind)?'在网关中管理 WSL 账号与 API':'在网关管理账号与API')));
       const actions=node('td'),buttons=node('div',undefined,'connection-actions'),manage=node('button',client.setupStatus==='unsupported'?'查看详情':client.configured?'管理':'配置');
       if(!failure&&(state.canConnectWsl||this.connectingWsl===client.id)&&this.gatewayRunning!==false){const connect=node('button',this.connectingWsl===client.id?'正在连接，请稍候…':'启动并连接 WSL','primary');connect.type='button';connect.disabled=this.busy||this.scanning||!!this.choosingClient||this.hasUncertain();connect.onclick=()=>this.connectWsl(client.id);buttons.append(connect);}
