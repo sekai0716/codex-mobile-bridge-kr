@@ -10,12 +10,33 @@ FAMILY = 'OpenAI.Codex_2p2nqsd0c76g0'
 APP_ID = FAMILY + '!App'
 
 
+def is_codex_gui(executable):
+    """Recognize the Store layout, even after Windows removed an old version."""
+    path = Path(executable)
+    package = path.parent.parent.name.casefold()
+    return (path.name.casefold() in ('chatgpt.exe', 'codex.exe') and path.parent.name.casefold() == 'app'
+            and package.startswith('openai.codex_') and package.endswith('__'+FAMILY.split('_')[1]))
+
+
+def require_gui_identity(executable, pid):
+    if is_codex_gui(executable) and process_app_id(pid) != APP_ID:
+        raise ValueError('실행 중인 앱이 공식 Codex 데스크톱인지 확인할 수 없습니다.')
+
+
 def package_name(pid):
+    return _process_identity(pid, 'GetPackageFullName')
+
+
+def process_app_id(pid):
+    return _process_identity(pid, 'GetApplicationUserModelId')
+
+
+def _process_identity(pid, api):
     kernel = ctypes.WinDLL('kernel32', use_last_error=True)
     kernel.OpenProcess.argtypes = [w.DWORD, w.BOOL, w.DWORD]
     kernel.OpenProcess.restype = w.HANDLE
     kernel.CloseHandle.argtypes = [w.HANDLE]
-    query = kernel.GetPackageFullName
+    query = getattr(kernel, api)
     query.argtypes = [w.HANDLE, ctypes.POINTER(w.UINT), w.LPWSTR]
     query.restype = w.LONG
     handle = kernel.OpenProcess(0x1000, False, pid)

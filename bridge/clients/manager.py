@@ -298,6 +298,8 @@ class DesktopSessions:
         self._codex_guard = lambda: self.require_enabled('codex')
         if self.bridge is not None:
             self.bridge.accounts.require_client_enabled = self._codex_guard
+            if instance is None and sys.platform == 'win32':
+                self.bridge.accounts.windows_restart_mode = self.windows_restart_mode
             self.bridge.observation_enabled = lambda: self.enabled('codex')
         if instance is None:
             from bridge.clients.instances import ClientInstances
@@ -313,6 +315,25 @@ class DesktopSessions:
     def _save_client_settings(self, value):
         self._require_client_settings()
         replace_session_file(self.config_path, json.dumps(value).encode('utf-8'))
+
+    def windows_restart_mode(self):
+        mode = self.config.get('codexRestartMode', 'ask')
+        return mode if mode in ('ask', 'manual') else 'manual'
+
+    def set_windows_restart_mode(self, value):
+        if (sys.platform != 'win32' or self.instance is not None or not self.gateway_running
+                or self.bridge is None or getattr(self.bridge, 'host', 'local') != 'local'
+                or set(value) != {'action', 'mode'} or value['action'] != 'codex-restart-mode'
+                or value['mode'] not in ('ask', 'manual')):
+            raise ValueError('Codex 재시작 설정이 올바르지 않습니다.')
+        # This action only edits a preference. A running lifecycle transaction
+        # cannot consume a change midway through quitting the App.
+        with _closing_gate(self.client_lock, opening=True), _closing_gate(self.bridge.accounts.gate, opening=True):
+            updated = {**self.config, 'codexRestartMode': value['mode']}
+            self._save_client_settings(updated)
+            self.config = updated
+            self.client_cache = None
+        return {'codexRestartMode': value['mode']}
 
     def _make_deepseek(self):
         binding = self.config.get('deepseekManualBinding')
@@ -2819,8 +2840,11 @@ class DesktopSessions:
     def _codex_executable(self, accounts):
         from bridge.clients.desktop_app import DesktopApp
         # Windows may cache the CLI outside its Store-installed desktop bundle.
+        row = self.config.get('discovered', {}).get('codex', {})
+        if sys.platform == 'win32' and row.get('pendingInstallation'):
+            return row.get('executable', '')
         return (accounts.index.get('desktopExecutable') or DesktopApp.discover(accounts.runtime)
-                or self.config.get('discovered', {}).get('codex', {}).get('executable', ''))
+                or row.get('executable', ''))
 
     def _verified(self, provider):
         if provider == 'deepseek' and self.config.get('deepseekManualBinding'):
@@ -3487,6 +3511,11 @@ class DesktopSessions:
                     runtime_status = getattr(accounts, 'desktop_runtime_status', lambda: {})()
                     runtime_status = runtime_status if isinstance(runtime_status, dict) else {}
                     preparation = runtime_status.get('preparation') or {}
+                    if sys.platform == 'win32' and runtime_status.get('supported'):
+                        row['codexRestartMode'] = self.windows_restart_mode()
+                        if (row['codexRestartMode'] == 'ask' and preparation.get('restartPrompt')
+                                and row['running'] and not row['connected']):
+                            row['restartPrompt'] = preparation['restartPrompt']
                     operation = getattr(accounts, 'state', {})
                     operation = operation if isinstance(operation, dict) else {}
                     preparing = (operation.get('operation') == 'desktopRuntime' and
@@ -3688,7 +3717,7 @@ class DesktopSessions:
         provider, enabled = value.get('provider'), value.get('enabled')
         confirmations = {'requestId', 'confirmed', 'tasksConfirmed'}
         if provider == 'codex' and value.get('initializeDesktop') is True:
-            allowed = {'action', 'provider', 'enabled', 'initializeDesktop', 'acknowledgeUnavailable'} | confirmations
+            allowed = {'action', 'provider', 'enabled', 'initializeDesktop', 'acknowledgeUnavailable', 'restartPrompt'} | confirmations
             if (startup or self.instance is not None or not self.gateway_running or not self.enabled('codex')
                     or enabled is not True or not confirmations <= set(value) or set(value) - allowed):
                 raise ValueError('Codex 初始化请求无效')
@@ -3696,7 +3725,7 @@ class DesktopSessions:
             if accounts is None:
                 raise ValueError('Codex 原生连接初始化不可用')
             accounts.control({'action': 'initializeDesktopRuntime', **{
-                key: value[key] for key in confirmations | {'acknowledgeUnavailable'} if key in value}})
+                key: value[key] for key in confirmations | {'acknowledgeUnavailable', 'restartPrompt'} if key in value}})
             self.client_cache = None
             return self.clients(refresh=True)  # Do not expose account inventory over client management.
         if confirmations & set(value):
@@ -4352,6 +4381,8 @@ class DesktopSessions:
             raise ValueError('本机兼容端口已移除，请选择本机连接或官方远控')
         if action == 'toggle-client':
             return self.toggle_client(value)
+        if action == 'codex-restart-mode':
+            return self.set_windows_restart_mode(value)
         if action == 'status':
             if self.instance is not None:
                 return {'backends': self.status(), 'instance': self.instance.id}

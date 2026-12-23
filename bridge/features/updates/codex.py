@@ -171,7 +171,15 @@ class DesktopUpdates:
             return copy.deepcopy({**self.value, 'canInstall':False})
 
     def executable(self):
-        return self.manager.index.get('desktopExecutable') or DesktopApp.discover(self.manager.runtime)
+        executable = self.manager.index.get('desktopExecutable') or DesktopApp.discover(self.manager.runtime)
+        if sys.platform == 'win32':
+            from bridge.clients.codex.windows_recovery import selected_executable, current_application
+            executable = selected_executable(executable, self.manager.runtime,
+                sessions=getattr(getattr(self.manager, 'bridge', None), 'desktop_sessions', None))
+            if executable:
+                app = DesktopApp(executable, self.manager.home)
+                return str(current_application(app, self.manager.runtime).executable)
+        return executable
 
     def check(self, background=False):
         with self.lock:

@@ -158,8 +158,9 @@ def legacy_package_application(executable, current):
     return {'executable': str(old), 'packageFamilyName': family, 'applicationUserModelId': aumid}
 
 
-def _package_entries(folder, binaries):
+def _package_entries(folder, binaries, family=None):
     """Prefer a package's visible GUI entry over adjacent launch shims/helpers."""
+    from .package_runtime import APP_ID, FAMILY
     try:
         with (folder/'AppxManifest.xml').open('rb') as stream:
             content = stream.read(1024 * 1024 + 1)
@@ -168,6 +169,10 @@ def _package_entries(folder, binaries):
         manifest = ET.fromstring(content)
         names = {name.casefold() for name in binaries}
         for app in manifest.findall('{*}Applications/{*}Application'):
+            # App and Skydive can share ChatGPT.exe. Only the registered
+            # default entry is the Desktop owner, regardless of manifest order.
+            if family == FAMILY and family+'!'+app.get('Id', '') != APP_ID:
+                continue
             visual = app.find('{*}VisualElements')
             if visual is None or visual.get('AppListEntry', '').casefold() == 'none':
                 continue
@@ -195,7 +200,7 @@ def application_user_model_id(executable):
             continue
         if not executable.is_relative_to(folder.resolve()):
             continue
-        for candidate, identifier in _package_entries(folder, tuple(name+'.exe' for name in PRODUCT_NAMES[provider])):
+        for candidate, identifier in _package_entries(folder, tuple(name+'.exe' for name in PRODUCT_NAMES[provider]), family):
             if candidate.resolve() == executable and re.fullmatch(r'[A-Za-z0-9._-]+', identifier):
                 matches.add(family+'!'+identifier)
     return next(iter(matches)) if len(matches) == 1 else ''
@@ -238,6 +243,19 @@ def _execution_link_identity(data):
     if len(values) != 5 or values[-1] or not all(values[:3]):
         return None
     return values[:3]
+
+
+def codex_alias_target():
+    """Read the current user's alias. Callers must verify registration before launching."""
+    from .package_runtime import APP_ID, FAMILY
+    local = os.environ.get('LOCALAPPDATA')
+    if not local or not Path(local).is_absolute():
+        return None
+    alias = Path(local)/'Microsoft/WindowsApps/chatgpt-desktop.exe'
+    identity = _execution_link_identity(_read_app_execution_link(alias))
+    if not identity or identity[:2] != [FAMILY, APP_ID] or not Path(identity[2]).is_absolute():
+        return None
+    return Path(identity[2]).resolve()
 
 
 def application_execution_alias(executable):
@@ -329,7 +347,7 @@ def registered_candidates(provider, inventory):
         folder = _path(row.get('InstallLocation'))
         if folder:
             metadata = {'packageFamilyName': row['PackageFamilyName']} if isinstance(row.get('PackageFamilyName'), str) else {}
-            for path, identifier in _package_entries(folder, binaries):
+            for path, identifier in _package_entries(folder, binaries, metadata.get('packageFamilyName')):
                 entry = {'executable': str(path), **metadata}
                 family = metadata.get('packageFamilyName', '')
                 if re.fullmatch(r'[A-Za-z0-9._-]+', family) and re.fullmatch(r'[A-Za-z0-9._-]+', identifier):

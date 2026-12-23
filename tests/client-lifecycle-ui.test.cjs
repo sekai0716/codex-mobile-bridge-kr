@@ -16,6 +16,26 @@ function fixture(language='ko'){
  for(const file of ['web/shared/locales/en.js','web/shared/locales/ko-KR.js','web/shared/locales/zh-CN.js','web/shared/locales/legacy.js','web/shared/i18n.js','web/features/clients/client-lifecycle.js'])vm.runInContext(fs.readFileSync(path.join(__dirname,'..',file),'utf8'),context);
  return {context,document,choose:client=>vm.runInContext('ClientLifecycle',context).chooseDisable(client),initialize:client=>vm.runInContext('ClientLifecycle',context).chooseInitialize(client),dialog:()=>document.body.children[0]};
 }
+test('Windows Codex restart preferences save without launching and restore after failure',async()=>{
+ const {context,document}=fixture(),lifecycle=vm.runInContext('ClientLifecycle',context);
+ const row=document.createElement('div'),client={id:'codex',codexRestartMode:'manual'},calls=[],errors=[];
+ lifecycle.mountRestartMode(row,client,false,async value=>{
+   calls.push(JSON.parse(JSON.stringify(value)));if(value.mode==='manual')throw Error('failed');
+   return {codexRestartMode:value.mode};
+ },message=>errors.push(message));
+ const select=row.children[0].children[0];
+ assert.deepEqual(select.children.map(o=>o.value),['ask','manual']);
+ select.value='ask';await select.onchange();
+ assert.deepEqual(calls,[{action:'codex-restart-mode',mode:'ask'}]);
+ select.value='manual';await select.onchange();
+ assert.equal(select.value,'ask');assert.deepEqual(errors,['failed']);
+ const pending={...client,enabled:true,running:true,canInitializeDesktop:true,restartPrompt:'first'};
+ assert.equal(lifecycle.takeRestartPrompt({...pending,codexRestartMode:'manual'}),false);
+ assert.equal(lifecycle.takeRestartPrompt({...pending,connected:true}),false);
+ assert.equal(lifecycle.takeRestartPrompt(pending),true);
+ assert.equal(lifecycle.takeRestartPrompt(pending),false);
+ assert.equal(lifecycle.takeRestartPrompt({...pending,restartPrompt:'second'}),true);
+});
 test('Codex initialization remains a manual recovery option for a reported connection',()=>{
  const lifecycle=require('../web/features/clients/client-lifecycle.js');
  const client={id:'codex',enabled:true,installed:true,configured:true,running:true,connected:false,canInitializeDesktop:true};

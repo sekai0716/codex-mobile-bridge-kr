@@ -65,6 +65,12 @@ class DesktopIdle(unittest.TestCase):
         self.factory = patch('bridge.app.service.DesktopIPC', Follower)
         self.factory.start(); self.addCleanup(self.factory.stop)
 
+    def test_windows_desktop_audit_exposes_recovered_route(self):
+        with patch('bridge.app.service.sys',SimpleNamespace(platform='win32')):
+            self.assertEqual(self.bridge.assert_desktop_idle(desktop_only=True),'direct')
+            self.before_connect = lambda options: setattr(self.instances[-1],'hosted',True)
+            self.assertEqual(self.bridge.assert_desktop_idle(desktop_only=True),'shared')
+
     def test_v13_canonical_busy_thread_prevents_shutdown(self):
         def v13(message):
             message['version'] = 13

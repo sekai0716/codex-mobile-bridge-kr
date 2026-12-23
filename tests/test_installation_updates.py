@@ -183,6 +183,16 @@ class SelectedInstallationDiscoveryTests(InstallationFixtures):
              patch.object(windows, 'candidates', return_value=[]):
             return discover_clients(selected, platform='win32', home=self.root, env={}, windows_inventory={})['codex']
 
+    def test_previous_skydive_inventory_selects_the_verified_official_app_after_upgrade(self):
+        from bridge.platforms.windows.package_runtime import APP_ID, FAMILY
+        old, new = self.file('selected/ChatGPT.exe'), self.file('registered/ChatGPT.exe')
+        selected = {'desktopExecutable': str(old), 'desktopInstallation': {'executable': str(old),
+                    'packageFamilyName': FAMILY, 'applicationUserModelId': FAMILY+'!Skydive'}}
+        row = self.windows_scan(selected, [{'executable': str(new), 'packageFamilyName': FAMILY,
+                                            'applicationUserModelId': APP_ID}])
+        self.assertEqual(row['executable'], str(new))
+        self.assertEqual(row['replacesExecutable'], str(old))
+
     def test_unique_registered_same_family_and_aumid_migrates_selected_path_even_if_old_still_exists(self):
         for old_exists in (True, False):
             with self.subTest(old_exists=old_exists):

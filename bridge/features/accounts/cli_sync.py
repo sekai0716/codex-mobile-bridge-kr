@@ -218,7 +218,13 @@ class LocalCliSync:
         if accounts.independent:
             return False, None
         executable = accounts.index.get('desktopExecutable') or DesktopApp.discover(accounts.runtime)
+        if sys.platform == 'win32':
+            from bridge.clients.codex.windows_recovery import selected_executable, current_application
+            executable = selected_executable(executable, accounts.runtime,
+                                             sessions=getattr(self.bridge, 'desktop_sessions', None))
         app = DesktopApp(executable, accounts.home) if executable else None
+        if app and sys.platform == 'win32':
+            app = current_application(app, accounts.runtime)
         return bool(app and app.processes()), app
 
     def prepare_profile_switch(self):

@@ -234,7 +234,13 @@ class WindowsRelayTests(unittest.TestCase):
         launcher.parent.mkdir(parents=True)
         launcher.write_bytes(raw)
         owner={'pid':12,'created':100}
+        with patch('bridge.platforms.windows.codex_launch.get_environment',return_value=None), \
+             patch.object(recovery,'_read',return_value={'dispatcher':str(launcher)}), \
+             patch.object(recovery.subprocess,'run') as retired:
+            self.assertEqual(recovery.dispatcher_version(self.root),'unknown')
+            retired.assert_not_called()
         with patch.dict(recovery._version_checks,clear=True), \
+             patch('bridge.platforms.windows.codex_launch.get_environment',return_value=str(launcher)), \
              patch.object(recovery,'_read',return_value={'dispatcher':str(launcher)}), \
              patch.object(recovery.subprocess,'CREATE_NO_WINDOW',0,create=True), \
              patch.object(recovery.subprocess,'run') as run:

@@ -191,6 +191,9 @@ def run(configuration, arguments, *, dispatcher=None):
     try:
         parent = process_identity(dispatcher['parent'] if dispatcher else os.getppid())
         app, host = desktop_owner(parent, config['application'])
+        if family == FAMILY:
+            from bridge.platforms.windows.package_runtime import require_gui_identity
+            require_gui_identity(config['application'], app['pid'])
     except (OSError, ValueError):
         # Another caller may identify its client as Desktop. It still owns
         # its native stdio stream and never acquires the Desktop relay.

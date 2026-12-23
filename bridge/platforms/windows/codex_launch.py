@@ -1,4 +1,4 @@
-"""Per-user ordinary GUI dispatch; no App files, accounts or tasks are changed."""
+"""Windows CLI discovery and compatibility with older per-user dispatchers."""
 import ctypes
 from ctypes import wintypes
 import hashlib
@@ -35,6 +35,10 @@ def set_environment(value):
                 pass
         else:
             winreg.SetValueEx(key, KEY, 0, winreg.REG_SZ, str(value))
+    _notify_environment()
+
+
+def _notify_environment():
     send = ctypes.WinDLL('user32', use_last_error=True).SendMessageTimeoutW
     send.argtypes = [wintypes.HWND, wintypes.UINT, ctypes.c_size_t, wintypes.LPCWSTR,
                      wintypes.UINT, wintypes.UINT, ctypes.POINTER(ctypes.c_size_t)]
@@ -49,7 +53,31 @@ def owned_launcher(path, root):
     return path.name == 'codex-launcher.exe' and path.parent.parent == root/'gui'
 
 
+def retire_user_dispatcher(root):
+    """Remove only a previous Bridge registration, never a custom CLI override."""
+    value = get_environment()
+    if not value:
+        return False
+    path = Path(value)
+    if not path.is_absolute() or not owned_launcher(path, root) or path.resolve() != path:
+        return False
+    record = local_service.read_record(Path(root)/'ordinary-launch.json')
+    if (record.get('version') != 1 or Path(record['dispatcher']) != path
+            or hashlib.sha256(path.read_bytes()).hexdigest() != path.parent.name):
+        return False
+    # Do not delete a replacement value or a user's expandable expression.
+    import winreg
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, 'Environment', 0,
+                        winreg.KEY_QUERY_VALUE | winreg.KEY_SET_VALUE) as key:
+        if winreg.QueryValueEx(key, KEY) != (value, winreg.REG_SZ):
+            return False
+        winreg.DeleteValue(key, KEY)
+    _notify_environment()
+    return True
+
+
 def install(root, value, helper, command):
+    """Legacy dispatcher fixture for scripts/smoke-codex-windows-launch.py only."""
     root = local_service.directory(root)
     for previous in (get_environment(), os.environ.get(KEY)):
         if previous and not owned_launcher(previous, root):

@@ -120,6 +120,9 @@ def _process_state(descriptor, app, pids, commands):
             continue
         if re.search(r'(?:^|\s)--type(?:=|\s)', command):
             continue  # Electron renderer/GPU/utility child, closed by its owner.
+        if descriptor['id'] == 'codex' and sys.platform == 'win32' and '--open-skydive' in command.casefold():
+            unknown = True
+            continue
         if descriptor['id'] == 'deepseek' and '@deepseek-ai' in command and 'dsh-desktop-host' in command:
             profile = str(app.home/'profiles/desktop')
             # ps keeps spaces in arguments; require the whole expected path and

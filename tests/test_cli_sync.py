@@ -55,6 +55,22 @@ class LocalCliSyncTests(unittest.TestCase):
         self.assertEqual(self.accounts.index['activeId'], row['id'])
         self.assertEqual(json.loads((self.home/'auth.json').read_text(encoding='utf-8'))['OPENAI_API_KEY'], 'fixture-key')
 
+    def test_windows_pending_installation_blocks_cli_changes_while_old_gui_is_running(self):
+        old = self.root/'OpenAI.Codex_1_x64__2p2nqsd0c76g0/app/ChatGPT.exe'
+        new = self.root/'OpenAI.Codex_2_x64__2p2nqsd0c76g0/app/ChatGPT.exe'
+        self.bridge.desktop_sessions = SimpleNamespace(config={'discovered':{'codex':{
+            'executable':str(old),'pendingInstallation':{'executable':str(new)}}}})
+        self.bridge.catalog_reader.executable = new.parent/'resources/codex.exe'
+        self.bridge.catalog_reader.executable.parent.mkdir(parents=True)
+        self.bridge.catalog_reader.executable.write_bytes(b'cli')
+        new.write_bytes(b'app')
+        with patch('bridge.features.accounts.cli_sync.sys',SimpleNamespace(platform='win32')), \
+             patch('bridge.clients.desktop_app.DesktopApp.discover',return_value=str(new)), \
+             patch('bridge.platforms.windows.discovery_ext.codex_alias_target',return_value=new), \
+             patch('bridge.clients.desktop_app.DesktopApp.processes',return_value=[35]):
+            with self.assertRaisesRegex(ValueError,'업데이트 전'):
+                self.sync._codex_runtime()
+
     def test_restore_saved_codex_files_after_profile_removal(self):
         before = self.accounts.snapshot_files()
         row = self.accounts.add_api({'name': 'Fixture', 'baseUrl': 'https://api.example/v1',
