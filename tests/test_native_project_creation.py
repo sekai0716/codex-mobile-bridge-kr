@@ -66,6 +66,12 @@ class NativeCodexProjects(unittest.TestCase):
             self.create({'name': 'Unmatched', 'required': True})
         self.assertEqual([method for method, _ in self.calls], ['project/list'])
 
+    def test_display_name_cannot_disambiguate_two_native_projects_at_one_root(self):
+        self.pages = [{'data': [{'id': value, 'name': value, 'roots': [{'path': self.cwd}]} for value in ('one', 'two')]}]
+        with self.assertRaises(CreationUnavailable):
+            self.create({'name': 'one', 'required': True})
+        self.assertEqual([method for method, _ in self.calls], ['project/list'])
+
     def test_sqlite_project_id_and_root_must_still_match_before_thread_start(self):
         selected = {'id': 'native-project', 'name': 'autobot', 'required': True}
         replacement = {'id': 'replacement', 'name': 'autobot', 'roots': [{'path': self.cwd}]}
@@ -77,6 +83,24 @@ class NativeCodexProjects(unittest.TestCase):
                 with self.assertRaises(CreationError):
                     self.create(selected)
                 self.assertEqual([method for method, _ in self.calls], ['project/list'])
+
+    def test_wrong_cwd_in_the_same_project_never_confirms_creation(self):
+        request = self.request
+        for changed in ('thread/start', 'thread/read'):
+            with self.subTest(changed=changed):
+                self.calls.clear()
+                other = str(Path(self.cwd)/'other')
+                self.pages = [{'data': [{'id': 'native-project', 'name': 'Example',
+                                        'roots': [{'path': self.cwd}, {'path': other}]}]}]
+                def different(method, params):
+                    result = request(method, params)
+                    if method in ('thread/start', 'thread/read'):
+                        result['thread']['cwd'] = other if method == changed else self.cwd
+                    return result
+                with patch.object(self, 'request', different), self.assertRaises(CreationError):
+                    self.create({'id': 'native-project', 'required': True})
+                self.assertEqual([m for m, _ in self.calls].count('thread/start'), 1)
+                self.assertEqual(self.calls[-1][0], changed)
 
     def test_unconfirmed_assignment_keeps_uncertain_outcome_without_retry(self):
         self.confirmed = None
@@ -191,6 +215,197 @@ class NativeSidebarRegistration(unittest.TestCase):
             self.bridge.create_chat('local|native-ui', 'Chat', self.rid)
             self.assertEqual(create.call_args.kwargs['project']['id'], 'native-ui')
 
+    def test_app_sqlite_projects_refresh_without_restarting_or_using_old_json(self):
+        from bridge.clients.codex.remote import AppHosts
+        self.bridge.hosts = AppHosts(self.root)
+        path = self.root / 'fresh'
+        path.mkdir()
+        row = {'name': 'New project', 'id': 'sidebar-id', 'rootPaths': [str(path)]}
+        legacy = {'id': 'old', 'name': 'Removed', 'rootPaths': [str(path)]}
+        (self.root/'.codex-global-state.json').write_text(json.dumps({'local-projects': {'old': legacy}}))
+        with closing(sqlite3.connect(self.root/'.codex-global-state.sqlite')) as db:
+            db.execute('CREATE TABLE settings(scope TEXT, key TEXT, value TEXT, PRIMARY KEY(scope,key)) WITHOUT ROWID')
+            db.execute("INSERT INTO settings VALUES ('global','local-projects','{}')")
+            db.execute("INSERT INTO settings VALUES ('other','local-projects',?)", (json.dumps({'old': legacy}),))
+            db.commit()
+            self.assertEqual([p['key'] for p in self.bridge.projects()], [self.project['key']])
+            db.execute("UPDATE settings SET value=? WHERE scope='global'", (json.dumps({'sidebar-id': row}),))
+            db.execute("INSERT INTO settings VALUES ('global','app-server-project-id-by-legacy-project-id-by-host',?)",
+                       (json.dumps({'local:' + str(self.root): {'sidebar-id': 'registered'}}),))
+            db.commit()
+            choice, = [p for p in self.bridge.projects() if p['cwd'] == str(path)]
+            self.assertEqual(choice['name'], 'New project')
+            with patch('bridge.app.service.create_empty', return_value=self.tid) as create, \
+                    patch('bridge.app.service.open_in_desktop'), patch('bridge.app.service.open_project_in_desktop') as launch:
+                self.bridge.create_chat(choice['key'], '', self.rid)
+                self.assertEqual(create.call_args.kwargs['project']['id'], 'registered')
+                launch.assert_not_called()
+            self.register_sqlite_project('registered', path)
+            self.assertEqual(len([p for p in self.bridge.projects() if p['cwd'] == str(path)]), 1)
+
+    def test_json_sidebar_selects_each_root_by_path_and_preserves_legacy_creation(self):
+        from bridge.clients.codex.remote import AppHosts
+        self.bridge.hosts = AppHosts(self.root)
+        paths = [self.root/'first', self.root/'second']
+        for directory in paths:
+            directory.mkdir()
+        sidebar = self.root/'.codex-global-state.json'
+        project = {'id': 'ui', 'name': 'Legacy', 'rootPaths': list(map(str, paths))}
+        sidebar.write_text(json.dumps({'local-projects': {'ui': project}}))
+        choices = [p for p in self.bridge.projects() if p['cwd'] in project['rootPaths']]
+        self.assertEqual(len(choices), 2)
+        first = choices[0]
+        project['rootPaths'].reverse()
+        sidebar.write_text(json.dumps({'local-projects': {'ui': project}}))
+        with patch('bridge.app.service.create_empty', return_value=self.tid) as create, \
+             patch('bridge.app.service.open_in_desktop'):
+            self.bridge.create_chat(first['key'], '', self.rid, project_version=first['projectVersion'])
+            self.assertEqual(create.call_args.args[2], first['cwd'])
+            self.assertFalse(create.call_args.kwargs['project']['required'])
+
+    def test_project_root_replaced_during_runtime_listing_blocks_thread_start(self):
+        path = self.root/'target'
+        path.mkdir()
+        self.register_sqlite_project('mapped', path)
+        selected = next(p for p in self.bridge.projects() if p['cwd'] == str(path))
+        def request(method, params):
+            self.assertEqual(method, 'project/list', 'A replaced directory must not reach thread/start')
+            path.rename(self.root/'moved')
+            path.mkdir()
+            return {'data': [{'id': 'mapped', 'roots': [{'path': str(path)}]}]}
+        with patch('bridge.features.sessions.create._native_project_support', return_value=True), \
+             patch('bridge.features.sessions.create._runtime_operation', side_effect=lambda exe, home, cwd, fn: fn(request)):
+            with self.assertRaises(CreationUnavailable):
+                self.bridge.create_chat(selected['key'], '', self.rid)
+
+    def test_json_mapping_never_redirects_a_moved_id_to_a_replacement_project(self):
+        from bridge.clients.codex.remote import AppHosts
+        self.bridge.hosts = AppHosts(self.root)
+        source, moved = self.root/'source', self.root/'moved'
+        source.mkdir()
+        moved.mkdir()
+        project = {'id': 'ui', 'name': 'Legacy', 'rootPaths': [str(source)]}
+        (self.root/'.codex-global-state.json').write_text(json.dumps({
+            'local-projects': {'ui': project},
+            'app-server-project-id-by-legacy-project-id-by-host': {'local:' + str(self.root): {'ui': 'mapped'}}}))
+        old = next(p for p in self.bridge.projects() if p['cwd'] == str(source))
+        self.assertEqual(old['groupKey'], 'local|ui')
+        self.register_sqlite_project('mapped', moved)
+        self.register_sqlite_project('replacement', source)
+        with patch('bridge.app.service.create_empty') as create, self.assertRaises(ValueError):
+            self.bridge.create_chat(old['key'], '', self.rid, project_version=old.get('projectVersion'))
+        create.assert_not_called()
+
+    def test_json_extended_windows_local_drive_is_selectable_without_probing_unc_paths(self):
+        from bridge.features.sessions.projects import desktop_choices
+        import ntpath
+        from types import SimpleNamespace
+        drive = r'D:\work\PROJECT'
+        saved = [{'host': 'local', 'key': 'local|old', 'name': 'Windows',
+                  'rootPaths': [r'\\?\D:\work\PROJECT', r'\\server\share', r'\\?\UNC\server\share', r'\\.\device']}]
+        windows = SimpleNamespace(name='nt', path=ntpath)
+        with patch('bridge.features.sessions.projects.os', windows), \
+             patch('bridge.features.sessions.create.os', windows), \
+             patch('bridge.features.sessions.projects.project_directory', return_value={'cwd': drive}) as lookup:
+            choices = desktop_choices(self.root, saved, [])
+        self.assertEqual([p['cwd'] for p in choices], [drive])
+        lookup.assert_called_once_with(drive)
+
+    def test_group_key_tracks_mapped_project_only_at_the_original_root(self):
+        from bridge.clients.codex.remote import AppHosts
+        self.bridge.hosts = AppHosts(self.root)
+        project = {'id': 'ui', 'name': 'Existing', 'rootPaths': [str(self.root)]}
+        (self.root/'.codex-global-state.json').write_text(json.dumps({
+            'local-projects': {'ui': project},
+            'app-server-project-id-by-legacy-project-id-by-host': {'local:' + str(self.root): {'ui': 'registered'}}}))
+        self.register_sqlite_project('registered', self.root)
+        selected, = self.bridge.projects()
+        self.assertEqual(selected['groupKey'], 'local|ui')
+        self.assertEqual(selected['nativeProjectId'], 'registered')
+
+    def test_migrated_group_matches_both_native_roots_when_json_only_lists_one(self):
+        from bridge.clients.codex.remote import AppHosts
+        self.bridge.hosts = AppHosts(self.root)
+        paths = [self.root/'one', self.root/'two']
+        for path in paths:
+            path.mkdir()
+        project = {'id': 'ui', 'name': 'Existing', 'rootPaths': [str(paths[0])]}
+        (self.root/'.codex-global-state.json').write_text(json.dumps({
+            'local-projects': {'ui': project},
+            'app-server-project-id-by-legacy-project-id-by-host': {'local:' + str(self.root): {'ui': 'registered'}}}))
+        self.register_sqlite_project('registered', *paths)
+        choices = [p for p in self.bridge.projects() if p.get('groupKey') == 'local|ui']
+        self.assertCountEqual([p['cwd'] for p in choices], list(map(str, paths)))
+
+    def test_sqlite_sidebar_id_cannot_duplicate_an_unrelated_native_selection_key(self):
+        source, moved = self.root/'source', self.root/'moved'
+        source.mkdir()
+        moved.mkdir()
+        self.register_sqlite_project('same', source)
+        project = {'id': 'same', 'name': 'Sidebar', 'rootPaths': [str(moved)]}
+        with closing(sqlite3.connect(self.root/'.codex-global-state.sqlite')) as db, db:
+            db.execute('CREATE TABLE settings(scope TEXT, key TEXT, value TEXT)')
+            db.execute("INSERT INTO settings VALUES ('global','local-projects',?)", (json.dumps({'same':project}),))
+        choices = [p for p in self.bridge.projects() if p['key'] == 'local|same']
+        self.assertEqual([p['cwd'] for p in choices], [str(source)])
+
+    def test_current_app_project_supersedes_stale_directory_without_trusting_old_selection(self):
+        old = self.project['key']
+        self.bridge.directory_projects.rows[old]['directoryIdentity']['device'] += 1
+        self.register_sqlite_project('fresh-project', self.root)
+        selected, = self.bridge.projects(host='local')
+        self.assertEqual(selected['key'], 'local|fresh-project')
+        self.assertEqual(self.bridge.project_trust(selected['key']), {'required': False})
+        with patch('bridge.app.service.create_empty', return_value=self.tid) as create, \
+                patch('bridge.app.service.open_in_desktop'):
+            with self.assertRaises(ValueError):
+                self.bridge.create_chat(old, '', str(uuid.uuid4()))
+            create.assert_not_called()
+            for _ in range(2):
+                self.bridge.create_chat(selected['key'], '', self.rid)
+            create.assert_called_once()
+            self.assertEqual(create.call_args.kwargs['project']['id'], 'fresh-project')
+
+    def test_open_dialog_never_silently_follows_a_moved_project_or_replaced_directory(self):
+        original, moved = self.root/'original', self.root/'moved'
+        original.mkdir()
+        moved.mkdir()
+        self.register_sqlite_project('same', original)
+        def selection():
+            return next(p for p in self.bridge.projects() if p['key'] == 'local|same')
+        old = selection()
+        with closing(sqlite3.connect(self.root/'state_5.sqlite')) as db, db:
+            db.execute('UPDATE project_roots SET path=?', (str(moved),))
+        latest = selection()
+        moved.rename(self.root/'previous')
+        moved.mkdir()
+        with patch('bridge.app.service.create_empty') as create:
+            for project in (old, latest):
+                with self.assertRaisesRegex(ValueError, '项目目录已变化'):
+                    self.bridge.create_chat(project['key'], '', self.rid, project_version=project['projectVersion'])
+            self.bridge.ipc.connect.assert_not_called()
+            create.assert_not_called()
+
+    def test_multi_root_project_binds_each_selection_to_its_directory(self):
+        paths = [self.root/'one'/'src', self.root/'two'/'src']
+        for path in paths:
+            path.mkdir(parents=True)
+        self.register_sqlite_project('multi', *paths)
+        choices = [p for p in self.bridge.projects() if p.get('nativeProjectId') == 'multi']
+        self.assertCountEqual([p['cwd'] for p in choices], list(map(str, paths)))
+        self.assertEqual(len({p['key'] for p in choices}), 2)
+        self.assertEqual(len({p['name'] for p in choices}), 2)
+        with patch('bridge.app.service.create_empty', return_value=self.tid) as create, \
+                patch('bridge.app.service.open_in_desktop'):
+            self.bridge.create_chat(choices[1]['key'], '', self.rid)
+            self.assertEqual(create.call_args.args[2], choices[1]['cwd'])
+            self.assertEqual(create.call_args.kwargs['project']['id'], 'multi')
+            with closing(sqlite3.connect(self.root/'state_5.sqlite')) as db, db:
+                db.execute('DELETE FROM project_roots WHERE path=?', (choices[0]['cwd'],))
+            with self.assertRaises(ValueError):
+                self.bridge.create_chat(choices[0]['key'], '', str(uuid.uuid4()))
+            create.assert_called_once()
+
     def test_sqlite_list_does_not_guess_ambiguous_multi_root_or_missing_folders(self):
         a, b = self.root / 'one', self.root / 'two'
         a.mkdir()
@@ -199,7 +414,10 @@ class NativeSidebarRegistration(unittest.TestCase):
         self.register_sqlite_project('same-one', a)
         self.register_sqlite_project('same-two', a)
         self.register_sqlite_project('missing', self.root / 'gone')
-        self.assertEqual([p['key'] for p in self.bridge.projects()], [self.project['key']])
+        choices = self.bridge.projects()
+        self.assertCountEqual([p['cwd'] for p in choices], [str(self.root), str(b)])
+        self.assertNotIn('local|multi', [p['key'] for p in choices])
+        self.assertEqual(next(p for p in choices if p['cwd'] == str(b))['nativeProjectId'], 'multi')
 
     def test_sidebar_and_directory_choices_both_require_the_confirmed_database_project(self):
         self.register_native(str(self.root))

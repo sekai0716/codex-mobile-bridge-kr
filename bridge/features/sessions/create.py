@@ -6,6 +6,7 @@ returning, so the desktop can become the sole execution owner.
 import json
 import os
 import queue
+import re
 import subprocess
 import sys
 import threading
@@ -289,10 +290,29 @@ def _native_project_support(executable, required):
     return supported
 
 
+def local_project_path(value):
+    """앱이 기록한 Windows 드라이브 접두사만 정리하고 네트워크·장치 경로는 조회하지 않는다."""
+    if not isinstance(value, str) or not value or '\x00' in value:
+        return None
+    if os.name == 'nt':
+        path = value.replace('\\', '/')
+        if re.match(r'^//\?/[A-Za-z]:/', path):
+            value = value[4:]
+        elif not re.match(r'^[A-Za-z]:/', path):
+            return None
+    return value if os.path.isabs(value) else None
+
+
+def _canonical_project(value):
+    path = local_project_path(value)
+    return os.path.normcase(os.path.realpath(path)) if path else None
+
+
 def _native_project(request, cwd, project):
-    canonical = lambda value: os.path.normcase(os.path.realpath(value))
     expected_id = project.get('id')
-    selected_directory = canonical(cwd)
+    selected_directory = _canonical_project(cwd)
+    if not selected_directory:
+        raise CreationUnavailable('项目目录已变化，请重新选择目录')
     matches = []
     cursor = None
     seen = set()
@@ -300,19 +320,17 @@ def _native_project(request, cwd, project):
         page = request('project/list', {'cursor': cursor, 'limit': 100})
         # 확인한 프로젝트 ID와 선택한 폴더가 모두 일치할 때만 연결한다.
         matches.extend(row for row in page['data'] if (expected_id is None or row.get('id') == expected_id) and any(
-            canonical(root['path']) == selected_directory for root in row.get('roots', [])))
+            _canonical_project(root['path']) == selected_directory for root in row.get('roots', [])))
         cursor = page.get('nextCursor')
         if cursor is None:
             break
         if cursor in seen:
             raise CreationUnavailable('기본 항목 목록 커서가 잘못되었습니다. 컴퓨터에서 사용해 보세요. App 확인항목')
         seen.add(cursor)
-    named = [row for row in matches if row.get('name') == project.get('name')]
-    selected = named if named else matches
-    if len(selected) > 1:
+    if len(matches) > 1:
         raise CreationUnavailable('此目录对应多个原生项目，请在电脑 App 确认项目归属后重试')
-    if selected:
-        return selected[0]['id']
+    if matches:
+        return matches[0]['id']
     raise CreationUnavailable('电脑 App 项目与运行时尚未对应，请检查所用 Codex App 和运行时配置后重试')
 
 
@@ -336,10 +354,19 @@ def save_new_thread(request, thread, title):
         request('thread/section/move', {'threadId': thread['id'], 'sectionId': thread.get('sectionId')})
 
 
-def create_empty(executable, codex_home, cwd, title, project=None, model=None, effort=None):
+def create_empty(executable, codex_home, cwd, title, project=None, model=None, effort=None, *, directory_identity=None):
     overrides = model_overrides(model, effort)
     supported = project is not None and _native_project_support(executable, project.get('required', False))
     start_requested = False
+
+    def check_directory(*responses):
+        if project is None:
+            return
+        canonical = _canonical_project(cwd)
+        for response in responses:
+            actual = response.get('cwd')
+            if actual is not None and (canonical is None or _canonical_project(actual) != canonical):
+                raise CreationError('생성된 채팅의 프로젝트 폴더가 다릅니다. 데스크톱 앱에서 확인하세요.')
 
     def create(request):
         nonlocal start_requested
@@ -347,18 +374,25 @@ def create_empty(executable, codex_home, cwd, title, project=None, model=None, e
         params = {'cwd': cwd, 'ephemeral': False, **overrides}
         if project_id is not None:
             params['projectId'] = project_id
+        if directory_identity is not None:
+            project_directory(cwd, expected=directory_identity)
         # 응답이 유실되어도 생성 요청을 보낸 시점부터는 같은 채팅을 다시 만들 수 없다.
         start_requested = True
         result = request('thread/start', params)
         thread_id = result['thread']['id']
         uuid.UUID(thread_id)
+        check_directory(result, result['thread'])
         if model is not None and (result.get('model') != model or effort is not None and result.get('reasoningEffort') != effort):
             raise CreationError('聊天已创建，但模型或思考强度尚未确认，请检查原会话；不会重复创建')
         if project_id is not None and result['thread'].get('projectId') != project_id:
             raise CreationError('聊天已创建但原生项目归属未确认，请检查电脑 App，不要重复创建')
         save_new_thread(request, result['thread'], title)
-        saved = request('thread/read', {'threadId': thread_id, 'includeTurns': True})
-        if project_id is not None and saved['thread'].get('projectId') != project_id:
+        saved = request('thread/read', {'threadId': thread_id, 'includeTurns': project_id is None})
+        stored = saved.get('thread') or {}
+        if (project_id is not None or stored) and stored.get('id') != thread_id:
+            raise CreationError('생성된 채팅을 확인하지 못했습니다. 데스크톱 앱에서 확인하세요.')
+        check_directory(stored)
+        if project_id is not None and stored.get('projectId') != project_id:
             raise CreationError("채팅이 생성되었지만 저장된 프로젝트 할당이 확인되지 않았습니다. 데스크톱 앱을 확인하세요. 다시 생성하지 마십시오.")
         return thread_id
     try:

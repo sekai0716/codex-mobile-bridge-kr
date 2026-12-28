@@ -7,11 +7,13 @@ import sys
 import tempfile
 import unittest
 import uuid
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
 from bridge.features.sessions.create import CreationError, ForkUnavailable, fork_copy
+from bridge.features.sessions import sync
+from bridge.features.sessions.timeline import Timeline
 from bridge.clients.codex.ipc import IPCError, DesktopIPC
 from bridge.app.service import Bridge, LiveSession
 from bridge.clients.codex.remote import RemoteStore
@@ -126,6 +128,170 @@ class MessageActionTests(unittest.TestCase):
         self.call.assert_not_called()
         self.fork.assert_not_called()
         self.assertEqual(self.bridge.message_actions, {})
+
+    def paged_fork(self, *, editing=False):
+        session = self.session
+        saved = copy.deepcopy(session.state)
+        session.state.update(turns=session.state['turns'][1:], turnsPagination={'hasLoadedOldest': False})
+        session.set_history(saved)
+        timeline = Timeline()
+        timeline.update(session.recent_view(), conversation=True)
+        page = sync.page(timeline, 'recent', limit=20)
+        self.assertEqual([r['text'] for r in page['rows']],
+                         ['User first', 'Answer first', 'User last', 'Answer last'])
+        index = 0 if editing else 1
+        row = page['rows'][index]
+        self.assertTrue(row['editable' if editing else 'forkable'])
+        self.verified_item = copy.deepcopy(saved['turns'][0]['items'][index])
+        self.reads = []
+        self.metadata = {'id': self.source, 'cwd': str(self.root), 'modelProvider': 'custom-api',
+                         'status': {'type': 'idle'}}
+        self.header = {'id': 'first', 'status': 'completed'}
+
+        self.before_items = lambda: None
+        self.items = [{'turnId': 'first', 'item': self.verified_item}]
+
+        def request(method, params, timeout=30):
+            self.assertGreater(timeout, 0)
+            self.reads.append(method)
+            self.assertEqual(params['threadId'], self.source)
+            if method == 'thread/read':
+                self.assertIs(params['includeTurns'], False)
+                return {'thread': self.metadata}
+            if method == 'thread/turns/list':
+                self.assertEqual(params['itemsView'], 'notLoaded')
+                if not params.get('cursor'):
+                    return {'data': [{'id': 'last', 'status': 'completed'}], 'nextCursor': 'older'}
+                self.assertEqual(params['cursor'], 'older')
+                return {'data': [self.header]}
+            if method == 'thread/items/list':
+                self.assertEqual(params['turnId'], 'first')
+                self.assertEqual(params['sortDirection'], 'asc' if editing else 'desc')
+                self.before_items()
+                return {'data': self.items}
+            self.fail('Unexpected write or session change: ' + method)
+
+        @contextmanager
+        def source(target):
+            self.assertIs(target, session)
+            yield request, 'generation'
+
+        self.bridge._thread_source = source
+        return {'id': str(uuid.uuid4()), 'action': 'edit-fork' if editing else 'fork',
+                'key': 'sync.' + row['key'], 'version': row['version'], 'text': 'Revised' if editing else None}
+
+    def test_edit_fork_from_saved_opening_sends_only_once_to_the_verified_child(self):
+        body = self.paged_fork(editing=True)
+        child = LiveSession(self.child)
+        child.connected, child.owner = True, 'child-owner'
+        self.target.side_effect = [self.session, child]
+        result = self.bridge.message_action(self.source, body)
+        self.assertEqual((result['status'], result['id']), ('accepted', self.child))
+        self.assertEqual(self.bridge.message_action(self.source, body), result)
+        self.fork.assert_called_once()
+        self.call.assert_called_once()
+        self.assertIs(self.call.call_args.args[0], child)
+        self.assertEqual(self.call.call_args.args[2]['message'], 'Revised')
+        self.assertEqual(self.call.call_args.args[2]['turnId'], 'first')
+
+    def test_only_verified_original_user_message_can_be_edited_on_a_branch(self):
+        body = self.paged_fork(editing=True)
+        with patch.dict(self.verified_item, content=[{'type': 'text', 'text': 'changed'}]):
+            with self.assertRaises(ValueError):
+                self.bridge.message_action(self.source, body)
+        with self.assertRaises(ValueError):
+            self.bridge.message_action(self.source, {**body, 'action': 'edit'})
+        self.fork.assert_not_called()
+        self.call.assert_not_called()
+        self.assertFalse(self.bridge.message_actions)
+
+    def test_paged_fork_rechecks_generation_after_read_and_rejects_steering(self):
+        body = self.paged_fork(editing=True)
+        self.items.insert(0, {'turnId': 'first', 'item': {'id': 'steer', 'type': 'steeringUserMessage'}})
+        with self.assertRaises(ValueError):
+            self.bridge.message_action(self.source, body)
+        self.items.pop(0)
+        self.before_items = lambda: setattr(self.session, 'connection_epoch', self.session.connection_epoch + 1)
+        with self.assertRaises(ValueError):
+            self.bridge.message_action(self.source, body)
+        self.fork.assert_not_called()
+        self.call.assert_not_called()
+        self.assertFalse(self.bridge.message_actions)
+
+    def test_fork_from_evicted_history_needs_the_matching_native_turn_and_message(self):
+        body = self.paged_fork()
+        self.header.update(model='runtime-model', reasoningEffort='high')
+        self.session.saved_view = self.session.history_state = None
+        with self.assertRaises(ValueError):
+            self.bridge.message_action(self.source, dict(body, turnId='wrong'))
+        self.fork.assert_not_called()
+        result = self.bridge.message_action(self.source, dict(body, turnId='first'))
+        self.assertEqual(result['id'], self.child)
+        self.fork.assert_called_once()
+
+    def test_evicted_index_opening_does_not_use_the_desktop_model_as_message_content(self):
+        body = self.paged_fork(editing=True)
+        self.header.update(model='runtime-model', reasoningEffort='high')
+        self.session.saved_view = self.session.history_state = None
+        child = LiveSession(self.child)
+        child.connected, child.owner = True, 'child-owner'
+        self.target.side_effect = [self.session, child]
+        result = self.bridge.message_action(self.source, dict(body, turnId='first'))
+        self.assertEqual((result['status'], result['id']), ('accepted', self.child))
+        self.assertIs(self.call.call_args.args[0], child)
+
+    def test_edit_fork_from_terminal_question_uses_same_policy_as_a_live_question(self):
+        body = self.paged_fork(editing=True)
+        child = LiveSession(self.child)
+        child.connected, child.owner = True, 'child-owner'
+        for status in ('failed', 'interrupted'):
+            with self.subTest(status=status):
+                self.header['status'] = status
+                self.session.saved_view['turns'][0]['status'] = status
+                self.target.side_effect = [self.session, child]
+                result = self.bridge.message_action(self.source, dict(body, id=str(uuid.uuid4())))
+                self.assertEqual(result['status'], 'accepted')
+                self.assertIs(self.call.call_args.args[0], child)
+
+    def test_partially_loaded_turn_must_not_allow_branch_edit_of_a_later_input(self):
+        body = self.paged_fork(editing=True)
+        self.session.state['turns'].insert(0, dict(self.turn('first'), _itemsComplete=False, _firstUserItemId='first-u'))
+        self.items.insert(0, {'turnId': 'first', 'item': {**self.verified_item, 'id': 'earlier'}})
+        with self.assertRaises(ValueError):
+            self.bridge.message_action(self.source, body)
+        self.fork.assert_not_called()
+
+    def test_paged_fork_allows_unrelated_refresh_during_native_read(self):
+        body = self.paged_fork()
+        self.before_items = lambda: setattr(self.session, 'state', dict(self.session.state, title='Renamed'))
+        self.assertEqual(self.bridge.message_action(self.source, body)['id'], self.child)
+        self.fork.assert_called_once()
+
+    def test_fork_from_displayed_saved_answer_verifies_original_and_replays_only_receipt(self):
+        body = self.paged_fork()
+        state = copy.deepcopy(self.session.state)
+        result = self.bridge.message_action(self.source, body)
+        self.assertEqual(result['id'], self.child)
+        self.assertEqual(self.bridge.message_action(self.source, body), result)
+        self.assertEqual(self.reads, ['thread/read', 'thread/turns/list', 'thread/turns/list', 'thread/items/list'])
+        self.assertEqual(self.session.state, state)
+        self.fork.assert_called_once()
+        self.assertEqual(self.fork.call_args.kwargs['turn_id'], 'first')
+        self.assertEqual(self.fork.call_args.kwargs['source_id'], self.source)
+        self.call.assert_not_called()
+
+    def test_paged_fork_rejects_changed_owner_source_or_body_before_any_mutation(self):
+        body = self.paged_fork()
+        for target, field, value in ((self.metadata, 'id', self.child), (self.metadata, 'modelProvider', 'other'),
+                                     (self.metadata, 'cwd', '/other'), (self.header, 'status', 'inProgress'),
+                                     (self.header, 'id', 'removed'), (self.verified_item, 'text', 'changed'),
+                                     (self.verified_item, 'phase', 'commentary'), (self.verified_item, 'id', 'other')):
+            with self.subTest(field=field, value=value), patch.dict(target, {field: value}):
+                with self.assertRaises(ValueError):
+                    self.bridge.message_action(self.source, body)
+                self.assertNotIn(body['id'], self.bridge.message_actions)
+        self.fork.assert_not_called()
+        self.call.assert_not_called()
 
     def test_fork_keeps_source_untouched_and_retains_provider_settings(self):
         before = copy.deepcopy(self.session.state)

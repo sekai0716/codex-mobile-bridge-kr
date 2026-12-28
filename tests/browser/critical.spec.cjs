@@ -1309,6 +1309,105 @@ test('inline account connection methods confirm switches and keep normal lists q
  await expect(page.locator('.ds-list-status')).toContainText('테스트 연결 해제 프롬프트');await expect(page.locator('.ds-list-status')).toBeVisible();
 });
 
+test('desktop project picker keeps the selected root and version through chat creation',async({page})=>{
+  const projects=['one','two'].map((part,index)=>({
+    key:'local|same|root:'+String(index).repeat(64),host:'local',type:'desktop',
+    name:'프로젝트 · /fixture/'+part+'/src',cwd:'/fixture/'+part+'/src',projectVersion:'version-'+part
+  }));
+  const writes=[];
+  await page.route('**/api/projects**',route=>route.fulfill({json:route.request().url().endsWith('/trust')
+    ?{required:false}:{projects,environments:[{key:'desktop|local',type:'desktop',host:'local',name:'Local'}]}}));
+  await page.route('**/api/sessions',route=>{
+    if(route.request().method()!=='POST')return route.continue();
+    writes.push(route.request().postDataJSON());
+    return route.fulfill({status:400,json:{error:'项目目录已变化，请重新选择目录'}});
+  });
+  await ready(page,'session-menu');
+  await page.locator('#new-chat').click();
+  const dialog=page.locator('#new-chat-dialog'),picker=dialog.locator('#new-chat-project');
+  await expect(picker).toHaveValue(projects[0].key);
+  await picker.selectOption(projects[1].key);
+  await expect(dialog.locator('#new-chat-location-summary')).toHaveText('two / src');
+  await dialog.locator('#new-chat-location-summary').click();
+  await expect(dialog.locator('#new-chat-path')).toHaveText(projects[1].cwd);
+  await expect(dialog.locator('#new-chat-path')).toBeVisible();
+  expect(await dialog.evaluate(node=>node.scrollWidth<=node.clientWidth+1)).toBe(true);
+  await dialog.locator('#new-chat-submit').click();
+  await expect(dialog.locator('#new-chat-error')).toContainText('폴더');
+  await expect(picker).toHaveValue(projects[1].key);
+  expect(writes).toHaveLength(1);
+  expect(writes[0]).toMatchObject({project:projects[1].key,projectVersion:'version-two',kind:'desktop'});
+});
+
+test('new chat defaults to the current migrated project and matching root',async({page})=>{
+  const projects=['a','b','c'].map(part=>({key:'local|app-'+part,host:'local',type:'desktop',
+    name:'Workspace '+part,cwd:'/fixture/'+part,groupKey:part==='a'?'local|s1':'local|s2'}));
+  await page.route('**/api/projects**',route=>route.fulfill({json:{projects,
+    environments:[{key:'desktop|local',type:'desktop',host:'local',name:'Local'}]}}));
+  await ready(page,'session-menu');
+  await page.waitForFunction(()=>!listLoading&&listReadFinished);
+  await page.evaluate(()=>{
+    currentId='fixture-active';currentHost='local';
+    listRows=[{id:currentId,host:currentHost,projectKey:'local|s2',cwd:'/fixture/c'}];
+  });
+  await page.locator('#new-chat').click();
+  await expect(page.locator('#new-chat-project')).toHaveValue('local|app-c');
+  await expect(page.locator('#new-chat-location-summary')).toHaveText('fixture / c');
+});
+
+test('past turn offers both branch actions and opens only the returned child',async({page})=>{
+  await ready(page,'session-menu');
+  await page.evaluate(async()=>{
+    await BridgeFeatures.load('chat');
+    const writes=[],opened=[],rows=new Map(),nodes=new Map();
+    const group=document.createElement('section');group.id='previous-turn';
+    Object.assign(group.style,{position:'fixed',top:'12px',left:'10px',zIndex:90,background:'white'});
+    document.body.append(group);
+    for(const key of ['question','answer']){
+      const node=document.createElement('article');
+      node.innerHTML='<div class="message-actions"></div>';group.append(node);
+      const row={key,turnId:'previous',turnStatus:'completed',text:'과거 메시지',version:'v1',
+        editable:key==='question',forkable:key==='answer'};
+      rows.set(key,{row});nodes.set(key,{node});
+    }
+    const timeline=Object.assign(Object.create(ChatTimeline.prototype),{
+      abort:new AbortController(),epoch:'sync',meta:{latestUserTurnId:'current'},rows,nodes,
+      url:()=>'/api/sessions/source/message-action',canEdit:()=>true,
+      onAction:(action,row,line)=>messageActions.open(action,row,line,{
+        request:async(url,body)=>{writes.push(body);return {status:action==='fork'?'created':'accepted',id:'child',host:'local'};},
+        refresh(){},openChat:(id,host)=>opened.push([id,host])
+      })
+    });
+    timeline.refreshActions();
+    window.branchFixture={writes,opened,timeline};
+  });
+  const group=page.locator('#previous-turn'),dialog=page.locator('#message-action-dialog');
+  for(const action of ['여기에서 분기','새 지점에서 편집']){
+    await group.getByRole('button',{name:action,exact:true}).click();
+    await expect(dialog.locator('#message-action-heading')).toHaveText(action);
+    if(action==='새 지점에서 편집'){
+      await expect(dialog.locator('textarea')).toHaveValue('과거 메시지');
+      await dialog.locator('textarea').fill('새 질문');
+    }else await expect(dialog.locator('textarea')).toBeHidden();
+    expect(await dialog.evaluate(node=>node.scrollWidth<=node.clientWidth+1)).toBe(true);
+    await dialog.locator('#message-action-submit').click();
+    await expect(dialog).toBeHidden();
+  }
+  const {writes,opened}=await page.evaluate(()=>({writes:branchFixture.writes,opened:branchFixture.opened}));
+  expect(writes).toMatchObject([
+    {action:'fork',turnId:'previous',key:'sync.answer',text:null},
+    {action:'edit-fork',turnId:'previous',key:'sync.question',text:'새 질문'}
+  ]);
+  expect(opened).toEqual([['child','local'],['child','local']]);
+  await page.evaluate(()=>{
+    const {timeline}=branchFixture;
+    timeline.rows.get('answer').row.forkable=false;
+    timeline.rows.get('question').row.editable=false;
+    timeline.refreshActions();
+  });
+  await expect(group.locator('button:visible')).toHaveCount(0);
+});
+
 test('new-chat models use shared choices before the first input', async ({page}, testInfo) => {
   test.setTimeout(30000);page.setDefaultTimeout(7000);
   const codexRequests=[];

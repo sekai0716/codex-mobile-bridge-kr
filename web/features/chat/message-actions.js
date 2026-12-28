@@ -145,6 +145,7 @@ class MessageActions {
     let attempt;try{attempt=JSON.parse(sessionStorage.getItem(key));}catch{}
     const identity={action,key:timeline.epoch+'.'+row.key,version:row.version,text};
     if(!attempt||Object.keys(identity).some(k=>attempt[k]!==identity[k]))attempt={id:this.uuid(),...identity};
+    if((action==='fork'||action==='edit-fork')&&timeline.epoch==='sync'&&row.turnId)attempt.turnId=row.turnId;
     sessionStorage.setItem(key,JSON.stringify(attempt));
     this.pending=true;this.busy(true);this.error.textContent='';this.submit.textContent=actionText('제출 중…');
     this.dialog.querySelectorAll('button,textarea').forEach(n=>n.disabled=true);

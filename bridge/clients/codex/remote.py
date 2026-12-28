@@ -631,11 +631,17 @@ class AppHosts:
     def projects(self):
         state = self.state()
         rows = []
+        mappings = state.get('app-server-project-id-by-legacy-project-id-by-host') or {}
+        mapping = mappings.get('local:' + str(self.home.resolve()), {}) if isinstance(mappings, dict) else {}
         for project in state.get('local-projects', {}).values():
-            roots = project.get('rootPaths') or []
-            if roots:
-                rows.append({'key': 'local|' + project['id'], 'host': 'local', 'hostLabel': '이 컴퓨터',
-                             'name': project['name'], 'cwd': roots[0]})
+            if not isinstance(project, dict) or not isinstance(project.get('id'), str):
+                continue
+            roots = project.get('rootPaths')
+            if isinstance(roots, list) and roots:
+                identifier = project['id']
+                rows.append({'key': 'local|' + identifier, 'host': 'local', 'hostLabel': '이 컴퓨터',
+                             'name': project.get('name'), 'cwd': roots[0], 'rootPaths': roots,
+                             'nativeProjectId': mapping.get(identifier) if isinstance(mapping, dict) else None})
         hosts = self.hosts()
         for project in state.get('remote-projects', []):
             host = project['hostId']

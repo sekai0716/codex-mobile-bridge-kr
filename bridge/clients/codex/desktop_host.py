@@ -32,7 +32,7 @@ from .ipc import DesktopIPC, IPCError, validate_stream_state
 from . import desktop_runtime as runtime
 
 
-CONTROL_METHODS = frozenset(('thread/loaded/list', 'thread/turns/list', 'thread/items/list',
+CONTROL_METHODS = frozenset(('thread/loaded/list',
     'turn/start', 'turn/steer', 'turn/interrupt', 'thread/settings/update', 'thread/compact/start',
     'thread/revert', 'thread/rollback'))
 

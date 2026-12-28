@@ -41,6 +41,15 @@ test('cancel sends nothing, unknown result keeps draft and retry uses same opera
  assert.equal(ui.requests[0].options?.confirmSend,true);
  ui.line.abort.signal.aborted=true;await ui.control.send();assert.equal(ui.requests.length,2);
 });
+test('paged branch actions carry the source turn without replacing an earlier retry ID',async()=>{
+ for(const action of ['edit-fork','fork']){
+  const ui=fixture();ui.line.epoch='sync';
+  const key='message-action-attempt:'+ui.line.url()+':'+ui.row.key;
+  ui.saved.set(key,JSON.stringify({action,key:'sync.row',version:'v',id:'existing',text:action==='fork'?null:'original'}));
+  await ui.control.open(action,ui.row,ui.line);await ui.control.send();await ui.control.send();
+  assert.deepEqual(ui.requests.map(({body})=>[body.id,body.turnId]),[['existing','turn'],['existing','turn']]);
+ }
+});
 test('successful fork opens only returned host/id and unavailable child retains edit draft',async()=>{
  const ui=fixture();await ui.control.open('edit-fork',ui.row,ui.line);
  ui.setResponse({status:'created',action:'edit-fork',id:'child',host:'remote',draft:'replacement',source:{id:'source',turnId:'turn'}});

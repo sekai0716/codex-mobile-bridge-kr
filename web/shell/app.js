@@ -1016,8 +1016,13 @@ function renderNewChatProjects(){
   if(newChatCanBrowse)$('new-chat-project').append(new Option(t('다른 폴더를 선택하세요…'),'__directory__'));
   $('new-chat-directory-browse').hidden=!newChatCanBrowse;$('new-chat-directory-browse').disabled=false;
   for(const project of projects)$('new-chat-project').append(new Option(project.name,project.key));
-  const selected=listRows.find(row=>row.id===currentId&&row.host===currentHost)?.projectKey;
-  if(projects.some(row=>row.key===selected))$('new-chat-project').value=selected;
+  const current=listRows.find(row=>row.id===currentId&&row.host===currentHost);
+  const group=current?.projectKey?projects.filter(row=>row.groupKey===current.projectKey||
+    row.nativeProjectId&&'local|'+row.nativeProjectId===current.projectKey):[];
+  const selected=projects.find(row=>row.key===current?.projectKey)||
+    group.find(row=>row.cwd===current.cwd)||(group.length===1?group[0]:null);
+  if(selected)$('new-chat-project').value=selected.key;
+  else if(group.length>1)$('new-chat-project').selectedIndex=-1;
   else if(projects.length&&!wsl)$('new-chat-project').value=projects[0].key;
   $('new-chat-project').onchange();
   if(!wsl&&!newChatEnvironments.length){$('new-chat-directory-browse').hidden=true;$('new-chat-project').replaceChildren();$('new-chat-submit').disabled=true;}
@@ -1110,6 +1115,7 @@ $('new-chat-form').onsubmit=async event=>{
   if(directory&&!directory.path){$('new-chat-error').textContent=t('전체 프로젝트 디렉터리를 입력하세요.');return;}
   if(newChatModelsEnabled&&(!newChatModelPicker||!newChatModelPicker.valid()))return;
   const modelOptions=newChatModelsEnabled?newChatModelPicker.selection():{};
+  const projectVersion=kind==='desktop'&&!directory&&newChatProjects.find(row=>row.key===project)?.projectVersion;
   const selection=directory?JSON.stringify(directory):project;
   if(!project){$('new-chat-error').textContent=t('프로젝트를 선택하거나 프로젝트 없음을 선택하세요.');return;}
   let attempt;
@@ -1139,7 +1145,7 @@ $('new-chat-form').onsubmit=async event=>{
       }
     }
     if(!stillCurrent())return;
-    const result=await api(newChatUrl('/api/sessions'),{id:attempt.id,project:attempt.project,title:attempt.title,...attempt.modelOptions,...(attempt.kind?{kind:attempt.kind}:{})},undefined,stillCurrent);
+    const result=await api(newChatUrl('/api/sessions'),{id:attempt.id,project:attempt.project,title:attempt.title,...attempt.modelOptions,...(attempt.kind?{kind:attempt.kind}:{}),...(projectVersion?{projectVersion}:{})},undefined,stillCurrent);
     if(!stillCurrent())return;
     if(typeof result.id!=='string'||!result.id||result.host!==host)throw Error('생성된 채팅을 확인할 수 없습니다.');
     sessionStorage.removeItem('new-chat-attempt');$('new-chat-dialog').close();

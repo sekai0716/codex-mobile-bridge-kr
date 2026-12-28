@@ -1308,6 +1308,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self.output(200, self.server.bridge.entries.get(entry).create_chat(
                         body.get('project'), body.get('title'), body.get('id'), **model_options))
                 fields = (body.get('project'), body.get('title'), body.get('id'))
+                if 'projectVersion' in body:
+                    model_options['project_version'] = body['projectVersion']
                 result = (self.server.bridge.create_chat(*fields, kind=body['kind'], **model_options) if 'kind' in body
                           else self.server.bridge.create_chat(*fields, **model_options))
                 return self.output(200, result)

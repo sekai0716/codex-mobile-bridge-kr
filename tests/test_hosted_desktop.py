@@ -778,6 +778,39 @@ class HostedSessionTests(unittest.TestCase):
         self.assertTrue(all(row and row['turnId'] == 'quota-turn' and row['owner'] == owner for row in observed))
         self.assertFalse(any(m.get('method') in ('thread/resume', 'thread/start', 'turn/start') for m in self.writes))
 
+    def test_branch_source_reads_through_shared_desktop_without_turn_control(self):
+        from bridge.features.sessions.fork_source import verified_message
+        from bridge.features.sessions.model import normalize_state
+        from bridge.features.sessions.timeline import Timeline
+
+        self.items.insert(0, {'turnId': 'turn', 'item': {'id': 'input', 'type': 'userMessage',
+                           'content': [{'type': 'text', 'text': 'original'}]}})
+        turn = {'turnId': 'turn', 'status': 'completed', 'items': [row['item'] for row in self.items]}
+        view = normalize_state({'id': 't', 'turns': [turn]}, process_bodies=False)
+        timeline = Timeline()
+        timeline.update({**view, 'sequence': 1}, conversation=True)
+        follower = _Follower(Mock(), 'owner', 'token', 'generation', self.sessions)
+        self.addCleanup(follower.close)
+        client = follower.handle({'type': 'request', 'method': 'initialize',
+                                  'params': {'controlToken': 'token', 'generation': 'generation'}})
+        metadata = MetadataClient(self.temp.name)
+        def relay(method, params, timeout):
+            packet = follower.handle({'type': 'request', 'method': method, 'sourceClientId': client['clientId'],
+                                      'params': params, 'timeoutMs': int(timeout * 1000)})
+            return {'result': packet}
+
+        before = len(self.writes)
+        with patch.object(metadata.client, 'request', side_effect=relay):
+            for row in timeline.rows:
+                result = verified_message(metadata.request, 't', self.temp.name, 'original-provider', 'turn',
+                                          row['key'], row['version'], None, editing=row['role']=='user')
+                self.assertEqual(result['text'], row['text'])
+            for method in ('turn/start', 'thread/resume', 'thread/rollback'):
+                with self.assertRaises(AppServerRequestNotSent):
+                    metadata.request(method, {'threadId': 't'})
+        self.assertEqual([m['method'] for m in self.writes[before:]],
+                         ['thread/read', 'thread/turns/list', 'thread/items/list'] * 2)
+
     def test_hosted_metadata_lists_tools_for_a_thread_without_allowing_tool_execution(self):
         follower = _Follower(Mock(), 'owner', 'token', 'generation', self.sessions)
         self.addCleanup(follower.close)

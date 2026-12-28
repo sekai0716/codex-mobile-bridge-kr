@@ -15,7 +15,8 @@ from .app_server import (AppServerUnavailable, AppServerUnknownResult, AppServer
 
 MAX_LINE = 64 * 1024 * 1024
 METADATA_METHODS = frozenset(('thread/fork', 'thread/list', 'thread/inject_items', 'thread/name/set',
-                              'thread/read', 'thread/backgroundTerminals/list', 'thread/delete',
+                              'thread/read', 'thread/turns/list', 'thread/items/list',
+                              'thread/backgroundTerminals/list', 'thread/delete',
                               'mcpServerStatus/list'))
 
 

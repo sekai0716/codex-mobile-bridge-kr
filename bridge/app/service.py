@@ -24,7 +24,7 @@ from bridge.features.sessions.offline_delivery import (
     delivery_turn_id, outbox_waiting, require_intent,
 )
 from bridge.features.sessions.message_management import snapshot as management_snapshot, mutate as management_mutate, queue_version
-from bridge.features.sessions import history_search
+from bridge.features.sessions import fork_source, history_search
 
 from bridge.features.terminals.manager import TerminalManager
 from bridge.features.sessions.side_chat import SideChats
@@ -70,7 +70,7 @@ from bridge.features.sessions.organization import OrganizationNotSent
 from bridge.features.sessions.pins import SessionPins
 from bridge.features.sessions.question_skips import QuestionSkips
 from bridge.features.sessions.organization import organization as native_organization
-from bridge.features.sessions.projects import Projects
+from bridge.features.sessions.projects import Projects, desktop_choices
 from bridge.features.sessions.timeline import Timeline, process_row
 from bridge.features.sessions.subagent_chat import SubagentChat
 from bridge.features.sessions import sync as history_sync
@@ -1078,29 +1078,8 @@ class Bridge:
         try:
             roots = self.store.native_project_roots()
         except StoreUnavailable:
-            # 이전 형식의 목록은 계속 표시한다. 생성 직전 등록 확인은 따로 수행한다.
-            return projects
-        # 동일한 ID가 옮겨진 경우 예전 경로의 새 소유자로 채팅을 만들지 않는다.
-        registered = {'local|' + row['id'] for row in roots if isinstance(row['id'], str) and row['id']}
-        projects = [row for row in projects if row['key'] not in registered]
-        by_path = {}
-        for row in roots:
-            try:
-                identity = project_directory(row['cwd'])
-            except (OSError, ValueError):
-                continue
-            path = os.path.normcase(identity['cwd'])
-            # 여러 프로젝트가 공유하거나 루트가 여러 개인 경우 대표 폴더를 추정하지 않는다.
-            if path in by_path or row['rootCount'] != 1:
-                by_path[path] = None
-                continue
-            project_id = row['id']
-            if not isinstance(project_id, str) or not project_id or project_id == 'independent' or '|' in project_id:
-                continue
-            by_path[path] = {'key': 'local|' + project_id, 'host': 'local', 'hostLabel': '이 컴퓨터',
-                             'name': row['name'] or project_path_name(identity['cwd']), 'cwd': identity['cwd'],
-                             'directoryIdentity': identity, 'nativeProjectId': project_id}
-        return [*projects, *(row for row in by_path.values() if row)]
+            roots = []
+        return desktop_choices(self.codex_home, projects, roots)
 
     def project_host(self, key):
         if not isinstance(key, str):
@@ -1136,7 +1115,15 @@ class Bridge:
                 continue
             key = identity(project)
             if key in known:
-                known[key]['nativeProject'] = True
+                existing = known[key]
+                if project.get('directoryIdentity'):
+                    # 오래된 폴더 키를 새 대상에 재사용하지 않는다. 활성 앱의 선택 항목을 다시 제시한다.
+                    if existing.get('directoryIdentity') and existing['directoryIdentity'] != project['directoryIdentity']:
+                        existing.clear()
+                    else:
+                        project = dict(project, key=existing['key'])
+                    existing.update(project, type='desktop')
+                existing['nativeProject'] = True
             else:
                 row = dict(project, type='desktop', nativeProject=True)
                 projects.append(row)
@@ -1250,9 +1237,11 @@ class Bridge:
             raise CreationUnavailable('此目录对应多个原生项目，请在电脑 App 确认项目归属后重试')
         if native:
             return native[0]
-        # 이전 Codex에서는 로컬 프로젝트가 앱의 저장 목록에만 있다.
-        return next((row for row in self.hosts.projects() if row['host'] == 'local' and
-                     os.path.normcase(os.path.realpath(row['cwd'])) == canonical), None)
+        # 앱 사이드바가 세션 DB보다 먼저 갱신될 수 있다.
+        for row in self._desktop_projects():
+            if row['host'] == 'local' and os.path.normcase(os.path.realpath(row['cwd'])) == canonical:
+                return dict(row, id=row.get('nativeProjectId'))
+        return None
 
     def _confirm_desktop_project(self, project, entry):
         host = project['host']
@@ -1344,7 +1333,7 @@ class Bridge:
         return {**value, 'capabilities': {'models': True, 'effort': True, 'manualModels': True, 'manualEffort': True}}
 
     @operation(project='project_key')
-    def create_chat(self, project_key, title, request_id, kind='desktop', model_options=None):
+    def create_chat(self, project_key, title, request_id, kind='desktop', model_options=None, project_version=None):
         from bridge.features.sessions.creation_models import intent
         model_options = model_options or {}
         if self.host.startswith('codex:'):
@@ -1362,7 +1351,11 @@ class Bridge:
         if self.local and project_key in ('local|independent', self.host+'|independent'):
             project = {'host': self.host, 'cwd': None}
         if project is None:
+            if project_version is not None or self.directory_projects.get(project_key):
+                raise ValueError('项目目录已变化，请重新选择目录')
             raise ValueError('请选择电脑 App 中已保存的项目')
+        if project_version is not None and project_version != project.get('projectVersion'):
+            raise ValueError('项目目录已变化，请重新选择目录')
         title = title.strip()
         with self.create_lock:
             entry = self.creations.get(request_id)
@@ -1446,13 +1439,15 @@ class Bridge:
                         cwd = (project_directory(project['cwd'], expected=project['directoryIdentity'])['cwd']
                                if project.get('directoryIdentity') else project['cwd']) or independent_directory(self.data_dir, request_id)
                         native_project = ({'name': project.get('name'),
-                            'required': bool(project.get('directoryIdentity') and not project.get('nativeProject'))} if project['cwd'] else None)
+                            'required': bool(project.get('projectVersion') and not project.get('legacyProject') or
+                                             project.get('directoryIdentity') and not project.get('nativeProject'))} if project['cwd'] else None)
                         if project.get('nativeProjectId'):
                             native_project.update(id=project['nativeProjectId'], required=True)
                         if entry.get('phase') == 'project-ready':
                             entry['phase'] = 'creating-thread'
                             self._save_creations()
                         thread_id = create_empty(self.catalog_reader.executable, self.codex_home, cwd, title,
+                                                 directory_identity=project.get('directoryIdentity'),
                                                  project=native_project, **{key: model_options[key] for key in ('model', 'effort') if key in model_options})
                         entry['runtimeCwd'] = cwd
                     except CreationUnavailable:
@@ -1599,6 +1594,68 @@ class Bridge:
                 result[key] = latest[key] if key in latest else permissions[key]
         return result
 
+    @contextmanager
+    def _resolve_message_action(self, session, body, sync_cursor):
+        cursor = body['key']
+        with session.condition:
+            if not sync_cursor:
+                timeline = session.timeline
+                timeline.update(session.view(), limit=session.timeline_limit)
+                position = timeline.position(cursor)
+                if position is None:
+                    raise ValueError(fork_source.CHANGED)
+                yield timeline, timeline.rows[position]
+                return
+
+            key = cursor.partition('.')[2]
+            state = session.state or {}
+            owner_turns = {turn.get('turnId'): turn for turn in ordered_turns(state)}
+            view = session.view(process_bodies=False)
+            editing = body['action'] == 'edit-fork'
+            paged_fork = (body['action'] in ('fork', 'edit-fork') and self.local and session.runtime == 'desktop' and
+                          not self._native_history_complete(state))
+            if not paged_fork:
+                view['turns'] = [turn for turn in view['turns'] if turn['id'] in owner_turns]
+            timeline = Timeline()
+            timeline.update(view, conversation=True)
+            position = timeline.positions.get(key)
+            row = timeline.rows[position] if position is not None else None
+            if row and row['turnId'] in owner_turns and (
+                    not paged_fork or self._native_turn_items_complete(owner_turns[row['turnId']])):
+                yield timeline, row
+                return
+            # 이전 페이지가 이미 화면에만 남았을 때도 클라이언트의 ID는 조회 위치로만 사용한다.
+            turn_id = row['turnId'] if row else body.get('turnId')
+            if (not paged_fork or not isinstance(turn_id, str) or not turn_id or len(turn_id) > 256 or
+                    not re.fullmatch(r'[0-9a-f]{24}-0', key) or
+                    (row and (not row['editable' if editing else 'forkable'] or row['version'] != body.get('version'))) or
+                    (turn_id in owner_turns and self._native_turn_items_complete(owner_turns[turn_id]))):
+                raise ValueError(fork_source.CHANGED)
+            label = next(({'model': t.get('model'), 'effort': t.get('effort')}
+                          for t in view['turns'] if t['id'] == turn_id), None)
+            owner, epoch = session.owner, session.connection_epoch
+            cwd, provider = state.get('cwd'), state.get('modelProvider')
+        # IPC 조회 동안 상태 갱신을 막지 않는다. 재연결로 소유자가 바뀌면 쓰기 전에 중단한다.
+        try:
+            with self._thread_source(session) as (request, generation):
+                if owner and owner.startswith('desktop-runtime:') and owner != 'desktop-runtime:' + generation:
+                    raise ValueError(fork_source.CHANGED)
+                row = fork_source.verified_message(request, session.id, cwd, provider, turn_id, key,
+                                                   body.get('version'), label, editing=editing)
+        except (AppServerError, IPCError, OSError, KeyError, TypeError, AttributeError) as exc:
+            raise ValueError('원본 메시지를 확인할 수 없어 분기를 만들지 않았습니다. 다시 연결한 후 시도해 주세요.') from exc
+        with session.condition:
+            current = session.state or {}
+            if (not session.connected or session.owner != owner or session.connection_epoch != epoch or
+                    current.get('cwd') != cwd or current.get('modelProvider') != provider or
+                    session.runtime != 'desktop' or current.get('id', current.get('sessionId')) != session.id):
+                raise ValueError(fork_source.CHANGED)
+            # 제목 변경이나 다른 턴의 갱신은 허용하되, 조회한 턴 자체가 바뀐 경우에는 중단한다.
+            live = next((t for t in ordered_turns(current) if t.get('turnId') == turn_id), None)
+            if live != owner_turns.get(turn_id) or (live is None and self._native_history_complete(current)):
+                raise ValueError(fork_source.CHANGED)
+            yield timeline, row
+
     @operation
     def message_action(self, thread_id, body):
         self._require_desktop_feature(thread_id)
@@ -1621,25 +1678,11 @@ class Bridge:
                 return self._action_result(entry)
             session = self._target(thread_id)
             cursor = body.get('key', '')
-            sync_cursor = isinstance(cursor, str) and cursor.startswith('sync.')
+            if not isinstance(cursor, str) or not cursor:
+                raise ValueError(fork_source.CHANGED)
+            sync_cursor = cursor.startswith('sync.')
             with session.action_lock, (nullcontext() if sync_cursor else session.timeline_lock):
-                with session.condition:
-                    if sync_cursor:
-                        # Synchronization keys are locators only. Rebuild from
-                        # the current owner while holding the original write gate.
-                        timeline = Timeline()
-                        owner_turns = {turn.get('turnId') for turn in ordered_turns(session.state or {})}
-                        view = session.view(process_bodies=False)
-                        view['turns'] = [turn for turn in view['turns'] if turn['id'] in owner_turns]
-                        timeline.update(view, conversation=True)
-                        position = timeline.positions.get(cursor.partition('.')[2])
-                    else:
-                        timeline = session.timeline
-                        timeline.update(session.view(), limit=session.timeline_limit)
-                        position = timeline.position(cursor)
-                    if position is None:
-                        raise ValueError('消息位置已变化，请刷新后重试')
-                    row = timeline.rows[position]
+                with self._resolve_message_action(session, body, sync_cursor) as (timeline, row):
                     if row['version'] != body.get('version'):
                         raise ValueError("메시지가 변경되었습니다. 다시 열어보세요.")
                     if action == 'fork' and not row['forkable'] or action != 'fork' and not row['editable']:
