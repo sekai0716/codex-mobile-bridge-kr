@@ -211,20 +211,33 @@ class ComposerToolbar {
     const feature = window.BridgeOfflineComposer;
     const key = route ? JSON.stringify(route) : '';
     const previous = this.offlineRoute;
-    if (previous?.key === key && previous.offline === offline && previous.account === account && previous.writable === writable) return;
+    const same = previous?.key === key && previous.account === account && previous.writable === writable;
+    if (same && previous.offline === offline) return;
+    this.clearDraftError(previous);
     this.outboxEditor?.close();
-    const current = this.offlineRoute = route && feature && writable ? { key, route, offline, draft, account, writable, revision: 0 } : null;
+    // 저장 중 연결만 바뀌면 대기열 처리와 그 뒤의 편집을 계속 같은 입력창에서 정리한다.
+    if (same && feature && previous.saving) {
+      previous.offline = offline;
+      previous.draft = draft;
+      previous.enqueuedContent.connectionChanged = true;
+    } else {
+      this.offlineRoute = route && feature && writable ?
+        { key, route, offline, draft, account, writable, revision: 0, dirty: same && previous.dirty } : null;
+    }
+    const current = this.offlineRoute;
     this.form.toggleAttribute('data-offline-composer', !!route && offline);
     this.form.toggleAttribute('data-offline-composer-readonly', !!route && offline && !writable);
     this.renderOutbox();
     this.requestSync();
-    if (!current || !offline && !account) return;
+    if (!current || current.saving || !offline && !account) return;
     const initial = draft.read();
     void feature.get(route).then((record) => {
-      if (this.offlineRoute !== current) return;
+      if (this.offlineRoute !== current || current.saving || current.offline !== offline) return;
       if (current.revision === 0 && (!account || !record?.account || account === record.account)) {
         const fromOnline = offline && previous?.key === key && previous.account === account && !previous.offline;
-        if (offline && (initial.text || initial.quotes?.length || initial.attachmentDrafts?.length || initial.skills?.length) && (fromOnline || !record?.draft)) {
+        const hasContent = initial.text || initial.quotes?.length || initial.attachmentDrafts?.length || initial.skills?.length;
+        // 저장되지 않은 수정은 전체 지우기까지 포함해 이전 저장본보다 우선한다.
+        if (current.dirty || (offline && hasContent && (fromOnline || !record?.draft))) {
           this.saveOfflineDraft(initial);
         } else if (record?.draft && (offline || record.account === account)) {
           draft.restore(record.draft);
@@ -233,7 +246,9 @@ class ComposerToolbar {
       this.renderOutbox();
       this.requestSync();
     }).catch(() => {
-      if (this.offlineRoute === current && offline) this.showError(new Error('离线草稿暂不可用'));
+      if (this.offlineRoute === current && !current.saving && current.offline && offline && !current.revision) {
+        this.showError(new Error('离线草稿暂不可用'), current);
+      }
     });
   }
 
@@ -250,15 +265,22 @@ class ComposerToolbar {
   saveOfflineDraft(draft = this.offlineRoute?.draft.read()) {
     const current = this.offlineRoute;
     if (!current || !current.offline && !current.account) return;
-    current.revision++;
+    const revision = ++current.revision;
+    current.dirty = true;
     if(current.enqueuedContent)draft={...draft,
       attachmentDrafts:draft.attachmentDrafts?.filter(row=>!current.enqueuedContent.attachments.has(row.id)),
       skills:draft.skills?.filter(id=>!current.enqueuedContent.skills.has(id)),
       quotes:draft.quotes?.filter(quote=>!current.enqueuedContent.quotes.has(JSON.stringify(quote))),
     };
-    void Promise.resolve(window.BridgeOfflineComposer.saveDraft(current.route, draft)).catch(() => {
-      if (current.offline && this.offlineRoute === current) this.showError(new Error('离线草稿保存失败'));
-    });
+    const latest = () => this.offlineRoute === current && current.revision === revision;
+    void Promise.resolve(window.BridgeOfflineComposer.saveDraft(current.route, draft)).then(
+      () => {
+        if (!latest()) return;
+        current.dirty = false;
+        this.clearDraftError(current);
+      },
+      () => { if (latest() && current.offline) this.showError(new Error('离线草稿保存失败'), current); },
+    );
   }
 
   async enqueueOffline(body, clearSentContent) {
@@ -276,9 +298,17 @@ class ComposerToolbar {
     const revision = current.revision;
     try {
       await window.BridgeOfflineComposer.enqueue(current.route, body);
+      const edited = current.revision !== revision;
+      if (!edited) {
+        current.dirty = false;
+        this.clearDraftError(current);
+      }
       clearSentContent?.(current.enqueuedContent, this.offlineRoute === current);
       if (this.offlineRoute === current && current.revision === revision) {
         current.draft.restore({ text: '', selectionStart: 0, selectionEnd: 0, quotes: [],attachmentDrafts:[] });
+      } else if (this.offlineRoute === current && edited && current.dirty && current.enqueuedContent.connectionChanged) {
+        // 대기열에 넣은 첨부·스킬·인용이 제외되는 동안 후속 편집만 다시 저장한다.
+        this.saveOfflineDraft();
       }
       this.renderOutbox();
     } catch {
@@ -452,7 +482,16 @@ class ComposerToolbar {
       ComposerUI.attribute(control, 'title', label);
     }
   }
-  showError(error) {
+  clearDraftError(owner) {
+    // 같은 상태 줄에 표시되는 전송 오류나 다른 채팅의 경고를 지우지 않는다.
+    if (!owner || this.draftErrorOwner !== owner) return;
+    this.draftErrorOwner = null;
+    this.status.hidden = true;
+    this.status.textContent = '';
+  }
+  showError(error, draftOwner = null) {
+    if (draftOwner && !this.status.hidden && !this.draftErrorOwner) return;
+    this.draftErrorOwner = draftOwner;
     this.status.textContent = ComposerUI.t(error.message);
     this.status.hidden = false;
     this.setCollapsed(false);
@@ -973,6 +1012,7 @@ class ComposerToolbar {
   }
   dispose() {
     this.disposed = true;
+    this.offlineRoute = null;
     window.removeEventListener('bridge-offline-composer-change', this.onOfflineChange);
     this.outboxEditor?.close();
     this.outbox.remove();

@@ -25,6 +25,156 @@ test.beforeEach(async ({ page, context, baseURL }) => {
     input.setSelectionRange(2, 4);
   });
 });
+test('offline draft errors follow the current draft and clear only on recovery', async ({ page }) => {
+  const notice = page.locator('#composer .toolbar-status');
+  await page.evaluate(() => {
+    const toolbar = __toolbarTest.main;
+    const route = {provider: 'codex', host: 'local', session: 'first'};
+    const draft = {read: () => ({text: ''}), restore: () => { throw Error('unexpected restore'); }};
+    window.BridgeOfflineComposer = {
+      get: async () => { throw Error('read'); },
+      peek: () => null,
+      saveDraft: async () => { throw Error('write'); },
+    };
+    __toolbarTest.connect = (offline, session = route.session) =>
+      toolbar.setOfflineRoute({...route, session}, offline, draft, 'account');
+    __toolbarTest.connect(true);
+  });
+  await expect(notice).toBeVisible();
+  await expect(notice).toHaveText('离线草稿暂不可用');
+  await page.evaluate(() => __toolbarTest.connect(false));
+  await expect(notice).toBeHidden();
+  await page.evaluate(() => __toolbarTest.connect(true));
+  await expect(notice).toBeVisible();
+  await page.evaluate(() => {
+    BridgeOfflineComposer.get = async () => null;
+    __toolbarTest.connect(true, 'other');
+  });
+  await expect(notice).toBeHidden();
+  await page.evaluate(() => __toolbarTest.main.saveOfflineDraft());
+  await expect(notice).toHaveText('离线草稿保存失败');
+  await expect(notice).toBeVisible();
+  await page.evaluate(() => {
+    BridgeOfflineComposer.saveDraft = async () => ({});
+    __toolbarTest.main.saveOfflineDraft();
+  });
+  await expect(notice).toBeHidden();
+  await page.evaluate(async () => {
+    const {main} = __toolbarTest;
+    let reject;
+    BridgeOfflineComposer.saveDraft = () => new Promise((_, fail) => { reject = fail; });
+    main.saveOfflineDraft();
+    BridgeOfflineComposer.saveDraft = async () => ({});
+    main.saveOfflineDraft();
+    await Promise.resolve();
+    reject(Error('older write'));
+  });
+  await expect(notice).toBeHidden();
+  await page.evaluate(() => {
+    __toolbarTest.main.showError(Error('send error'));
+    __toolbarTest.main.saveOfflineDraft();
+    __toolbarTest.connect(false);
+  });
+  await expect(notice).toBeVisible();
+  await expect(notice).toHaveText('send error');
+  await expect(page.locator('#message')).toHaveValue('保留草稿与光标');
+});
+
+test('reconnect retains unsaved input and deletions only within the same chat and account', async ({ page }) => {
+  const result = await page.evaluate(async () => {
+    const {main} = __toolbarTest, input = main.input, saved = [];
+    const route = {provider: 'codex', host: 'local', session: 'first'};
+    const draft = {
+      read: () => ({text: input.value, selectionStart: input.selectionStart, selectionEnd: input.selectionEnd}),
+      restore: value => { input.value = value.text; },
+    };
+    let account = 'one', failing = true;
+    window.BridgeOfflineComposer = {
+      get: async target => ({account, draft: {text: account + '/' + target.session}}),
+      peek: () => null,
+      saveDraft: async (target, value) => {
+        if (failing) throw Error('write');
+        saved.push([account, target.session, value.text]);
+      },
+    };
+    const connect = async (offline, session = 'first') => {
+      main.setOfflineRoute({...route, session}, offline, draft, account);
+      await new Promise(resolve => setTimeout(resolve, 0));
+    };
+    const type = async text => {
+      input.value = text;
+      main.saveOfflineDraft();
+      await Promise.resolve();
+    };
+    input.value = '';
+    await connect(true);
+    const values = [input.value];
+    await type('latest');
+    await connect(false);
+    values.push(input.value);
+    await connect(true);
+    await type('');
+    failing = false;
+    await connect(false);
+    values.push(input.value);
+    failing = true;
+    await connect(true);
+    await type('only in first');
+    await connect(false, 'other');
+    values.push(input.value);
+    await connect(true, 'other');
+    await type('only in one');
+    account = 'two';
+    await connect(false, 'other');
+    values.push(input.value);
+    return {values, saved, hidden: main.status.hidden};
+  });
+  expect(result).toEqual({values: ['one/first', 'latest', '', 'one/other', 'two/other'],
+    saved: [['one', 'first', '']], hidden: true});
+});
+
+test('reconnect during enqueue keeps only later edits when their first save fails', async ({ page }) => {
+  const state = await page.evaluate(async () => {
+    const {main} = __toolbarTest, input = main.input;
+    const route = {provider: 'codex', host: 'local', session: 'queue'};
+    let finish, queued = 0, store = Promise.resolve();
+    const writes = [], record = {canSend: true, account: 'one', draft: {text: 'A'}};
+    const fields = {skills: ['skill'], attachmentDrafts: [{id: 'file'}], quotes: [{text: 'quote'}]};
+    const draft = {
+      read: () => ({text: input.value, ...fields}),
+      restore: value => { input.value = value.text; },
+    };
+    window.BridgeOfflineComposer = {
+      peek: () => record,
+      get: async () => { await store.catch(() => {}); return record; },
+      enqueue: () => {
+        queued++;
+        return store = new Promise(resolve => { finish = () => { record.draft = {text: ''}; resolve(); }; });
+      },
+      saveDraft: (_, value) => {
+        const attempt = writes.push(value);
+        return store = store.catch(() => {}).then(() => {
+          if (attempt === 1) throw Error('write');
+          record.draft = value;
+        });
+      },
+    };
+    input.value = '';
+    main.setOfflineRoute(route, true, draft, 'one');
+    await new Promise(resolve => setTimeout(resolve, 0));
+    const sending = main.enqueueOffline({text: 'A'});
+    input.value = 'B';
+    main.saveOfflineDraft();
+    main.setOfflineRoute(route, false, draft, 'one');
+    finish();
+    await sending;
+    await new Promise(resolve => setTimeout(resolve, 0));
+    return {queued, input: input.value, stored: record.draft, writes};
+  });
+  const edited = {text: 'B', skills: [], attachmentDrafts: [], quotes: []};
+  expect(state).toEqual({queued: 1, input: 'B', stored: edited, writes: [edited, edited]});
+});
+
 async function edit(page, select = true) {
   await page.locator('#composer .toolbar-more').click();
   await page.locator('.toolbar-menu[open] .toolbar-edit-button').click();
