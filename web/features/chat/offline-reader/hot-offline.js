@@ -168,7 +168,9 @@
       // leave archive mode without applying a background snapshot.
       if(held&&retained()&&(!current||stillSelected(current))){
         target.offline=false;
-        if(!merged){
+        if(merged){
+          sync.retryVisibleReads();
+        }else{
           if(wasOffline){
             const keep=stayed();
             sync.before=view.before=keep?original.before:null;

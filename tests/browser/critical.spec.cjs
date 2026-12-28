@@ -11,6 +11,125 @@ test.beforeEach(async ({context, request, baseURL}) => {
   expect(await (await request.get('/__fixture_health')).json()).toEqual({fixture: 'cmb-browser-regression'});
 });
 
+test('a live chat preserves its transcript and clears the failed process pager on a healthy watch',async({page})=>{
+  await ready(page);
+  await page.evaluate(async()=>{
+    await BridgeFeatures.load('chat');
+    const viewport=document.createElement('section'),container=document.createElement('div');
+    viewport.style.cssText='position:fixed;inset:0;z-index:100;overflow:auto;background:var(--bg)';
+    viewport.id='process-recovery';viewport.append(container);document.body.append(viewport);
+    const base={turnId:'t',turnStatus:'inProgress',version:'1'};
+    const marker={...base,key:'g',processCursor:'g',kind:'processPage',role:'activity'};
+    const rows=[{...base,key:'q',role:'user',text:'Original question'},marker,
+      {...base,key:'a',role:'assistant',phase:'commentary',text:'Current progress'}];
+    const step=key=>({...base,key,kind:'commandExecution',role:'activity',text:'echo '+key});
+    let recover;
+    const ready=new Promise(resolve=>{recover=resolve;});
+    const state=window.__processRecovery={recover,attempts:0};
+    const url=action=>'/synthetic/'+action;
+    const request=async(raw,body)=>{
+      const query=new URL(raw,location.href).searchParams,mode=query.get('mode');
+      if(body!==undefined)throw Error('unexpected write');
+      if(mode==='recent')return {rows,index:rows,turns:[{id:'t',status:'inProgress',processes:[marker]}],
+        meta:{status:'active',requests:[]},sourceVersion:'same'};
+      if(mode==='watch'){await ready;return {notModified:true,version:'same'};}
+      if(mode!=='process'||query.get('key')!=='g')throw Error('unexpected request');
+      if(query.get('after')==='latest')return {rows:[step('second')],previous:'second'};
+      if(query.get('before')!=='second')throw Error('lost boundary');
+      if(++state.attempts<=2)throw Object.assign(Error('temporary'),{status:503});
+      return {rows:[step('first')],previous:null};
+    };
+    state.timeline=new ChatTimeline({url,request,syncTarget:{url:url('sync'),request},
+      elements:{viewport,container,older:document.createElement('button'),newer:document.createElement('button')},
+      renderMeta(){},renderText:(node,text)=>{node.textContent=text;},status(){}});
+    await state.timeline.start();
+  });
+  const panel=page.locator('#process-recovery');
+  await page.waitForFunction(()=>window.__processRecovery.attempts===2);
+  await expect(panel.locator('button.chat-process-page:visible')).toHaveCount(1);
+  await expect(panel.locator('[data-key="process-later:g"]')).toBeVisible();
+  await expect(panel.locator('[data-key="process-earlier:g"]')).toBeHidden();
+  await expect(panel.getByText('Current progress',{exact:true})).toBeVisible();
+  await page.evaluate(()=>window.__processRecovery.recover());
+  await page.waitForFunction(()=>window.__processRecovery.attempts===3);
+  await expect(panel.locator('.chat-process-page:visible')).toHaveCount(0);
+  await expect(panel.getByText('Original question',{exact:true})).toBeVisible();
+  await expect(panel.getByText('Current progress',{exact:true})).toBeVisible();
+  const transcript=panel.locator('[data-key="q"],[data-key="first"],[data-key="second"],[data-key="a"]');
+  await expect(transcript).toHaveCount(4);
+  expect(await transcript.evaluateAll(nodes=>nodes.map(node=>node.dataset.key))).toEqual(['q','first','second','a']);
+  expect(await page.evaluate(()=>{
+    const {timeline}=window.__processRecovery;
+    const rows=timeline.sync.project().filter(row=>row.kind!=='syncProcessPage').map(row=>row.key);
+    timeline.dispose();
+    return rows;
+  })).toEqual(['q','first','second','a']);
+});
+
+test('a healthy watch resumes an interrupted detail at its last offset without retrying denied reads',async({page})=>{
+  await ready(page);
+  await page.evaluate(async()=>{
+    await BridgeFeatures.load('chat');
+    const viewport=document.createElement('section'),container=document.createElement('div');
+    viewport.id='body-recovery';viewport.append(container);document.body.append(viewport);
+    const rows=['reply','denied','unavailable','folded','archive','missing'].map(key=>({key,turnId:key,kind:'agentMessage',role:'assistant',
+      ...(key==='folded'?{phase:'commentary'}:{}),
+      text:'preview',version:'v1',truncated:true,detailCursor:key}));
+    let recover;
+    const waiting=new Promise(resolve=>{recover=resolve;});
+    const state=window.__bodyRecovery={recover,watches:0,offsets:{reply:[],denied:[],unavailable:[],folded:[],archive:[],missing:[]}};
+    const url=action=>'/synthetic/'+action;
+    const request=async(raw,body)=>{
+      const query=new URL(raw,location.href).searchParams,mode=query.get('mode');
+      if(body!==undefined)throw Error('unexpected write');
+      if(mode==='recent')return {index:rows,rows,meta:{status:'idle',requests:[]},sourceVersion:'same'};
+      if(mode==='watch'){await waiting;state.watches++;return {notModified:true,version:'same'};}
+      if(mode!=='body')throw Error('unexpected request');
+      const key=query.get('key'),offset=Number(query.get('offset'));
+      state.offsets[key].push(offset);
+      if(key==='archive'&&!state.watches||key==='missing'){
+        state.timeline.syncTarget.offline=true;
+        throw Error('Offline history unavailable');
+      }
+      if(key==='denied')throw Object.assign(Error('permission'),{status:403});
+      if(key==='unavailable'||key==='folded'||offset&&!state.watches)throw Object.assign(Error('network'),{status:503});
+      return {key,version:'v1',text:offset?'second':'first ',offset,next:offset?null:6};
+    };
+    const timeline=state.timeline=new ChatTimeline({url,request,syncTarget:{url:url('sync'),request},
+      elements:{viewport,container,older:document.createElement('button'),newer:document.createElement('button')},
+      renderMeta(){},renderText:(node,text)=>{node.textContent=text;},status(){}});
+    await timeline.start();
+    const buttons=[...container.querySelectorAll('.detail-more')];
+    await buttons[0].onclick();
+    const [archive,missing]=buttons.splice(-2);
+    const reading=Promise.all(buttons.map(button=>button.onclick()));
+    container.querySelector('[data-key="folded"]').classList.add('chat-process-collapsed');
+    await reading;
+    await archive.onclick();
+    await archive.onclick(); // 오프라인에서 다시 눌러도 서버 복구 예약을 취소하지 않는다.
+    timeline.syncTarget.offline=false;
+    await missing.onclick();
+    timeline.syncTarget.offline=false;
+  });
+  const panel=page.locator('#body-recovery');
+  await expect(panel.locator('[data-key="reply"] .message-body')).toHaveText('first');
+  await page.evaluate(()=>window.__bodyRecovery.recover());
+  await page.waitForFunction(()=>window.__bodyRecovery.offsets.missing.length===2);
+  await page.evaluate(()=>{window.__bodyRecovery.timeline.syncTarget.offline=false;});
+  await page.waitForFunction(()=>window.__bodyRecovery.watches>=2);
+  await expect(panel.locator('[data-key="reply"] .message-body')).toHaveText('first second');
+  await expect(panel.locator('[data-key="reply"] .detail-more')).toBeHidden();
+  await expect(panel.locator('[data-key="archive"] .message-body')).toHaveText('first');
+  expect(await page.evaluate(async()=>{
+    const {timeline,offsets}=window.__bodyRecovery;
+    timeline.syncTarget.offline=false;
+    timeline.sync.retryVisibleReads();
+    await new Promise(resolve=>setTimeout(resolve,0));
+    timeline.dispose();
+    return offsets;
+  })).toEqual({reply:[0,6,6,6],denied:[0],unavailable:[0,0,0],folded:[0],archive:[0,0],missing:[0,0]});
+});
+
 test('native approval choices and multi-select responses are bound to the reviewed request',async({page})=>{
   await ready(page);
   const result=await page.evaluate(async()=>{

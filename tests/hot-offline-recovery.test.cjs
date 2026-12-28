@@ -9,7 +9,7 @@ const recent=(text,before='gateway-cursor')=>{
 };
 const settled=()=>new Promise(setImmediate);
 const pending=()=>new Promise(()=>{});
-function fixture({native=true}={}){
+function fixture({native=true,transport=false}={}){
   const window=new EventTarget(),document=new EventTarget(),timers=new Map();
   document.getElementById=id=>id==='app'?{hidden:false}:null;
   document.hidden=false;
@@ -45,6 +45,7 @@ function fixture({native=true}={}){
     },
   });
   if(native)vm.runInContext(fs.readFileSync('mobile/shared/web/mobile-offline.js','utf8'),context);
+  if(transport)vm.runInContext(fs.readFileSync('web/features/chat/sync-transport.js','utf8'),context);
   for(const path of ['web/features/chat/timeline-sync.js','web/features/chat/offline-reader/hot-offline.js'])
     vm.runInContext(fs.readFileSync(path,'utf8'),context);
   const Timeline=vm.runInContext('ChatTimelineSync',context);
@@ -60,6 +61,14 @@ function fixture({native=true}={}){
       calls.push(mode);
       return read(mode,...args);
     }};
+    if(transport){
+      target.url='/fixture/codex/sync';
+      target.request=(url,body,signal)=>{
+        assert.equal(body,undefined);
+        const {mode,...params}=Object.fromEntries(new URL(url,'https://fixture.invalid').searchParams);
+        return target.read(mode,params,signal);
+      };
+    }
     let starts=0;
     const view={
       abort:new AbortController(),active:()=>selected===route,syncTarget:target,following:false,
@@ -179,6 +188,106 @@ test('a failed offline handoff replaces a canceled process spinner with its cont
   assert.deepEqual(frames.at(-1).filter(Boolean),['Saved activity','More activity','Saved answer']);
   assert.deepEqual(processFrames.at(-1),{loading:false,visible:false});
   view.abort.abort();
+});
+
+for(const native of [true,false])test(`${native?'Android':'browser'} restores failed open processes after the offline reader releases the chat`,async t=>{
+  for(const scenario of ['same version','interrupted retry','recent failed','later','denied','closed','archive miss','archive denied'])await t.test(scenario,async()=>{
+    const f=fixture({native}),keys=[];
+    f.connectivity(true,'start');
+    const duringRead=scenario.startsWith('archive ');
+    if(duringRead)f.window.OfflineChatReader.request=async path=>{
+      if(!path.includes('mode=process'))return archive;
+      if(scenario==='archive denied')throw Object.assign(Error('permission'),{status:403});
+      throw Error('Offline history unavailable');
+    };
+    const rows=[{key:'process',turnId:'turn',kind:'processPage'},{...row('Answer'),phase:'final_answer'}];
+    const page={...recent('unchanged'),index:rows,rows,turns:[{id:'turn',status:'completed',
+      processes:[{key:'process',processCursor:'cursor',version:'v1'}]}]};
+    let online=false,recentReads=0,watches=0;
+    const {view,frames,processFrames}=f.openChat('codex','same',(mode,params,_source,_active,signal)=>{
+      if(mode==='watch'){
+        if(!online)return new Promise(resolve=>signal.addEventListener('abort',()=>resolve(null),{once:true}));
+        watches++;return {notModified:true,version:'unchanged'};
+      }
+      if(mode==='recent'){
+        if(++recentReads===1&&scenario==='recent failed')throw Object.assign(Error('temporary'),{status:503});
+        return page;
+      }
+      assert.equal(mode,'process');
+      keys.push(params.after||'start');
+      if(!online&&duringRead)return f.window.BridgeHotOffline.fallback(
+        '/api/sessions/same/sync?mode=process',undefined,signal,new TypeError('Failed to fetch'));
+      if(scenario==='later'&&!params.after)return {rows:[{key:'p1',role:'activity',turnId:'turn',text:'First'}],next:'next'};
+      if(!online)throw Object.assign(Error('failure'),{status:scenario==='denied'?403:503});
+      return {rows:[{key:'p2',role:'activity',turnId:'turn',text:'Recovered'}]};
+    },page);
+    try{
+      void view.syncUpdates();await settled();
+      view.sync.disclosure('turn',true);await settled();
+      if(scenario!=='interrupted retry'){f.tick(800);await settled();}
+      assert.ok(view.sync.processes.get('process').error);
+      if(scenario==='closed')view.sync.disclosure('turn',false);
+      const count=keys.length;
+      if(duringRead){
+        assert.equal(f.window.OfflineChatReader.enabled,true);
+        assert.equal(count,1);
+      }else{f.connectivity(false,'lost');await settled();}
+      online=true;f.connectivity(true,'back');
+      assert.equal(await f.reconnect(),scenario!=='recent failed');
+      await settled();
+      for(let i=0;i<6;i++){f.tick(500);await settled();}
+      assert.ok(watches>=2);
+      if(scenario==='denied'||scenario==='closed'||scenario==='archive denied'){assert.equal(keys.length,count);return;}
+      assert.equal(keys.length,count+1);
+      if(scenario==='later')assert.deepEqual(keys,['start','next','next','next']);
+      assert.deepEqual(frames.at(-1).filter(Boolean),[...(scenario==='later'?['First']:[]),'Recovered','Answer']);
+      assert.deepEqual(processFrames.at(-1),{loading:false,visible:false});
+    }finally{view.abort.abort();view.sync.dispose();}
+  });
+});
+
+for(const native of [true,false])test(`${native?'Android':'browser'} rechecks archived process results once without a reconnect loop`,async t=>{
+  for(const scenario of ['live','manual','persistent miss','retry saved','retry missing'])await t.test(scenario,async()=>{
+    const f=fixture({native,transport:true});
+    f.connectivity(true,'start');
+    const activity=text=>({rows:[{key:'step',role:'activity',turnId:'turn',text}]});
+    f.window.OfflineChatReader.request=async path=>{
+      if(!path.includes('mode=process'))return archive;
+      if(scenario==='persistent miss'||scenario==='retry missing')throw Error('Offline history unavailable');
+      return activity('Old');
+    };
+    const live=scenario==='live';
+    const rows=[{key:'process',turnId:'turn',kind:'processPage'}, {...row('Answer'),phase:live?'commentary':'final_answer'}];
+    const page={...recent('stable'),index:rows,rows,turns:[{id:'turn',status:live?'inProgress':'completed',
+      processes:[{key:'process',processCursor:'cursor',version:'v1'}]}]};
+    let reads=0,watches=0;
+    const {view,frames}=f.openChat('codex','same',(mode,params,signal)=>{
+      if(mode==='watch'){watches++;return {notModified:true,version:'stable'};}
+      if(mode==='recent')return page;
+      assert.equal(mode,'process');
+      if(++reads===1||scenario==='persistent miss')return f.window.BridgeHotOffline.fallback(
+        '/fixture/codex/sync?mode=process',undefined,signal,new TypeError('Failed to fetch'));
+      return activity('Latest');
+    });
+    try{
+      view.sync.enabled=true;
+      view.sync.mergeRecent(page);
+      if(!live)view.sync.disclosure('turn',true);
+      await settled();
+      assert.equal(f.window.OfflineChatReader.enabled,true);
+      assert.equal(reads,1);
+      if(scenario==='manual'||scenario==='retry saved')assert.deepEqual(frames.at(-1).filter(Boolean),['Old','Answer']);
+      if(scenario.startsWith('retry ')){
+        view.sync.processAction('process','later');await settled();
+      }
+      for(let i=0;i<6;i++){f.tick(8000);await settled();f.tick(500);await settled();}
+      assert.equal(reads,2);
+      assert.equal(f.window.OfflineChatReader.enabled,false);
+      assert.ok(watches>0);
+      if(scenario==='persistent miss')assert.equal(view.sync.processes.get('process').error,'recent');
+      else assert.deepEqual(frames.at(-1).filter(Boolean),['Latest','Answer']);
+    }finally{view.abort.abort();view.sync.dispose();}
+  });
 });
 
 test('a stalled first recent read honors the reconnect deadline and hands off to live recovery',async()=>{

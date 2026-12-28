@@ -375,6 +375,88 @@ test('foreground resumes only the visible page while the latest chat is delayed'
   });
 });
 
+test('a healthy unchanged watch recovers an exhausted page once without duplicating work',async t=>{
+  for(const scenario of ['earlier','later','recent','still down','denied','closed'])await t.test(scenario,async()=>{
+    let reads=0,watches=0;
+    const f=fixture(false,q=>{
+      if(q.get('mode')==='watch'){
+        watches++;
+        return {notModified:true,version:'live'};
+      }
+      if(q.get('after')==='latest'&&scenario!=='recent'){
+        return {rows:[step],...(scenario==='earlier'?{previous:step.key}:{next:step.key})};
+      }
+      reads++;
+      if(reads<=2||scenario==='still down')throw Object.assign(Error('temporary'),{status:scenario==='denied'?403:503});
+      return {rows:[{...step,key:'recovered'}]};
+    });
+    try{
+      publish(f,'live');await settled();await fire(f,800);
+      assert.equal(f.pager().pageError,true);
+      if(scenario==='closed')f.sync.disclosure('turn',false);
+      f.sync.enabled=true;
+      void f.sync.updates();await settled();
+      for(let i=0;i<4;i++)await fire(f,500);
+      assert.ok(watches>=2);
+      assert.equal(reads,scenario==='denied'?1:scenario==='closed'?2:3);
+      if(['still down','denied','closed'].includes(scenario))return;
+      assert.equal(f.pager().pageVisible,false);
+      const keys=Array.from(f.sync.processes.get('group').rows,row=>row.key);
+      assert.deepEqual(keys,scenario==='recent'?['recovered']:
+        scenario==='earlier'?['recovered','first']:['first','recovered']);
+    }finally{f.stop();}
+  });
+});
+
+test('reopening a completed turn recovers only transient errors without reading while folded',async t=>{
+  for(const failure of ['early close','exhausted','denied'])await t.test(failure,async()=>{
+    let healthy=false,reads=0;
+    const f=fixture(false,()=>{
+      reads++;
+      if(!healthy)throw Object.assign(Error('failure'),{status:failure==='denied'?403:503});
+      return {rows:[step]};
+    });
+    try{
+      f.sync.mergeRecent(initial);f.sync.disclosure('turn',true);await settled();
+      if(failure!=='early close')await fire(f,800);
+      assert.equal(f.pager().pageError,true);
+      f.sync.disclosure('turn',false);
+      healthy=true;
+      await fire(f,800);f.sync.retryVisibleReads();await settled();
+      const before=failure==='exhausted'?2:1;
+      assert.equal(reads,before);
+      f.sync.disclosure('turn',true);await settled();
+      if(failure==='denied'){
+        assert.equal(reads,before);
+        assert.equal(f.pager().pageError,true);
+        f.sync.processAction('group','later');await settled();
+      }
+      assert.equal(reads,before+1);
+      assert.equal(f.pager().pageVisible,false);
+      assert.deepEqual(Array.from(f.sync.processes.get('group').rows,r=>r.key),['first']);
+    }finally{f.stop();}
+  });
+});
+
+test('reconnect resumes a failed next page without replacing the visible first page',async()=>{
+  const queries=[];
+  const f=fixture(false,q=>{
+    queries.push(q.get('after'));
+    if(!q.has('after'))return {rows:[step],next:step.key};
+    if(queries.length<4)throw Object.assign(Error('network'),{code:'read_interrupted'});
+    return {rows:[{...step,key:'second'}]};
+  });
+  try{
+    f.sync.mergeRecent(initial);f.sync.disclosure('turn',true);
+    await settled();await fire(f,800);
+    assert.equal(f.pager().pageError,true);
+    f.sync.resume();await f.sync.fillProcess('group');
+    assert.deepEqual(queries,[null,'first','first','first']);
+    assert.deepEqual(Array.from(f.sync.processes.get('group').rows,r=>r.key),['first','second']);
+    assert.equal(f.pager().pageVisible,false);
+  }finally{f.stop();}
+});
+
 test('resume removes the dead retry button before a delayed foreground read',async()=>{
   const f=fixture(false,()=>{
     if(f.calls.length<=2)throw Object.assign(Error('temporary'),{status:503});

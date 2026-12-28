@@ -270,13 +270,23 @@ class ChatTimelineSync {
   async read(mode,params={},source='manual',signal,canStore,onProgress){
     signal??=mode==='body'?(this.bodyReads??=new AbortController()).signal:this.abort?.signal;
     const revision=this.clearRevision;
+    const offline=()=>this.target.offline||window.OfflineChatReader?.enabled;
+    const startedOnline=(mode==='process'||mode==='body')&&!offline();
+    const fellBack=()=>startedOnline&&offline()&&!signal?.aborted&&revision===this.clearRevision&&this.active();
     let page;
     try{page=await window.BridgeChatSync.read(this.target,mode,params,source,()=>this.active()&&!signal?.aborted&&revision===this.clearRevision,signal,canStore,onProgress);}
     catch(error){
       if(mode==='body'&&source==='manual'&&error.code==='sync_cursor_changed'&&!signal?.aborted&&
           revision===this.clearRevision&&this.active())this.refreshBodySource(params);
+      // 온라인 조회가 보관함으로 넘어가면 저장본 누락 오류가 원래 통신 오류를 대신한다.
+      if(fellBack()&&(transientChatRead(error)||!error.status&&!error.code&&error.name==='Error'))
+        throw Object.assign(Error(error.message,{cause:error}),{code:'offline_fallback'});
       throw error;
     }
+    // 실시간 조회는 저장본을 폐기하고 수동 조회는 과거 행을 돌려준다.
+    // 어느 쪽도 서버에서 요청한 버전이나 페이지 경계를 확인한 것은 아니다.
+    if(mode==='process'&&fellBack())
+      throw Object.assign(Error(timelineText('读取失败，点击重试')),{code:'offline_fallback',rows:page?.rows});
     if(mode==='body'&&page&&page.version!==params.version&&revision===this.clearRevision&&this.active()){
       // 편집 확인용 본문은 실패한 조회의 버전을 확정하지 않으므로 감시에서 다시 조회한다.
       if(source==='manual'&&!signal?.aborted)this.refreshBodySource(params);
@@ -773,7 +783,7 @@ class ChatTimelineSync {
       if(!group)continue;
       const marker={...row,role:'activity',kind:'syncProcessPage',id:undefined,processKey:row.key};
       const filling=this.processLoading(group),slow=!!(group.backfill?.slow||group.loading?.slow);
-      append({...marker,key:'process-earlier:'+row.key,pageDirection:'earlier',pageVisible:!!group.previous&&!filling});
+      append({...marker,key:'process-earlier:'+row.key,pageDirection:'earlier',pageVisible:!!group.previous&&!filling&&!group.error});
       for(const step of group.rows)append(step);
       append({...marker,key:'process-later:'+row.key,pageDirection:'later',pageVisible:!!group.next||!!group.error||!!filling,
         pageError:!!group.error,pageLoading:!!filling,pageSlow:!!filling&&slow});
@@ -853,6 +863,7 @@ class ChatTimelineSync {
     const slot=backfill?'backfill':'loading',previous=group[slot],version=group.version;
     if(group.backfill&&direction!=='recent')return;
     if(previous&&(source!=='live'||direction!=='recent'||previous.direction==='recent'||previous.version===version))return;
+    if(group.transientError?.direction===direction)group.transientError=null;
     if(direction==='recent'&&group.error===direction&&group.failedVersion!==version){
       clearTimeout(group.retryTimer);
       group.error=null;
@@ -972,7 +983,20 @@ class ChatTimelineSync {
             this.liveInput=null;
             this.needsRefresh=true;this.cancelWatch();this.wake?.();
           }
-        }else if(!retry&&group.open&&!this.target.offline&&!window.OfflineChatReader?.enabled&&transientChatRead(error)){
+        }else if(group.open&&error.code==='offline_fallback'){
+          if(direction==='recent'&&!group.rows.length&&error.rows?.length){
+            group.rows=error.rows;
+            group.provisional=new Set(group.rows.map(row=>row.key));
+          }
+          // 같은 페이지가 재연결 직후에도 보관함으로 넘어가면 수동 재시도만 남긴다.
+          if(!retry?.afterSync)group.transientError={direction,query,onSync:true};
+        }else if(group.open&&!this.target.offline&&!window.OfflineChatReader?.enabled&&transientChatRead(error)){
+          group.transientError={direction,query,seen,onSync:!!retry&&!retry.afterSync};
+          // 타이머 재시도까지 실패하면 서버 응답이 다시 확인된 뒤에만 한 번 더 읽는다.
+          if(retry){
+            this.paint({process:true});
+            return;
+          }
           clearTimeout(group.retryTimer);
           group.retryTimer=setTimeout(()=>{
             group.retryTimer=null;
@@ -994,6 +1018,24 @@ class ChatTimelineSync {
         if(group.open&&!group.filling&&!group.error)void this.fillProcess(key,seen);
         this.settleProcessProjection(key,group,wasLoading);
       }
+    }
+  }
+  waitingForConnection(){
+    return this.reconnecting||this.target.offline||window.OfflineChatReader?.enabled||this.nativeNetworkAvailable===false;
+  }
+  retryVisibleReads(){
+    if(!this.active()||this.waitingForConnection())return;
+    this.host.retryVisibleDetails?.();
+    for(const [key,group] of this.processes){
+      const retry=group.transientError;
+      if(!retry?.onSync||group.loading||group.backfill||group.filling)continue;
+      retry.onSync=false;
+      const {direction,query,seen}=retry;
+      if(!group.open||group.denied||group.recovering||group.error!==direction||group.cursor!==query.key||
+         direction==='earlier'&&group.previous!==query.before||direction==='later'&&group.next!==query.after)continue;
+      group.error=null;
+      void this.readProcess(key,direction,'manual',{seen,afterSync:true});
+      this.paint({process:true});
     }
   }
   async fillProcess(key,seen=new Set()){
@@ -1023,6 +1065,8 @@ class ChatTimelineSync {
   }
   processAction(key,direction){
     const group=this.processes.get(key);if(!group)return;
+    // 보관함을 다시 읽느라 이미 예약한 서버 조회를 지우지 않는다.
+    if(group.transientError&&this.waitingForConnection())return;
     const stalled=['loading','backfill'].filter(slot=>group[slot]?.slow);
     if(!stalled.length&&!group.error&&(group.backfill||group.loading||group.filling))return;
     clearTimeout(group.retryTimer);
@@ -1047,6 +1091,12 @@ class ChatTimelineSync {
       if(group.turnId!==turnId||group.afterAnswer)continue;
       if(!open&&this.processLoading(group))reset=true;
       if(open&&!group.open&&(group.loading?.slow||group.backfill?.slow))reset=true;
+      // 접을 때 중단한 자동 재시도는 다시 펼쳤을 때만 이어간다.
+      if(open&&!group.open&&group.error&&group.transientError?.direction===group.error&&!group.denied&&!group.recovering&&
+         !this.target.offline&&!window.OfflineChatReader?.enabled&&this.nativeNetworkAvailable!==false){
+        group.error=null;group.transientError=null;
+        reset=true;
+      }
       group.open=open;
       group.closedByUser=!open&&chatTurnStopped(status);
       if(!open&&status==='completed'&&(group.runningWindow||group.loading||group.backfill)){
@@ -1090,6 +1140,12 @@ class ChatTimelineSync {
   }
   cancelProcess(group){
     clearTimeout(group.retryTimer);
+    // 오프라인 뷰어가 첫 서버 응답을 직접 받는 동안 일반 감시 루프는 중지된다.
+    // 이전 요청은 취소하되 같은 경계에서 실패했던 읽기는 정상 응답 뒤 한 번만 이어간다.
+    if(group.transientError){
+      group.transientError.onSync=!!this.reconnecting&&group.open&&!group.denied;
+      group.transientError.seen=undefined;
+    }
     const {loading,backfill}=group;
     group.loading=null;group.backfill=null;group.filling=null;
     loading?.controller.abort();backfill?.controller.abort();
@@ -1124,6 +1180,11 @@ class ChatTimelineSync {
     this.liveInput=null;
     for(const group of this.processes.values())if(group.open&&group.error&&!group.denied){
       this.processProjectionDirty=true;
+      // 이어 읽기를 실패한 경우 기존 행과 경계를 보존한다. 무효 커서는 실패 처리 시 이미 지운다.
+      const resumePage=group.error==='earlier'&&group.previous||group.error==='later'&&group.next;
+      const transient=group.transientError?.direction===group.error;
+      group.transientError=null;
+      if(resumePage&&transient&&!group.recovering){group.error=null;continue;}
       group.error=null;group.loadedVersion=null;group.previous=null;group.next=null;group.recoveredAt=null;
       group.edgePrefix=null;group.latestPrefixes=null;
     }
@@ -1186,7 +1247,10 @@ class ChatTimelineSync {
           if(!this.enabled||this.needsRefresh||recoverRecent){
             this.needsRefresh=false;
             const refreshed=await this.start(this.enabled?'live':'manual');
-            if(refreshed)recoverRecent=false;
+            if(refreshed){
+              recoverRecent=false;
+              this.retryVisibleReads();
+            }
             if(!refreshed||!this.value?.liveTail)this.refreshHistory();
           }else{
             const needSubmissionState=this.host.submissionRefreshPending;
@@ -1211,6 +1275,7 @@ class ChatTimelineSync {
                 if(!page.liveTail)this.refreshHistory();
               }
             }
+            if(update&&watchActive())this.retryVisibleReads();
             if(params.waitMs&&update){this.waitSupported=update.waitSupported===true;if(this.waitSupported)delay=Math.max(0,250-(Date.now()-start));}
           }
         }catch(error){

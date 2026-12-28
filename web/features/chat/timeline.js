@@ -409,7 +409,9 @@ class ChatTimeline {
   }
   renderSync({rows,files,before,hasMore,value,cached,history,process}){
     const retained=new Set(rows.map(row=>row.key));
-    for(const key of this.rows.keys())if(!retained.has(key)){this.rows.delete(key);this.nodes.delete(key);this.details.delete(key);}
+    for(const key of this.rows.keys())if(!retained.has(key)){
+      this.rows.delete(key);this.nodes.delete(key);this.details.delete(key);this.bodyRetries?.delete(key);
+    }
     const meta=value?.meta||{requests:[]};
     if(process){before=this.before;hasMore=this.hasMore;}
     this.apply({rows,files,before,hasMore,epoch:'sync',sequence:this.sequence+1,meta},this.epoch!=='sync',history||process,cached??this.cached??!value);
@@ -649,6 +651,12 @@ class ChatTimeline {
       if(!this.abort.signal.aborted)this.resolveAgentNames([...this.rows.values()].map(entry=>entry.row));
     }
   }
+  retryVisibleDetails(){
+    if(this.cached||!this.bodyRetries?.size)return;
+    const pending=this.bodyRetries;
+    this.bodyRetries=null;
+    for(const resume of pending.values())resume();
+  }
   readDetails(row,offset,file,canStore){
     const options={offset,version:row.version,...(file===undefined?{}:{file})};
     if(this.sync)return this.sync.read('body',{...options,key:row.detailCursor||row.key},'manual',undefined,canStore);
@@ -727,8 +735,8 @@ class ChatTimeline {
     if(cached&&cached.version!==row.version)this.details.delete(row.key);
     const imageRow=!row.appView&&(['imageView','ImageView'].includes(row.kind)||
       row.kind==='imageGeneration'&&row.status==='completed');
-    const visibleActivity=()=>content.open&&(!computerUse||node.open)&&!node.closest('.activity-group:not([open])')&&
-      !node.closest('.chat-process-collapsed')&&this.rowVisible(row);
+    const visibleDetail=()=>this.rowVisible(row)&&!node.closest('.chat-process-collapsed')&&
+      (!activity||content.open&&(!computerUse||node.open)&&!node.closest('.activity-group:not([open])'));
     const needsPreview=imageRow&&!row.attachments?.length;
     const missingPreview=detail=>needsPreview&&detail?.next===null&&!detail.attachments?.length;
     const previewNote=imageRow?document.createElement('p'):null;
@@ -785,8 +793,10 @@ class ChatTimeline {
       restoreChatActivityState(node,reading);paintAttachments();
     };
     if(!activity)node.__refreshFileLinks=paint;
-    const load=async()=>{
+    const load=async(afterSync=false)=>{
       if(more.disabled||this.abort.signal.aborted)return;
+      if(this.bodyRetries?.has(row.key)&&this.sync?.waitingForConnection())return;
+      this.bodyRetries?.delete(row.key);
       const prior=this.details.get(row.key);
       const retryImage=missingPreview(prior);
       if(prior?.next===null&&!retryImage)return;
@@ -797,16 +807,18 @@ class ChatTimeline {
       const usablePreview=detail=>retryImage?!!detail.attachments?.length:!missingPreview(detail)||!!detail.text;
       const request=()=>this.readDetails(row,offset,undefined,needsPreview&&!offset?usablePreview:undefined);
       more.disabled=true;more.textContent=timelineText('로드 중…');
+      let signal;
       try{
-        const initial=request(),signal=sync?.bodyReads?.signal;
+        const initial=request();
+        signal=sync?.bodyReads?.signal;
         let detail;
         try{detail=await initial;}
         catch(error){
           // 본문 읽기만 한 번 더 요청한다. 그 사이 닫힌 도구나 교체된 대화는 건드리지 않는다.
-          if(!transientChatRead(error)||this.syncTarget?.offline||window.OfflineChatReader?.enabled)throw error;
+          if(afterSync||!transientChatRead(error)||this.syncTarget?.offline||window.OfflineChatReader?.enabled)throw error;
           await new Promise(resolve=>setTimeout(resolve,500));
           if(!current()||signal?.aborted||!node.isConnected||!this.active()||target?.authorized?.()===false||
-             this.cached||window.OfflineChatReader?.enabled||activity&&!visibleActivity())throw error;
+             this.cached||window.OfflineChatReader?.enabled||!visibleDetail())throw error;
           detail=await request();
         }
         if(!current())return;
@@ -820,13 +832,21 @@ class ChatTimeline {
           {version:detail.version,text:(offset?prior?.text||'':'')+detail.text,
             next:detail.next,attachments:detail.attachments??prior?.attachments});
         paint();
-      }catch{if(current()){
+      }catch(error){if(current()){
         more.hidden=false;more.dataset.i18n='读取失败，点击重试';more.textContent=timelineText(more.dataset.i18n);
+        // 일시 오류나 화면 전환으로 중단된 본문만 다음 정상 응답 때 한 번 이어 읽는다.
+        if(!afterSync&&sync&&node.isConnected&&(error.code==='offline_fallback'||
+           !target?.offline&&(transientChatRead(error)||signal?.aborted&&!error.status))){
+          this.bodyRetries??=new Map();
+          this.bodyRetries.set(row.key,()=>{
+            if(current()&&node.isConnected&&!more.hidden&&this.details.get(row.key)===prior&&visibleDetail())void load(true);
+          });
+        }
       }}
       finally{more.disabled=false;}
     };
     if(row.commandLabelLines)body.relabelCommand=paint;
-    more.onclick=load;content.append(body,more);paint();
+    more.onclick=()=>load();content.append(body,more);paint();
     if(previewNote)content.append(previewNote);
     if(row.offlinePartial)content.append(renderChatPartialOfflineNote());
     if(!activity&&(row.role==='user'||row.role==='assistant')){
@@ -852,7 +872,7 @@ class ChatTimeline {
       // 기본값을 바꿔도 이 대화에서 직접 펼치거나 접은 선택은 유지한다.
       // 숨겨진 항목과 이미 온전한 요약은 기본 펼침 때문에 다시 조회하지 않는다.
       content.ontoggle=()=>{
-        if(visibleActivity()&&!this.details.has(row.key)&&
+        if(visibleDetail()&&!this.details.has(row.key)&&
           (row.truncated||!this.sync&&!row.computerUse||
            needsPreview&&!this.cached&&!this.syncTarget?.offline))load();
       };
