@@ -1476,13 +1476,26 @@ class SessionStore:
         path = Path(meta['rollout_path']).resolve()
         if not self._rollout_in_home(path):
             raise ValueError('会话记录路径不在 Codex 数据目录中')
-        if not path.exists():
+        try:
+            start = path.stat()
+        except FileNotFoundError:
             index = _retained_index_module()
             snapshot = index.pin(self.home, thread_id)
             return {**index.history(self.home, meta, snapshot, max(1, int(item_limit or 40))),
                     '_historyRevision': _retained_history_revision(snapshot)}
         if item_limit is not None:
-            indexed = self._indexed_history(thread_id, meta, max(1, int(item_limit)))
+            limit = max(1, int(item_limit))
+            indexed = self._indexed_history(thread_id, meta, limit)
+            if indexed is None:
+                # 긴 턴을 원본에서 다시 읽기 전에 조회 도중 자란 파일만 한 번 더 확인한다.
+                # 두 조회의 행을 섞지 않고 새 트랜잭션에서 투영 위치와 파일 버전을 다시 검증한다.
+                latest = path.stat()
+                if latest.st_size > start.st_size and os.path.samestat(start, latest):
+                    current = self.get(thread_id)
+                    if (Path(current['rollout_path']).resolve() != path or
+                            any(current.get(key) != meta.get(key) for key in ('cwd', 'model_provider', 'origin'))):
+                        raise OSError('过程记录已变化，正在更新')
+                    indexed = self._indexed_history(thread_id, current, limit)
             if indexed is not None:
                 return indexed
         return self._history(thread_id, meta, turn_limit)

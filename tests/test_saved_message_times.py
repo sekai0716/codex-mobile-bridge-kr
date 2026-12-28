@@ -480,10 +480,65 @@ class RolloutMessageTimeTests(unittest.TestCase):
         self.write(self.records())
         self.make_index([{'id': 'native-reply', 'type': 'agentMessage', 'text': 'reply'}])
         read = self.store._indexed_message_times
-        def changed(*args):
-            result = read(*args)
+        def changed(*args, **kwargs):
+            result = read(*args, **kwargs)
             with self.path.open('ab') as stream:
                 stream.write(b'\n')
             return result
+        original_size = self.path.stat().st_size
         with patch.object(self.store, '_indexed_message_times', side_effect=changed):
             self.assertIsNone(self.store._indexed_history('thread', self.meta, 40))
+        self.assertEqual(self.path.stat().st_size, original_size + 1)
+
+    def test_history_reopens_a_growing_index_without_reading_the_raw_turns(self):
+        self.write(self.records())
+        self.make_index([{'id': 'native-reply', 'type': 'agentMessage', 'text': 'same reply'}])
+        read = self.store._indexed_message_times
+        def append_once(*args, **kwargs):
+            result = read(*args, **kwargs)
+            if times.call_count == 1:
+                with self.path.open('ab') as stream:
+                    stream.write(b'{"type":"event_msg","payload":{"type":"task_complete"}}\n')
+                with closing(sqlite3.connect(self.home / 'thread_history_1.sqlite')) as conn, conn:
+                    conn.execute('UPDATE thread_history_projection_state SET next_rollout_byte_offset=?',
+                                 (self.path.stat().st_size,))
+                    conn.execute('INSERT INTO thread_items VALUES(?,?,?,?)', ('thread', 'turn', 1,
+                                 json.dumps({'id': 'last', 'type': 'agentMessage', 'text': 'latest'})))
+            return result
+        with patch.object(self.store, 'get', return_value=self.meta), \
+                patch.object(self.store, '_indexed_message_times', side_effect=append_once) as times, \
+                patch.object(self.store, '_history', side_effect=AssertionError('raw fallback')):
+            saved = self.store.history('thread', turn_limit=2, item_limit=40)
+        self.assertEqual(times.call_count, 2)
+        self.assertEqual(saved['_historyRevision'][2], self.path.stat().st_size)
+        self.assertEqual([row['id'] for row in saved['turns'][0]['items']], ['native-reply', 'last'])
+
+    def test_index_retry_requires_same_growing_file_and_falls_back_once(self):
+        for mutation in ('append', 'replace', 'shrink', 'rewrite', 'unchanged', 'rebind'):
+            with self.subTest(mutation=mutation):
+                self.write(self.records())
+                def missed(*args):
+                    if mutation in ('append', 'rebind'):
+                        with self.path.open('ab') as stream:
+                            stream.write(b'\n')
+                    elif mutation == 'replace':
+                        new = self.path.with_suffix('.new')
+                        new.write_bytes(self.path.read_bytes() + b'\n')
+                        new.replace(self.path)
+                    elif mutation == 'shrink':
+                        self.path.write_bytes(b'')
+                    elif mutation == 'rewrite':
+                        self.path.write_bytes(b' ' * self.path.stat().st_size)
+                current = {**self.meta, 'cwd': '/other'} if mutation == 'rebind' else self.meta
+                with patch.object(self.store, 'get', side_effect=[self.meta, current]), \
+                        patch.object(self.store, '_indexed_history', side_effect=missed) as read, \
+                        patch.object(self.store, '_history', return_value='raw') as raw:
+                    if mutation == 'rebind':
+                        with self.assertRaises(OSError):
+                            self.store.history('thread', turn_limit=2, item_limit=40)
+                        raw.assert_not_called()
+                        self.assertEqual(read.call_count, 1)
+                        continue
+                    self.assertEqual(self.store.history('thread', turn_limit=2, item_limit=40), 'raw')
+                self.assertEqual(read.call_count, 2 if mutation == 'append' else 1)
+                raw.assert_called_once_with('thread', self.meta, 2)
