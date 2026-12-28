@@ -1,6 +1,6 @@
 'use strict';
 const test=require('node:test'),assert=require('node:assert/strict');
-const fs=require('node:fs/promises'),path=require('node:path');
+const fs=require('node:fs/promises'),os=require('node:os'),path=require('node:path');
 const {generateKeyPairSync,sign,createHash}=require('node:crypto');
 const {buildManifest}=require('../scripts/sign-update.cjs');
 const {Updater,manifest,compare,assetName,cacheName,releaseUrl,allowedUrl,allowedCatalogueUrl,allowedMirrorUrl,mirrorUrl,RELEASES,MIRROR,transfer}=require('../desktop/features/updates/updater.cjs');
@@ -110,7 +110,11 @@ test('network allowlist rejects external destinations, credentials and non-HTTPS
   for(const url of ['http://github.com/try2love/codex-mobile-bridge/releases/download/v1/x','https://evil.example/update','https://user@github.com/try2love/codex-mobile-bridge/releases/download/v1/x','https://github.com/other/repo/releases/download/v1/x'])assert.throws(()=>allowedUrl(url));
 });
 async function fixture(t,{packageBytes=bytes,releases,key=keys.publicKey,apply=async()=>{},platform:targetPlatform=platform,arch:targetArch=arch}={}){
-  await fs.mkdir(path.join(__dirname,'../.tmp'),{recursive:true});const directory=await fs.mkdtemp(path.join(__dirname,'../.tmp/update-test-'));
+  const projectTemp=path.resolve(__dirname,'../.tmp');
+  // Windows junctions use local paths, including when the checkout is on a share.
+  const scratch=process.platform==='win32'&&projectTemp.startsWith('\\\\')?os.tmpdir():projectTemp;
+  await fs.mkdir(scratch,{recursive:true});
+  const directory=await fs.mkdtemp(path.join(scratch,'update-test-'));
   t.after(()=>fs.rm(directory,{recursive:true,force:true}));const requests=[];let installed=0;
   const data=info();data.assets={[`${targetPlatform}-${targetArch}`]:{...data.assets[`${platform}-${arch}`],name:assetName(next,targetPlatform,targetArch)}};
   const fetch=async url=>{requests.push(url);return new Response(url===RELEASES?JSON.stringify(releases||[{tag_name:'v'+next,assets:[{name:'bridge-update.json'}]}]):url.endsWith('.json')?signed(data):packageBytes);};
@@ -229,6 +233,19 @@ test('stale download staging is removed without touching verified package cache'
 function cachedName(version='2.2.1',platform='darwin',arch='arm64',format='zip'){
   return cacheName({version,asset:{name:assetName(version,platform,arch,format),sha256:'a'.repeat(64)}},platform,arch,format);
 }
+async function createCacheLink(t,target,link,type='file'){
+  try{
+    await fs.symlink(target,link,type);
+  }catch(error){
+    if(process.platform!=='win32'||error.code!=='EPERM')throw error;
+    // An NTFS junction exercises the cache's link checks without symlink privilege.
+    const directory=type==='dir'?target:await fs.mkdtemp(path.join(path.dirname(link),'junction-target-'));
+    await fs.symlink(directory,link,'junction');
+    t.diagnostic('Used a Windows directory junction because symlink creation was denied.');
+  }
+  assert.equal((await fs.lstat(link)).isSymbolicLink(),true);
+}
+
 test('cache listing reports supported package metadata without treating filenames as verified bytes',async t=>{
   const f=await fixture(t),targets=[['darwin','arm64','zip'],['darwin','x64','zip'],['darwin','arm64','dmg'],['darwin','x64','dmg'],['win32','x64','zip'],['win32','x64','exe'],
     ['linux','x64','deb'],['linux','arm64','deb'],['linux','x64','AppImage'],['linux','arm64','AppImage']];
@@ -241,7 +258,7 @@ test('cache listing reports supported package metadata without treating filename
     cachedName('2.2.1','win32','x64').replace('.zip','.dmg'),cachedName().replace('.zip','.exe'),'accounts.json','verified-keep.zip'];
   for(const name of ignored)await fs.writeFile(path.join(f.directory,name),'ignore');
   const directory=cachedName('1.0.0');await fs.mkdir(path.join(f.directory,directory));
-  const link=cachedName('1.0.1');await fs.symlink(path.join(f.directory,ignored[0]),path.join(f.directory,link));
+  const link=cachedName('1.0.1');await createCacheLink(t,path.join(f.directory,ignored[0]),path.join(f.directory,link));
   const listed=f.updater.cacheStatus();assert.equal(listed.totalBytes,total);assert.equal(listed.entries.length,targets.length);
   for(const entry of listed.entries){
     const index=targets.findIndex(([platform,arch,format])=>entry.platform===platform&&entry.arch===arch&&entry.format===format);
@@ -264,7 +281,7 @@ test('cache selections reject traversal, unknown names, links and directories',a
   const f=await fixture(t),name=cachedName();await fs.writeFile(path.join(f.directory,name),'package');
   for(const ids of [undefined,[],[null],['../'+name],[path.join(f.directory,name)],['nested/'+name],['..\\'+name],['accounts.json'],[name+'/..'],[name+'\0']])
     assert.throws(()=>f.updater.cacheSelection(ids),/请求无效/);
-  await fs.unlink(path.join(f.directory,name));await fs.symlink(path.join(f.directory,'accounts.json'),path.join(f.directory,name));
+  await fs.unlink(path.join(f.directory,name));await createCacheLink(t,path.join(f.directory,'accounts.json'),path.join(f.directory,name));
   assert.throws(()=>f.updater.cacheSelection([name]),/已变化/);
   await fs.unlink(path.join(f.directory,name));await fs.mkdir(path.join(f.directory,name));
   assert.throws(()=>f.updater.cacheSelection([name]),/已变化/);
@@ -276,7 +293,7 @@ for(const replacement of ['modified','symlink','directory'])test(`cache deletion
   if(replacement==='modified')await fs.writeFile(changed,'tampered package');
   else{
     await fs.unlink(changed);
-    if(replacement==='symlink')await fs.symlink(path.join(f.directory,names[0]),changed);else await fs.mkdir(changed);
+    if(replacement==='symlink')await createCacheLink(t,path.join(f.directory,names[0]),changed);else await fs.mkdir(changed);
   }
   assert.throws(()=>f.updater.deleteCache(selected),/已变化/);assert.equal(await fs.readFile(path.join(f.directory,names[0]),'utf8'),'package');
 });
@@ -285,7 +302,7 @@ test('cache deletion rejects a replaced or linked cache directory and any active
   const selected=f.updater.cacheSelection([name]);f.updater.set('downloading');
   assert.throws(()=>f.updater.deleteCache(selected),/更新完成/);f.updater.set('idle');
   const moved=f.directory+'-moved';t.after(()=>fs.rm(moved,{recursive:true,force:true}));
-  await fs.rename(f.directory,moved);await fs.symlink(moved,f.directory);
+  await fs.rename(f.directory,moved);await createCacheLink(t,moved,f.directory,'dir');
   assert.throws(()=>f.updater.cacheStatus(),/已变化/);assert.throws(()=>f.updater.deleteCache(selected),/已变化/);
   assert.equal(await fs.readFile(path.join(moved,name),'utf8'),'package');
   await fs.unlink(f.directory);await fs.mkdir(f.directory);await fs.writeFile(path.join(f.directory,name),'new package');
