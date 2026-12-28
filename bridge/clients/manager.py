@@ -3513,6 +3513,8 @@ class DesktopSessions:
                     preparation = runtime_status.get('preparation') or {}
                     if sys.platform == 'win32' and runtime_status.get('supported'):
                         row['codexRestartMode'] = self.windows_restart_mode()
+                        if row['running'] and not row['connected'] and runtime_status.get('restartTarget'):
+                            row['restartTarget'] = runtime_status['restartTarget']
                         if (row['codexRestartMode'] == 'ask' and preparation.get('restartPrompt')
                                 and row['running'] and not row['connected']):
                             row['restartPrompt'] = preparation['restartPrompt']
@@ -3717,7 +3719,7 @@ class DesktopSessions:
         provider, enabled = value.get('provider'), value.get('enabled')
         confirmations = {'requestId', 'confirmed', 'tasksConfirmed'}
         if provider == 'codex' and value.get('initializeDesktop') is True:
-            allowed = {'action', 'provider', 'enabled', 'initializeDesktop', 'acknowledgeUnavailable', 'restartPrompt'} | confirmations
+            allowed = {'action', 'provider', 'enabled', 'initializeDesktop', 'acknowledgeUnavailable', 'restartPrompt', 'forceRestartTarget'} | confirmations
             if (startup or self.instance is not None or not self.gateway_running or not self.enabled('codex')
                     or enabled is not True or not confirmations <= set(value) or set(value) - allowed):
                 raise ValueError('Codex 初始化请求无效')
@@ -3725,7 +3727,7 @@ class DesktopSessions:
             if accounts is None:
                 raise ValueError('Codex 原生连接初始化不可用')
             accounts.control({'action': 'initializeDesktopRuntime', **{
-                key: value[key] for key in confirmations | {'acknowledgeUnavailable', 'restartPrompt'} if key in value}})
+                key: value[key] for key in confirmations | {'acknowledgeUnavailable', 'restartPrompt', 'forceRestartTarget'} if key in value}})
             self.client_cache = None
             return self.clients(refresh=True)  # Do not expose account inventory over client management.
         if confirmations & set(value):

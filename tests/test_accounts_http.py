@@ -111,6 +111,10 @@ class AccountsHttpTests(unittest.TestCase):
         self.assertEqual(self.request('POST', path, value, headers)[0], 202)
         manager.control.assert_called_once_with({'action': 'initializeDesktopRuntime', **value})
         manager.control.reset_mock()
+        recovery = dict(value, forceRestartTarget='a'*24, acknowledgeUnavailable=True)
+        self.assertEqual(self.request('POST', path, recovery, headers)[0], 202)
+        manager.control.assert_called_once_with({'action': 'initializeDesktopRuntime', **recovery})
+        manager.control.reset_mock()
         self.server.bridge.account_target = Mock(return_value=SimpleNamespace(accounts=manager))
         self.assertEqual(self.request('POST', path + '?entry=codex:fixture', value, headers)[0], 400)
         self.server.auth.config['mode'] = 'none'

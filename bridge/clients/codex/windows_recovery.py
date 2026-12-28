@@ -153,6 +153,29 @@ def recover_launch(app, cancelled):
         raise ValueError(f'Codex 중계 시작 실패. {original} {detail}') from original
 
 
+def server_snapshot(application, identities):
+    from bridge.platforms.windows.desktop import bundled_cli_processes
+    from bridge.platforms.windows.discovery_ext import application_user_model_id
+    from bridge.platforms.windows.package_runtime import APP_ID
+    from .desktop_runtime import process_identity
+    from .windows_sandbox import observed_mode, server_mode
+    if application_user_model_id(application) != APP_ID:
+        return None, []
+    candidates = bundled_cli_processes(application, identities)
+    owners = []
+    for pid, args in candidates:
+        if server_mode(args) is None:
+            continue
+        try:
+            owner = process_identity(pid)
+        except ProcessLookupError:
+            continue
+        if Path(owner['image']) != application.parent/'resources/codex.exe':
+            raise ValueError('Codex 로컬 서버의 실행 파일이 변경되었습니다.')
+        owners.append(owner)
+    return observed_mode(args for _, args in candidates), owners
+
+
 def wait_servers(owners, *, timeout=35):
     from .desktop_runtime import runtime_alive
     deadline = time.monotonic() + timeout

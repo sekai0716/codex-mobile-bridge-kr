@@ -40,14 +40,14 @@ class CodexQuit {
     }
     static List<Window> Windows(int pid) {
         var result=new List<Window>();
-        EnumWindows(delegate(IntPtr handle,IntPtr data) {
+        if(!EnumWindows(delegate(IntPtr handle,IntPtr data) {
             uint actual;GetWindowThreadProcessId(handle,out actual);if(actual!=pid)return true;
             var title=new StringBuilder(512);var name=new StringBuilder(128);
             GetWindowText(handle,title,title.Capacity);GetClassName(handle,name,name.Capacity);
             long style=IntPtr.Size==8?GetWindowLongPtr(handle,-20).ToInt64():GetWindowLong(handle,-20);uint cloaked;
             result.Add(new Window {Handle=handle,Owner=GetWindow(handle,4),Visible=IsWindowVisible(handle),Tool=(style&0x80)!=0,
                 Cloaked=DwmGetWindowAttribute(handle,14,out cloaked,4)==0&&cloaked!=0,ClassName=name.ToString(),Title=title.ToString()});return true;
-        },IntPtr.Zero);return result;
+        },IntPtr.Zero))throw new Exception("Codex 창을 확인할 수 없습니다.");return result;
     }
     static bool MainWindow(Window window) {return window.Visible&&MainShape(window);}
     static bool MainShape(Window window) {
@@ -55,9 +55,14 @@ class CodexQuit {
             !String.IsNullOrWhiteSpace(window.Title)&&!window.Title.StartsWith("DevTools",StringComparison.Ordinal)&&
             !window.Title.StartsWith("Developer Tools",StringComparison.Ordinal)&&!window.Title.StartsWith("\u5f00\u53d1\u8005\u5de5\u5177",StringComparison.Ordinal);
     }
-    static bool PendingDialog(IEnumerable<Window> windows) {
+    static bool PendingDialog(IEnumerable<Window> windows,bool beforeRestart=false) {
         foreach(var window in windows) {
-            if(!window.Visible||window.Cloaked)continue;
+            if(!window.Visible)continue;
+            if(window.Cloaked) {
+                if(beforeRestart&&(window.ClassName=="#32770"||!window.Tool&&
+                    (window.Owner!=IntPtr.Zero||window.ClassName=="Chrome_WidgetWin_1")))return true;
+                continue;
+            }
             if(window.ClassName=="#32770"||window.Owner!=IntPtr.Zero&&!window.Tool||MainWindow(window)&&!IsWindowEnabled(window.Handle))return true;
         }
         return false;
@@ -66,6 +71,9 @@ class CodexQuit {
         try {return !process.HasExited&&process.SessionId==session&&process.StartTime.ToUniversalTime().Ticks==started&&
             String.Equals(Path.GetFullPath(process.MainModule.FileName),executable,StringComparison.OrdinalIgnoreCase);}
         catch {return false;}
+    }
+    sealed class MenuUnavailable : Exception {
+        public MenuUnavailable(string message) : base(message) {}
     }
     sealed class Operation {
         readonly object gate=new object();bool cancelled;
@@ -120,7 +128,7 @@ class CodexQuit {
             try {found=find();}catch(ElementNotAvailableException) {}
             check();if(found!=null)return found;Thread.Sleep(100);
         } while(timer.ElapsedMilliseconds<milliseconds);
-        throw new Exception("Codex 아직 애플리케이션 종료 메뉴가 준비되지 않았습니다. 컴퓨터에서 확인 후 다시 시도해 주세요.");
+        throw new MenuUnavailable("Codex 아직 애플리케이션 종료 메뉴가 준비되지 않았습니다. 컴퓨터에서 확인 후 다시 시도해 주세요.");
     }
     static string Compact(string text) {
         var result=new StringBuilder();foreach(char value in text??"")if(!Char.IsWhiteSpace(value))result.Append(value);return result.ToString();
@@ -227,7 +235,7 @@ class CodexQuit {
         foreach(var window in windows)if(MainWindow(window)) {
             if(main!=IntPtr.Zero)throw new Exception("Codex 메인창이 고유하지 않습니다. 컴퓨터에서 확인 후 다시 시도해 주세요.");main=window.Handle;
         }
-        if(main==IntPtr.Zero)throw new Exception("호출할 수 있는 백그라운드가 없습니다. Codex 아직 제출되지 않은 상태로 입구를 나가세요. 컴퓨터 쪽에서 정상적으로 종료해 주세요");
+        if(main==IntPtr.Zero)throw new MenuUnavailable("호출할 수 있는 백그라운드가 없습니다. Codex 아직 제출되지 않은 상태로 입구를 나가세요. 컴퓨터 쪽에서 정상적으로 종료해 주세요");
         check=()=>Check(process,started,operation,main);
         check();var root=AutomationElement.FromHandle(main);
         var condition=new PropertyCondition(AutomationElement.AutomationIdProperty,"application-menu-content");
@@ -250,7 +258,7 @@ class CodexQuit {
                 }
             }
             if(openMenu==null)
-                throw new Exception("没有可后台调用的 Codex 退出入口，尚未提交；请在电脑端正常退出");
+                throw new MenuUnavailable("没有可后台调用的 Codex 退出入口，尚未提交；请在电脑端正常退出");
             check();
             if(PendingDialog(Windows(process.Id))){operation.State="pending";operation.Reason="Codex 有待处理的原生对话框";return;}
             var currentTrigger=Unique(AutomationElement.FromHandle(main),triggerCondition,process.Id);
@@ -267,7 +275,7 @@ class CodexQuit {
             return content==null?null:FindQuit(content,process.Id);
         },check,3000);
         object pattern;
-        if(!exit.TryGetCurrentPattern(InvokePattern.Pattern,out pattern))throw new Exception("Codex 종료 메뉴는 일반 호출을 지원하지 않으며 종료가 아직 제출되지 않았습니다.");
+        if(!exit.TryGetCurrentPattern(InvokePattern.Pattern,out pattern))throw new MenuUnavailable("Codex 종료 메뉴는 일반 호출을 지원하지 않으며 종료가 아직 제출되지 않았습니다.");
         check();
         if(PendingDialog(Windows(process.Id))){operation.State="pending";operation.Reason="Codex 대기 중인 기본 대화상자";return;}
         var currentContent=Unique(AutomationElement.FromHandle(main),condition,process.Id);
@@ -286,6 +294,8 @@ class CodexQuit {
         operation.State="submitted";operation.Reason="요청됨 Codex 정상적으로 종료하고 저장 및 종료가 완료되기를 기다립니다.";
     }
     static void SelfCheck() {
+        var hiddenDialog=new Window {Visible=true,Cloaked=true,ClassName="#32770"};
+        if(!PendingDialog(new[] {hiddenDialog},true))throw new Exception("hidden dialog guard failed");
         if(QuitLabels[0]!="\u9000\u51fa Codex"||QuitLabels[2]!="\u9000\u51fa ChatGPT")throw new Exception("quit label encoding failed");
         if(!QuitName("退出 Codex Ctrl+Q","")||!QuitName("退出 ChatGPT Ctrl+Q","")||!QuitName("Quit Codex","Ctrl+Q")||QuitName("Quit Codex","Alt+F4")||
             QuitName("Close Codex Ctrl+Q","")||QuitName("Quit Codex Ctrl+Q extra","")||QuitName("Quit Claude Ctrl+Q","")||QuitName("退出登录 Ctrl+Q",""))throw new Exception("quit selector failed");
@@ -315,13 +325,18 @@ class CodexQuit {
         Console.OutputEncoding=new UTF8Encoding(false);int pid=0;Operation operation=null;
         try {
             if(args.Length==1&&args[0]=="--self-check"){SelfCheck();return 0;}
-            if((args.Length!=4&&args.Length!=5)||(args[1]!="--quit"&&args[1]!="--quit-zcode"))throw new Exception("Codex 잘못된 이탈 매개변수");
+            if((args.Length!=4&&args.Length!=5)||(args[1]!="--quit"&&args[1]!="--quit-zcode"&&args[1]!="--check-dialog"))throw new Exception("Codex 잘못된 이탈 매개변수");
             tray=args[1]=="--quit-zcode";pid=Int32.Parse(args[0]);executable=Path.GetFullPath(args[2]);
             if(tray&&!String.Equals(Path.GetFileName(executable),"ZCode.exe",StringComparison.OrdinalIgnoreCase))throw new Exception("ZCode 프로그램 ID가 잘못되었습니다.");long expectedFileTime=Int64.Parse(args[3]);cancelFile=args.Length==5?args[4]:null;
             using(var process=Process.GetProcessById(pid)) {
                 if(expectedFileTime<=0||process.StartTime.ToFileTimeUtc()!=expectedFileTime)throw new Exception("Codex 시작 ID가 변경되었으며 종료 요청이 중지되었습니다.");
                 long started=process.StartTime.ToUniversalTime().Ticks;operation=new Operation();
-                Check(process,started,operation,IntPtr.Zero);operation.Start(process,started);var timer=Stopwatch.StartNew();
+                Check(process,started,operation,IntPtr.Zero);
+                if(args[1]=="--check-dialog") {
+                    if(PendingDialog(Windows(pid),true)) {Reply("pending",pid,"Codex 확인 창을 먼저 처리하세요.");return 1;}
+                    Reply("clear",pid,"");return 0;
+                }
+                operation.Start(process,started);var timer=Stopwatch.StartNew();
                 while(!operation.Finished&&timer.Elapsed.TotalSeconds<20) {
                     if(cancelFile!=null&&File.Exists(cancelFile)){operation.Cancel();break;}Thread.Sleep(50);
                 }
@@ -333,7 +348,7 @@ class CodexQuit {
             bool submitted=operation!=null&&operation.Submitted;
             string reason=submitted?"Codex 종료 명령 수신이 중단되었습니다. 저장 및 종료가 완료되기를 기다리는 중입니다.":
                 error is OperationCanceledException?"취소 Codex 종료":String.IsNullOrWhiteSpace(error.Message)?"Codex 기본 종료 메뉴를 사용할 수 없습니다. 컴퓨터에서 확인한 후 다시 시도해 주세요.":error.Message;
-            Reply(submitted?"submitted":"failed",pid,reason);return submitted?0:1;
+            Reply(submitted?"submitted":error is MenuUnavailable&&!tray?"unavailable":"failed",pid,reason);return submitted?0:1;
         }
     }
 }

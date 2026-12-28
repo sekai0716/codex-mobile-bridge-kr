@@ -798,7 +798,7 @@ class Handler(BaseHTTPRequestHandler):
                         return self.output(200, manager.set_windows_restart_mode(value))
                     allowed = {'provider', 'enabled', 'quitDesktop', 'initializeDesktop', 'connectionMode', 'forceDesktop', 'forceConfirmed', 'acknowledgeUnavailable'}
                     if isinstance(value, dict) and value.get('provider') == 'codex' and value.get('initializeDesktop') is True:
-                        allowed |= {'requestId', 'confirmed', 'tasksConfirmed', 'restartPrompt'}
+                        allowed |= {'requestId', 'confirmed', 'tasksConfirmed', 'restartPrompt', 'forceRestartTarget'}
                         if (not {'requestId', 'confirmed', 'tasksConfirmed'} <= set(value)
                                 or value.get('enabled') is not True or value.get('confirmed') is not True
                                 or value.get('tasksConfirmed') is not True):
@@ -1124,7 +1124,7 @@ class Handler(BaseHTTPRequestHandler):
                     raise PermissionError('비밀번호 없는 액세스는 데스크탑 연결을 초기화할 수 없습니다. 데스크탑 측에서 조작하십시오.')
                 body = self.read_json()
                 if (not isinstance(body, dict)
-                        or set(body) - {'acknowledgeUnavailable'} != {'requestId', 'confirmed', 'tasksConfirmed'}
+                        or set(body) - {'acknowledgeUnavailable', 'forceRestartTarget'} != {'requestId', 'confirmed', 'tasksConfirmed'}
                         or 'acknowledgeUnavailable' in body and body['acknowledgeUnavailable'] is not True):
                     raise ValueError('초기화 요청에 지원되지 않는 필드가 포함되어 있습니다.')
                 return self.output(202, account_bridge.accounts.control({'action': 'initializeDesktopRuntime', **body}))

@@ -51,6 +51,22 @@ test('Codex initialization explains automatic preparation and keeps cancellation
  assert.doesNotMatch(dialog.textContent,/Claude|开发者工具|ZCode/);
  dialog.children.at(-1).children.at(-1).onclick();assert.equal(await pending,false);
 });
+test('Codex restart consent names the risk and binds only the displayed instance',async()=>{
+ const ui=fixture(),client={id:'codex',running:true,restartTarget:'first',confirmTaskState:true};
+ ui.context.crypto=require('node:crypto').webcrypto;
+ const pending=ui.initialize(client),dialog=ui.dialog();
+ assert.match(dialog.textContent,/강제 종료.*저장하지 않은 입력/);
+ client.restartTarget='second';
+ dialog.children.at(-1).children[0].onclick();
+ const choice=await pending,api=vm.runInContext('ClientLifecycle',ui.context);
+ assert.equal(ui.dialog(),undefined);
+ assert.equal(api.codexInitialization(choice).forceRestartTarget,'first');
+ assert.equal(api.codexInitialization(choice).acknowledgeUnavailable,true);
+ assert.equal(api.codexInitialization(true).forceRestartTarget,undefined);
+ const cancelled=ui.initialize(client);
+ ui.dialog().children.at(-1).children.at(-1).onclick();
+ assert.equal(await cancelled,false);
+});
 test('WSL clients distinguish a stopped environment, a pending CLI connection and unknown status',()=>{
  const lifecycle=require('../web/features/clients/client-lifecycle.js');
  for(const kind of ['wsl-cli','wsl-claude-cli']){

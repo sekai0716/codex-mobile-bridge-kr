@@ -203,6 +203,15 @@ class CodexQuitTests(unittest.TestCase):
             quit.stop_codex(self.app)
         self.runner.assert_called_once()
 
+    def test_only_undispatched_menu_unavailable_is_eligible_for_restart(self):
+        self.runner.return_value = self.receipt('unavailable', marker=False, code=1)
+        with self.assertRaises(quit.MenuUnavailable):
+            quit.stop_codex(self.app)
+        self.runner.return_value = self.receipt('unavailable', marker=True, code=1)
+        with self.assertRaises(ValueError) as error:
+            quit.stop_codex(self.app)
+        self.assertNotIsInstance(error.exception, quit.MenuUnavailable)
+
     def test_valid_pre_dispatch_failure_returns_native_reason(self):
         self.runner.return_value = self.receipt('failed', marker=False, code=1)
         with self.assertRaisesRegex(ValueError, '请在电脑端检查后重试'):

@@ -605,6 +605,104 @@ class DesktopRuntimeAccountsTests(unittest.TestCase):
         self.mocks['stop'].assert_not_called()
         self.app.start.assert_not_called()
 
+    def approved_restart(self):
+        from bridge.platforms.windows.codex_quit import MenuUnavailable
+        snapshot = self.windows_monitor()
+        self.bridge.assert_desktop_idle.side_effect = TaskStateUnavailable('no IPC')
+        self.manager.prepare_desktop_runtime(self.app, allow_cold_start=False)
+        target = self.manager.desktop_runtime_status()['restartTarget']
+        self.value.update(forceRestartTarget=target, acknowledgeUnavailable=True)
+        self.mocks['stop'].side_effect = MenuUnavailable('no menu')
+        return snapshot
+
+    def test_windows_restart_after_previous_failure_requires_current_approval(self):
+        snapshot = self.windows_monitor()
+        desktop_runtime.record_preparation(self.home, str(uuid.uuid4()))
+        self.assertFalse(self.manager.prepare_desktop_runtime(self.app, allow_cold_start=False))
+        status = self.manager.desktop_runtime_status()
+        self.assertEqual(status['preparation']['state'], 'failed')
+        self.assertTrue(status['restartTarget'])
+        self.mocks['stop'].assert_not_called()
+        self.value.update(forceRestartTarget='stale')
+        with self.assertRaises(ValueError):
+            self.manager.control(self.value)
+        self.value.update(forceRestartTarget=status['restartTarget'], acknowledgeUnavailable=True)
+        snapshot.return_value = self.monitor_state, {41: dict(self.owner, created=9999)}
+        self.run_initialization()
+        self.mocks['stop'].assert_not_called()
+        self.assertEqual(self.manager.state['phase'], 'failed')
+
+    def test_windows_approved_menu_fallback_audits_before_one_relaunch(self):
+        snapshot = self.approved_restart()
+        self.mocks['connect'].return_value = Mock()
+
+        def close(executable, owner, audit, report):
+            self.assertEqual(owner, self.owner)
+            audit()
+            report(shutdownMethod='restartManager')
+            snapshot.return_value = self.stopped, {}
+
+        with patch('bridge.platforms.windows.codex_restart.close_for_restart', side_effect=close) as fallback:
+            self.run_initialization()
+        self.assertEqual(self.manager.state['phase'], 'complete', self.manager.state)
+        self.assertEqual(self.manager.state['shutdownMethod'], 'restartManager')
+        fallback.assert_called_once()
+        self.mocks['stop'].assert_called_once()
+        self.app.start.assert_called_once()
+
+    def test_windows_no_restart_fallback_without_loss_consent(self):
+        self.approved_restart()
+        del self.value['forceRestartTarget']
+        with patch('bridge.platforms.windows.codex_restart.close_for_restart') as fallback:
+            self.run_initialization()
+        fallback.assert_not_called()
+        self.mocks['stop'].assert_called_once()
+        self.app.start.assert_not_called()
+
+    def test_windows_restart_does_not_escalate_a_pending_quit(self):
+        self.approved_restart()
+        self.mocks['stop'].side_effect = ValueError('pending')
+        with patch('bridge.platforms.windows.codex_restart.close_for_restart') as fallback:
+            self.run_initialization()
+        fallback.assert_not_called()
+        self.app.start.assert_not_called()
+
+    def test_manual_and_relay_restart_warning_covers_unavailable_audit(self):
+        self.windows_monitor('manual', relay=True)
+        self.assertTrue(self.manager.prepare_desktop_runtime(self.app, allow_cold_start=False))
+        status = self.manager.desktop_runtime_status()
+        self.assertTrue(status['preparation']['taskStateUnavailable'])
+        self.value.update(forceRestartTarget=status['restartTarget'], acknowledgeUnavailable=True)
+        self.bridge.assert_desktop_idle.side_effect = TaskStateUnavailable('no IPC')
+        self.mocks['stop'].side_effect = ValueError('pending')
+        self.run_initialization()
+        self.mocks['stop'].assert_called_once()
+
+    def test_restart_does_not_ignore_a_new_bundled_server(self):
+        self.approved_restart()
+        with patch('bridge.clients.codex.windows_recovery.server_snapshot',
+                   side_effect=[(None, []), (None, [{'pid': 56}])]), patch(
+                'bridge.platforms.windows.codex_restart.close_for_restart',
+                side_effect=lambda exe, owner, audit, report: audit()) as fallback:
+            self.run_initialization()
+        fallback.assert_called_once()
+        self.assertEqual(self.manager.state['phase'], 'failed')
+        self.app.start.assert_not_called()
+
+    def test_windows_restart_rechecks_route_between_close_attempts(self):
+        self.approved_restart()
+
+        def reconnect(executable, owner, audit, report):
+            audit()
+            self.mocks['windows_route'].return_value = 'direct'
+            audit()
+
+        with patch('bridge.platforms.windows.codex_restart.close_for_restart', side_effect=reconnect) as fallback:
+            self.run_initialization()
+        fallback.assert_called_once()
+        self.assertEqual(self.manager.state['phase'], 'failed')
+        self.app.start.assert_not_called()
+
     def test_windows_unconfirmed_quit_never_configures_or_launches_a_second_app(self):
         self.mocks['identity'].return_value = {'pid': 41, 'image': os.path.normcase(str(self.app.executable)), 'created': 12345, 'session': 1, 'parent': 10}
         self.mocks['stop'].side_effect = ValueError('native confirmation pending')

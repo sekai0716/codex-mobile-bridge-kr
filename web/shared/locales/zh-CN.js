@@ -2,6 +2,7 @@
 // Registered UI messages only. Chat text, commands and file names are not language-pack inputs.
 (()=>{
 const messages={
+  "모든 Codex 작업이 끝났는지 확인하고 입력 내용을 저장하세요. 연결을 복구하려면 먼저 정상 종료를 시도하고, 실패하면 현재 ChatGPT 주 프로세스만 강제 종료한 뒤 다시 실행합니다. 확인되지 않은 작업이 중단되거나 저장하지 않은 입력이 사라질 수 있습니다. 계속할까요?": "请确认所有 Codex 任务已结束并保存输入。修复连接时将先尝试正常退出，失败后仅强制结束当前 ChatGPT 主进程，然后重启应用。未能核验的任务可能中断，未保存的输入可能丢失。是否继续？",
   "Codex 연결이 끊겼을 때": "Codex 连接断开时",
   "재시작 전에 묻기": "重启前询问",
   "수동으로만 복구": "仅手动恢复",

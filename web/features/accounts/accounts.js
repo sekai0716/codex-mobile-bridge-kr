@@ -46,8 +46,17 @@ class AccountsPanel {
     this.reminders=this.node('div');this.updates=this.node('section');this.tools.append(this.reminders,this.updates);this.management.append(this.tools);
     this.desktopRuntime=this.node('section',undefined,'accounts-native-runtime');this.desktopRuntime.hidden=true;
     this.runtimeStatus=this.node('p',undefined,'account-muted');
-    this.initializeRuntime=this.button('初始化连接',()=>{if(window.confirm(this.text('确认所有 Codex 桌面任务已结束，并初始化原生连接？正在运行的 App 会正常退出并重新启动；账号和聊天记录保持不变。')))return this.perform({action:'initializeDesktopRuntime',requestId:this.requestId(),confirmed:true,tasksConfirmed:true});});
-    this.forceInitializeRuntime=this.button('强制继续初始化',()=>{if(window.confirm(this.text('部分任务状态无法核验。继续会正常重启 Codex App，可能中断这些任务或待确认操作；聊天记录保留，可稍后继续。是否继续？')))return this.perform({action:'initializeDesktopRuntime',requestId:this.requestId(),confirmed:true,tasksConfirmed:true,acknowledgeUnavailable:true});});this.forceInitializeRuntime.hidden=true;
+    const initialize=unavailable=>{
+      const target=this.value?.desktopRuntime?.restartTarget;
+      const warning=target?'모든 Codex 작업이 끝났는지 확인하고 입력 내용을 저장하세요. 연결을 복구하려면 먼저 정상 종료를 시도하고, 실패하면 현재 ChatGPT 주 프로세스만 강제 종료한 뒤 다시 실행합니다. 확인되지 않은 작업이 중단되거나 저장하지 않은 입력이 사라질 수 있습니다. 계속할까요?'
+        :unavailable?'部分任务状态无法核验。继续会正常重启 Codex App，可能中断这些任务或待确认操作；聊天记录保留，可稍后继续。是否继续？'
+        :'确认所有 Codex 桌面任务已结束，并初始化原生连接？正在运行的 App 会正常退出并重新启动；账号和聊天记录保持不变。';
+      if(window.confirm(this.text(warning)))return this.perform({action:'initializeDesktopRuntime',requestId:this.requestId(),
+        confirmed:true,tasksConfirmed:true,...(target?{forceRestartTarget:target}:{}),
+        ...(unavailable||target&&!this.forceInitializeRuntime.hidden?{acknowledgeUnavailable:true}:{})});
+    };
+    this.initializeRuntime=this.button('初始化连接',()=>initialize(false));
+    this.forceInitializeRuntime=this.button('强制继续初始化',()=>initialize(true));this.forceInitializeRuntime.hidden=true;
     this.desktopRuntime.append(this.node('h3','Codex 原生会话连接'),this.runtimeStatus,this.initializeRuntime,this.forceInitializeRuntime);this.root.insertBefore(this.desktopRuntime,this.root.children[0]||null);
     if(!this.desktop){this.root.append(this.node('p','官方账号登录请在电脑端完成。','account-muted'));return;}
     const scanDetails=this.node('details');scanDetails.append(this.node('summary','扫描本机配置'));
@@ -447,7 +456,7 @@ class AccountsPanel {
     this.runtimeStatus.textContent=this.text(runtime.error||({ready:'原生侧聊连接已准备好',checking:'正在自动检查原生侧聊连接',preparing:'正在自动准备原生侧聊连接',waiting:'等待桌面空闲后自动准备；现有聊天可继续使用',failed:'自动准备未完成，请重新准备连接'}[preparation.state])||(runtime.configured?'已保存原生连接设置；由网关启动 App 时生效。':'网关启动时会自动准备原生侧聊连接。'))+(preparation.reason?' · '+this.text(preparation.reason):'');
     this.initializeRuntime.textContent=this.text('重新准备连接');
     this.initializeRuntime.disabled=this.busy||switching||(!this.desktop&&value.canManageDesktop===false);
-    this.forceInitializeRuntime.hidden=!(value.switch?.operation==='desktopRuntime'&&phase==='failed'&&value.switch?.taskStateUnavailable===true||preparation.state==='waiting'&&preparation.taskStateUnavailable===true);
+    this.forceInitializeRuntime.hidden=!(value.switch?.operation==='desktopRuntime'&&phase==='failed'&&value.switch?.taskStateUnavailable===true||(preparation.state==='waiting'||runtime.restartTarget)&&preparation.taskStateUnavailable===true);
     this.forceInitializeRuntime.disabled=this.initializeRuntime.disabled;
     const resetAccount=this.accountRows().find(row=>row.id===this.resetAccountId);
     if(this.resetDialog?.open&&(switching||!resetAccount||this.resetAccountKey&&this.resetAccountKey!==resetAccount.accountKey))this.resetDialog.close();

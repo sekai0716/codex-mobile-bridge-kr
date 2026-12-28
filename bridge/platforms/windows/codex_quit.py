@@ -17,6 +17,10 @@ CHANGED = 'Codex 运行实例已变化或无法核对，请重新扫描后重试
 PENDING = 'Codex 尚未完成正常退出，请在电脑端检查保存或确认提示，稍后重试'
 
 
+class MenuUnavailable(ValueError):
+    """The menu helper confirmed it could not submit Quit."""
+
+
 def helper_path():
     root = Path(getattr(sys, '_MEIPASS', Path(__file__).resolve().parents[3]/'dist'))
     return root/'client-helpers/codex-quit-helper.exe'
@@ -140,7 +144,7 @@ def _receipt(output, pid):
     try:
         value = json.loads(lines[-1])
         if (not isinstance(value, dict) or type(value.get('pid')) is not int or value['pid'] != pid
-                or value.get('quitState') not in ('submitted', 'exited', 'pending', 'failed')
+                or value.get('quitState') not in ('submitted', 'exited', 'pending', 'failed', 'unavailable')
                 or not isinstance(value.get('reason'), str)):
             raise ValueError('invalid receipt')
         return value, dispatched
@@ -245,7 +249,7 @@ def _stop_menu(app, gui_pids, mode, *, expected_identities=None):
             text=True, encoding='utf-8', errors='replace', timeout=helper_timeout,
             creationflags=subprocess.CREATE_NO_WINDOW, close_fds=True, check=False)
         receipt, dispatched = _receipt(result.stdout, pid)
-        interrupted = result.returncode != 0 and (receipt is None or receipt['quitState'] != 'failed')
+        interrupted = result.returncode != 0 and (receipt is None or receipt['quitState'] not in ('failed', 'unavailable'))
     except subprocess.TimeoutExpired as exc:
         # subprocess.run stops only this dedicated helper on timeout, never the
         # selected desktop. Its flushed marker may be the sole dispatch proof.
@@ -257,6 +261,12 @@ def _stop_menu(app, gui_pids, mode, *, expected_identities=None):
     # Even a successful receipt is not evidence that Electron children exited.
     reason = receipt['reason'].strip() if receipt is not None else ''
     reason = reason[:1000] or PENDING
+    if (mode == '--quit' and not interrupted and not dispatched and receipt is not None
+            and receipt['quitState'] == 'unavailable'):
+        current = _snapshot(executable, deadline)
+        _check_same(current, original)
+        if current['main'] == pid:
+            raise MenuUnavailable(reason)
     definite_failure = not interrupted and not dispatched and receipt is not None and receipt['quitState'] == 'failed'
     needs_confirmation = not interrupted and receipt is not None and receipt['quitState'] == 'pending'
     return _observe(executable, original, deadline, reason, wait=not (definite_failure or needs_confirmation))

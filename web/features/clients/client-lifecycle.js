@@ -122,8 +122,11 @@ const ClientLifecycle=(()=>{
   async function chooseInitialize(client){
     const mode=client.id==='zcode'&&client.pipeSupported===true?'private-pipe':'';
     if(client.id==='zcode'&&!mode)return false;
-    let accepted=await initializeDialog(client,mode);
+    const target=client.id==='codex'&&client.running&&client.restartTarget;
+    const unknown=client.confirmTaskState===true;
+    let accepted=await initializeDialog(client,mode,target);
     if(!accepted)return false;
+    if(target)return {forceRestartTarget:target,acknowledgeUnavailable:unknown};
     if((mode||client.id==='codex')&&client.running&&client.confirmTaskState){
       accepted=await confirmQuit(client,false,true);
       if(!accepted)return false;
@@ -139,14 +142,16 @@ const ClientLifecycle=(()=>{
     const bytes=crypto.getRandomValues(new Uint8Array(16));bytes[6]=(bytes[6]&15)|64;bytes[8]=(bytes[8]&63)|128;
     const hex=[...bytes].map(value=>value.toString(16).padStart(2,'0')).join('');
     return {requestId:hex.slice(0,8)+'-'+hex.slice(8,12)+'-'+hex.slice(12,16)+'-'+hex.slice(16,20)+'-'+hex.slice(20),
-      confirmed:true,tasksConfirmed:true,...(choice==='recovery'?{acknowledgeUnavailable:true}:{})};
+      confirmed:true,tasksConfirmed:true,...(choice==='recovery'||choice?.acknowledgeUnavailable===true?{acknowledgeUnavailable:true}:{}),
+      ...(choice?.forceRestartTarget?{forceRestartTarget:choice.forceRestartTarget}:{})};
   }
-  function initializeDialog(client,mode){
+  function initializeDialog(client,mode,target){
     return new Promise(resolve=>{
       const dialog=document.createElement('dialog');dialog.className='client-disable-dialog';
       const node=(tag,text)=>{const element=document.createElement(tag);element.dataset.i18n=text;element.textContent=BridgeI18n.t(text);return element;};
       const title=node('h2','初始化连接');
-      const description=node('p',client.id==='codex'?'网关将自动准备 Codex 原生连接。需要时会正常退出并重新启动 Codex；账号、聊天记录和草稿会保留。检测到活动任务时不会重启。'
+      const description=node('p',target?'모든 Codex 작업이 끝났는지 확인하고 입력 내용을 저장하세요. 연결을 복구하려면 먼저 정상 종료를 시도하고, 실패하면 현재 ChatGPT 주 프로세스만 강제 종료한 뒤 다시 실행합니다. 확인되지 않은 작업이 중단되거나 저장하지 않은 입력이 사라질 수 있습니다. 계속할까요?'
+        :client.id==='codex'?'网关将自动准备 Codex 原生连接。需要时会正常退出并重新启动 Codex；账号、聊天记录和草稿会保留。检测到活动任务时不会重启。'
         :mode==='private-pipe'?'网关将通过本机专用管道连接 ZCode。你可以在电脑锁屏时继续原会话。'
         :client.initializationMode==='background'?'Windows 上优先后台初始化，无需保持键盘焦点；开发者工具可能短暂出现。后台方式不可用时，仅在桌面可交互时尝试前台引导。'
         :'将在电脑端打开 Claude 和开发者工具，并使用键盘焦点完成连接；如遇屏保或锁屏，请恢复桌面后继续。');
