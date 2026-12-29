@@ -66,6 +66,48 @@ test('a live chat preserves its transcript and clears the failed process pager o
   })).toEqual(['q','first','second','a']);
 });
 
+test('expanded recorded diff retries an interrupted chunk once without duplicate lines',async({page})=>{
+  await ready(page);
+  await page.evaluate(async()=>{
+    await BridgeFeatures.load('chat');
+    const card=document.createElement('details');card.id='recorded-edit';document.body.append(card);
+    const file={path:'before.py',hasDiff:true,added:1,removed:1};
+    const row={key:'footer',turnId:'turn',version:'v1',fileSummary:{files:[file]}};
+    const reads=window.__diffReads=[];
+    const timeline={abort:new AbortController(),rows:new Map([[row.key,{row}]]),active:()=>true,
+      readDetails:async(_,offset,index)=>{
+        reads.push([offset,index]);
+        if(reads.length===1)throw Object.assign(Error('delay'),{code:'sync_read_timeout'});
+        return {key:row.key,version:row.version,fileIndex:index,text:'@@ -1 +1 @@\n-old\n+new\n',offset,next:null};
+      }};
+    card.append(renderTurnDiffFile(timeline,row,file,0,card));card.open=true;
+  });
+  await expect(page.locator('#recorded-edit .wb-diff-line.added')).toHaveCount(1,{timeout:3000});
+  expect(await page.evaluate(()=>window.__diffReads)).toEqual([[0,0],[0,0]]);
+});
+
+test('a denied diff cancels its earlier transient retry even when a healthy watch resumes',async({page})=>{
+  await ready(page);
+  await page.evaluate(async()=>{
+    await BridgeFeatures.load('chat');
+    const card=document.createElement('details');card.id='denied-diff';document.body.append(card);
+    const file={path:'before.py',hasDiff:true,added:1,removed:1};
+    const row={key:'footer',turnId:'turn',version:'v1',fileSummary:{files:[file]}};
+    window.__reads=0;
+    const timeline=window.__deniedTimeline=Object.assign(Object.create(ChatTimeline.prototype),{
+      abort:new AbortController(),rows:new Map([[row.key,{row}]]),active:()=>true,sync:{},
+      readDetails:async()=>{throw Object.assign(Error('failed'),{status:++window.__reads<=2?503:403});}
+    });
+    card.append(renderTurnDiffFile(timeline,row,file,0,card));card.open=true;
+  });
+  const retry=page.locator('#denied-diff .turn-diff-action');
+  await expect(retry).toBeVisible({timeout:3000});
+  expect(await page.evaluate(()=>window.__reads)).toBe(2);
+  await retry.evaluate(button=>button.click());
+  await expect(retry).toBeEnabled();
+  expect(await page.evaluate(()=>{window.__deniedTimeline.retryVisibleDetails();return window.__reads;})).toBe(3);
+});
+
 test('a healthy watch resumes an interrupted detail at its last offset without retrying denied reads',async({page})=>{
   await ready(page);
   await page.evaluate(async()=>{
@@ -814,6 +856,12 @@ for (const [name, file, invoke] of [
   ['tool review status clears on disconnect and returns on a live update', 'chat-reading-state', 'runToolReviewStatusChecks'],
   ['activity groups preserve command previews, detail loading and reading state', 'chat-reading-state', 'runChatActivityGroupChecks'],
   ['closing activity preserves latest chat updates at the bottom', 'chat-reading-state', 'runActivityLiveFollowChecks'],
+  ['live refresh keeps the visible message during scrolling, replacement and image growth', 'chat-reading-state', 'runRefreshPositionChecks'],
+  ['two process groups and an open command recover across scroll, refresh and reconnect', 'chat-reading-state', 'runProcessDetailReturnChecks'],
+  ['three offline activity groups return in place without replacing questions', 'chat-reading-state', 'runArchiveGroupDisplayChecks'],
+  ['first offline render preserves selected files when recorded edits come online', 'chat-reading-state', 'runOfflineFileReturnChecks'],
+  ['folded file groups wait for reopening and respect refused reads', 'chat-reading-state', 'runFoldedFileReturnChecks'],
+  ['a replaced file card requires explicit retry after access refusal', 'chat-reading-state', 'runRefusedFileReturnChecks'],
   ['discarded chat body keeps the last chunk and retries the same offset', 'chat-reading-state', 'runChatBodyRecoveryChecks'],
   ['native turn process folding preserves messages and reading state', 'turn-fold', 'runTurnFoldBrowserChecks'],
   ['account-scoped drafts and late send acknowledgement', 'persistent-drafts', 'runPersistentDraftTests'],

@@ -1528,7 +1528,7 @@ class SessionStore:
                 if not rows:
                     return None
                 more = len(rows) > item_limit
-                selected = list(reversed(rows[:item_limit]))
+                omitted_turn = rows.pop()['turn_id'] if more else None
                 metadata_rows = self._index_tail(conn, rollout, thread_id, rollout_stat,
                                                  100, segments, metadata=True) or []
                 turns, headers = {}, {}
@@ -1553,10 +1553,12 @@ class SessionStore:
                                                 'items': []}
                     return headers[row['turn_id']]
 
-                for row in selected:
+                # 오래된 순서로 해석하면서 큰 JSON 원문을 바로 놓아준다.
+                while rows:
+                    row = rows.pop()
                     if row['turn_id'] not in turns:
                         turns[row['turn_id']] = {**header_for(row), 'items': [],
-                                                '_itemsComplete': not (more and row['turn_id'] == rows[item_limit]['turn_id'])}
+                                                '_itemsComplete': not (more and row['turn_id'] == omitted_turn)}
                     item = json.loads(row['item_json'])
                     if not isinstance(item, dict) or not isinstance(item.get('type'), str):
                         return None

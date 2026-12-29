@@ -132,14 +132,27 @@ async function api(path,body,signal,authCurrent,onlineOnly=false,{confirmSend=fa
       throw error;
     }
     if(signal?.aborted)throw signal.reason;
+    // 게이트웨이가 이 채팅의 기록 조회만 잠시 보류한 경우다. 연결과 전송 상태를
+    // 보관함으로 돌리지 않고 해당 읽기의 재시도 절차에 맡긴다.
+    let data,readError;
+    const checkBusy=response.status===503&&body===undefined&&route.endsWith('/sync')&&
+      response.headers?.get?.('Content-Type')?.toLowerCase().startsWith('application/json');
+    if(checkBusy){
+      readingBody=true;
+      try{data=await response.json();}catch(error){readError=error;}
+      readingBody=false;
+      if(signal?.aborted)throw signal.reason;
+      if(data?.code==='sync_history_busy')
+        throw Object.assign(Error(t('读取失败，点击重试')),{status:503,code:data.code});
+    }
     if([502,503,504,522,523,524,530].includes(response.status)){
       const fallback=globalThis.window?.BridgeHotOffline?.fallback;
       if(!onlineOnly&&fallback)return await fallback(path,body,signal,Object.assign(Error(t('请求失败')),{status:response.status}));
       if(path==='/api/auth'||!fallback)globalThis.window?.BridgeMobileHandoff?.unreachable();
     }
-    let data;
+    if(readError)throw Object.assign(readError,{status:response.status});
     readingBody=true;
-    try{data=await response.json();}catch(error){throw Object.assign(error,{status:response.status});}
+    try{if(!checkBusy)data=await response.json();}catch(error){throw Object.assign(error,{status:response.status});}
     readingBody=false;
     if(signal?.aborted)throw signal.reason;
     if(!response.ok){
@@ -1326,6 +1339,13 @@ function saveDraft(){
 }
 function bindCodexDraft(view){
   const account=view?.draftAccountIdentity||'';
+  // 같은 채팅의 연결이 복구되는 동안에는 입력창과 저장 대상을 함께 유지한다.
+  // 실제 계정 교체와 로그아웃은 각각 onChanged와 showLogin에서 분리한다.
+  if(!account&&codexDraftScope&&codexDraftScope.gateway===draftGateway&&
+     codexDraftScope.host===currentHost&&codexDraftScope.session===currentId){
+    codexDraftScope.awaitingAccount=true;
+    return;
+  }
   if(currentId&&typeof attachments!=='undefined')attachments.bindAccount(chatKey(),account);
   if(!account&&codexDraftScope){saveDraft();sessionStorage.removeItem('draft:'+chatKey());sessionStorage.removeItem('skills:'+chatKey());codexDraftScope=null;codexDraftTouched=false;codexQuotes?.reset();$('message').value='';selectedSkills.clear();renderSkillPills();return;}
   if(!draftGateway||!account||!currentId||!composerDrafts)return;
@@ -1343,19 +1363,43 @@ function bindCodexDraft(view){
       if(composerDrafts.continueAccount(previous,scope))break;
     }
   }
-  if(composerDrafts.key(scope)===composerDrafts.key(codexDraftScope))return;
+  if(composerDrafts.key(scope)===composerDrafts.key(codexDraftScope)){
+    delete codexDraftScope.awaitingAccount;
+    return;
+  }
   const switching=!!codexDraftScope;
   if(switching){saveDraft();sessionStorage.removeItem('draft:'+chatKey());sessionStorage.removeItem('skills:'+chatKey());let oldPending;try{oldPending=JSON.parse(sessionStorage.getItem('pending:'+chatKey()));}catch{}if(!oldPending?.account)sessionStorage.removeItem('pending:'+chatKey());}
   codexDraftScope=scope;
   const pending=codexProvisionalDrafts.get(chatKey());
   if(pending&&(pending.gateway!==draftGateway||pending.account&&pending.account!==account)){codexProvisionalDrafts.delete(chatKey());sessionStorage.removeItem('draft:'+chatKey());sessionStorage.removeItem('skills:'+chatKey());}
-  const provisional=codexProvisionalDrafts.get(chatKey());
+  let provisional=codexProvisionalDrafts.get(chatKey());
+  // 새로고침 직후 입력이 먼저 도착해도 같은 계정의 미전송 원고를 덮어쓰지 않는다.
+  // 전송 확인 중인 본문은 복원 대상에서 제외한다.
+  const prior=!switching&&provisional&&!provisional.account&&composerDrafts.load(scope);
+  let restored=false;
+  const pendingPrior=prior&&composerDrafts.pendingRecords(scope,{temporary:sessionStorage}).some(record=>{
+    const text=prior.quotes?.length?ComposerQuotes.serialize(prior.text,prior.quotes):prior.text;
+    return record.body.text===text&&JSON.stringify([...(prior.skills||[])].sort())===JSON.stringify(record.body.skills||[]);
+  });
+  if((prior?.text||prior?.quotes?.length||prior?.skills?.length)&&
+     !pendingPrior){
+    const prefix=prior.text&&!provisional.text.startsWith(prior.text)?prior.text+(provisional.text?'\n':''):'';
+    const quotes=[...(prior.quotes||[])];
+    for(const quote of provisional.quotes||[]){
+      if(!quotes.some(old=>old.text===quote.text&&old.source===quote.source&&old.provider===quote.provider))quotes.push(quote);
+    }
+    provisional={...provisional,text:prefix+provisional.text,
+      selectionStart:prefix.length+(provisional.selectionStart??provisional.text.length),
+      selectionEnd:prefix.length+(provisional.selectionEnd??provisional.text.length),
+      quotes,skills:[...new Set([...(prior.skills||[]),...(provisional.skills||[])])]};
+    restored=true;
+  }
   const promoted=provisional&&composerDrafts.save(scope,provisional);
   if(promoted){codexProvisionalDrafts.delete(chatKey());sessionStorage.removeItem('draft:'+chatKey());sessionStorage.removeItem('skills:'+chatKey());}
   const stored=composerDrafts.load(scope);
   const legacy=(stored||provisional||window.BridgeSharedRelay)?null:composerDrafts.migrate(scope,sessionStorage,{text:'draft:'+chatKey(),skills:'skills:'+chatKey()});
   const draft=promoted||provisional||stored||legacy;
-  if(draft&&(switching||!codexDraftTouched)){
+  if(draft&&(switching||restored||!codexDraftTouched)){
     restoringComposer=true;
     $('message').value=draft.text;codexQuotes?.restore(draft.quotes);
     $('message').setSelectionRange(draft.selectionStart,draft.selectionEnd);
@@ -2105,6 +2149,7 @@ function renderQueue(rows){
 }
 function composerCanSend(){
   return !!state&&!state.loadingHistory&&!state.activating&&currentAccess().canSend&&
+    (typeof codexDraftScope==='undefined'||!codexDraftScope?.awaitingAccount)&&
     !!chatTimeline?.active()&&!chatTimeline.submissionRefreshPending&&chatTimeline.submissionForeground();
 }
 function refreshComposerSendControl(){

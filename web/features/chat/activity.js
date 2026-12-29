@@ -82,6 +82,7 @@ function chatMessageHeading(row,agent){
 }
 function chatProcessPagerLabel(row){
   const t=source=>typeof BridgeI18n==='undefined'?source:BridgeI18n.t(source);
+  if(row.pageOffline)return t('本机仅保存了部分内容');
   if(row.pageSlow)return t('正在读取中间过程…')+' · '+t('重试');
   return t(row.pageLoading?'正在读取中间过程…':row.pageError?'读取失败，点击重试':row.pageDirection==='earlier'?'加载更早过程':'加载后续过程');
 }
@@ -90,7 +91,7 @@ function renderChatPartialOfflineNote(){
   return node;
 }
 function renderChatProcessPager(row,activate){
-  const waiting=row.pageLoading&&!row.pageSlow;
+  const waiting=row.pageOffline||row.pageLoading&&!row.pageSlow;
   const node=document.createElement(waiting?'span':'button');
   node.textContent=chatProcessPagerLabel(row);
   if(waiting){node.className='muted timeline-row chat-process-page';node.setAttribute('role','status');return node;}
@@ -228,17 +229,37 @@ function chatShouldSlideHistory(count,following){
 }
 function captureChatScrollAnchor(viewport,container,accept=()=>true){
   const top=viewport.getBoundingClientRect().top;
-  let anchor=null;
+  let anchor=null,visible=false;
   for(const node of container.children){
     if(node.hidden||node.dataset.key===undefined||node.classList?.contains('chat-turn-completion')||node.classList?.contains('chat-turn-outcome')||node.classList?.contains('chat-process-collapsed')||!accept(node))continue;
     const rect=node.getBoundingClientRect();
+    if(visible){
+      if(rect.top>=top+viewport.clientHeight)break;
+      if(rect.height>0)(anchor.neighbors??=[]).push({key:node.dataset.key,offset:rect.top-top});
+      if(anchor.neighbors?.length>=3)break;
+      continue;
+    }
     anchor={key:node.dataset.key,offset:rect.top-top};
-    if(rect.bottom>top)break;
+    visible=rect.bottom>top;
+    if(visible&&rect.top<top&&node.classList?.contains('message')){
+      // 긴 답변 안에서 위쪽 이미지의 높이가 바뀌면 같은 문단을 기준으로 복원한다.
+      const blocks=node.querySelectorAll('p,pre,li,tr,h1,h2,h3,h4');
+      for(let i=0;i<blocks.length;i++){
+        const block=blocks[i].getBoundingClientRect();
+        if(block.bottom<=top||!block.height)continue;
+        if(block.top<top+viewport.clientHeight)anchor.block={index:i,offset:block.top-top};
+        break;
+      }
+    }
   }
   return anchor;
 }
 function restoreChatScrollAnchor(viewport,node,anchor){
   if(!node||node.hidden||!anchor)return false;
+  if(anchor.block){
+    const block=node.querySelectorAll('p,pre,li,tr,h1,h2,h3,h4')[anchor.block.index];
+    if(block?.getBoundingClientRect().height)return restoreChatScrollAnchor(viewport,block,anchor.block);
+  }
   viewport.scrollTop+=node.getBoundingClientRect().top-viewport.getBoundingClientRect().top-anchor.offset;
   return true;
 }

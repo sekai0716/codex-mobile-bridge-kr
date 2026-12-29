@@ -8,6 +8,19 @@ function transientChatRead(error){
     !error.code&&error.name==='TypeError'&&/fetch|network|load failed/i.test(error.message);
 }
 
+function resumeDetailOnSync(error,signal,fromArchive,retry){
+  // 복귀한 직후 또 연결이 바뀌면 새 연결에서도 같은 조각을 이어 읽는다.
+  // HTTP 오류 자체는 새 연결의 근거가 아니며 자동 재시도 횟수를 늘리지 않는다.
+  // 보관함에서 복귀할 때 이전 온라인 요청을 먼저 취소한 뒤 offline을 해제한다.
+  if(signal?.aborted&&!error.status)return true;
+  // 보관함에서 게이트웨이로 돌아올 때 이전 본문 요청을 취소한다.
+  // 같은 연결에서 감시만 반복되면 보관함 누락을 계속 재시도하지 않는다.
+  if(error.code==='offline_fallback'||fromArchive&&!error.status&&!error.code&&error.name==='Error')
+    return !retry||retry.signal?.aborted;
+  // 503을 받고 타이머가 끝나기 전에 연결이 끊겨도 첫 요청은 이어 읽는다.
+  return !retry&&transientChatRead(error);
+}
+
 // 이전 기록이 없다는 표시는 로딩 중인 미리보기나 무효 커서에서도 올 수 있다.
 function completeChatWindow(page){
   const meta=page?.meta||page?.session;
@@ -269,12 +282,17 @@ class ChatTimelineSync {
   }
   async read(mode,params={},source='manual',signal,canStore,onProgress){
     signal??=mode==='body'?(this.bodyReads??=new AbortController()).signal:this.abort?.signal;
+    if(mode==='recent'){
+      const allowed=canStore;
+      canStore=page=>!this.staleRecent(page)&&allowed?.(page)!==false;
+    }
     const revision=this.clearRevision;
     const offline=()=>this.target.offline||window.OfflineChatReader?.enabled;
     const startedOnline=(mode==='process'||mode==='body')&&!offline();
     const fellBack=()=>startedOnline&&offline()&&!signal?.aborted&&revision===this.clearRevision&&this.active();
     let page;
-    try{page=await window.BridgeChatSync.read(this.target,mode,params,source,()=>this.active()&&!signal?.aborted&&revision===this.clearRevision,signal,canStore,onProgress);}
+    const verify=mode==='range'&&this.ranges.get(params.start)?.probe?(this.deferred?.index||this.recent):null;
+    try{page=await window.BridgeChatSync.read(this.target,mode,params,source,()=>this.active()&&!signal?.aborted&&revision===this.clearRevision,signal,canStore,onProgress,verify);}
     catch(error){
       if(mode==='body'&&source==='manual'&&error.code==='sync_cursor_changed'&&!signal?.aborted&&
           revision===this.clearRevision&&this.active())this.refreshBodySource(params);
@@ -365,6 +383,75 @@ class ChatTimelineSync {
     if(candidate?.body)return this.confirmEditBody(page,submissionRevision,candidate,signal);
     return this.applyRecent(page,submissionRevision,candidate);
   }
+  staleRecent(page){
+    const accepted=this.deferred?.index||this.recent;
+    const last=accepted?.at(-1),index=page.index||[],meta=page.meta||page.session;
+    if(this.host.cached||this.target.offline&&!this.reconnecting||this.pendingEdit)return false;
+    const account=value=>value?.draftAccountIdentity||(value?.meta||value?.session)?.draftAccountIdentity;
+    if(account(page)&&account(this.value)&&account(page)!==account(this.value))return false;
+    if(this.retiredTails?.includes(this.tailIdentity(page)))return true;
+    if(!last)return false;
+    if(!index.length)return !!meta?.loadingHistory||this.removedTail?.key!==last.key;
+    if(this.removedTail?.key===last.key&&!index.some(row=>row.key===last.key))return false;
+    const end=index.at(-1),sameTurn=last.turnId===end.turnId;
+    if(page.deleted?.includes(last.key))return false;
+    // 스트리밍 중 같은 키의 본문이 바뀐다. 실제로 수락한 이전 버전의 재전달만 막는다.
+    const replayed=this.previousTails?.includes(this.tailIdentity(page));
+    if(end.key===last.key){
+      const current=this.value?.meta||this.value?.session;
+      const oldQuestion=meta?.requests?.some(q=>q.id&&!current?.requests?.some(active=>active.id===q.id));
+      return !!replayed&&(end.version!==last.version||last.turnStatus==='completed'&&end.turnStatus==='inProgress'||
+        page.sourceVersion!==this.version&&!!oldQuestion);
+    }
+    const keys=new Set(index.map(row=>row.key));
+    if(keys.has(last.key))return false;
+    // 같은 턴의 보충 조각에는 앞서 빠졌던 질문, 안내, 재식별된 입력이 들어올 수 있다.
+    const earlier=accepted.some(row=>row.key===end.key&&row.version===end.version);
+    if(sameTurn&&!page.before&&!replayed&&!earlier)return false;
+    const instant=row=>{
+      const value=sameTurn?row.timestamp:row.turnStartedAt??row.timestamp;
+      return Number.isFinite(value)?value:typeof chatMessageDate==='function'?chatMessageDate(value)?.getTime():undefined;
+    };
+    const held=instant(last),incoming=instant(end);
+    if(incoming>0&&held>0&&incoming!==held)return incoming<held;
+    // 시간이 없어도 마지막 행이 직전 페이지의 중간에서 끝나면 순서를 알 수 있다.
+    if(replayed||earlier)return true;
+    return !!this.reconnecting&&!!page.before&&!(incoming>held)&&!accepted.some(row=>keys.has(row.key));
+  }
+  tailIdentity(page){
+    const tail=page.index?.at(-1);
+    return tail&&JSON.stringify([page.draftAccountIdentity||(page.meta||page.session)?.draftAccountIdentity,
+      page.sourceVersion||page.version,tail.key,tail.version]);
+  }
+  supplementHistory(page){
+    // 과거 응답에서도 공통 행 뒤의 빠진 작업과 답변은 보충한다. 현재 본문, 요청,
+    // 전송 확인, 커서와 최신 버전은 변경하지 않는다.
+    if(this.deferred||!page.rows?.length)return;
+    const present=new Map(this.rows.map(row=>[row.key,row]));
+    const anchored=new Set(),added=new Set();
+    const guideId=row=>JSON.stringify([row.turnId,row.requestId]);
+    const guides=new Set(this.rows.filter(row=>row.requestId).map(guideId));
+    const rows=page.rows.filter(row=>{
+      const current=present.get(row.key);
+      if(current&&current.turnId===row.turnId){
+        anchored.add(row.turnId);
+        return true;
+      }
+      if(!row.turnId||!anchored.has(row.turnId)||current||row.interaction)return false;
+      if(row.role==='user'&&row.kind==='steeringUserMessage'&&row.status==='accepted'){
+        if(!row.key||added.has(row.key))return false;
+        if(row.requestId){
+          if(guides.has(guideId(row)))return false;
+          guides.add(guideId(row));
+        }
+      }else if(row.role!=='assistant'&&row.kind!=='processPage')return false;
+      added.add(row.key);
+      return true;
+    });
+    if(!added.size)return;
+    const turns=page.turns?.map(turn=>({...turn,processes:turn.processes?.filter(row=>added.has(row.key))}));
+    this.accept({rows,turns,files:page.files},{history:true,range:true,observed:present});
+  }
   applyRecent(page,submissionRevision,edit){
     const latestTurn=(page.meta||page.session)?.latestUserTurnId;
     if(!edit&&this.retiredEditRows?.size&&(page.index||page.rows||[]).some(row=>row.turnId===latestTurn&&row.originalQuestion&&
@@ -377,6 +464,30 @@ class ChatTimelineSync {
     // 첫 온라인 응답이 기록 준비 중이어도 이후 감시 응답이 같은 미리보기를 막아야 한다.
     if(index.length||!(page.meta||page.session)?.loadingHistory)this.receivedRecent=true;
     const disjoint=!edit&&recent.length&&index.length&&page.before&&!recent.some(contains);
+    // 창마다 상대 위치가 달라진다. 최신 턴이 사라진 예전 창은 일부 행이 겹쳐도
+    // 감시 버전과 전송 확인을 갱신하지 않는다. 명시적인 삭제와 편집은 허용한다.
+    if(!edit&&this.staleRecent(page)){
+      if(this.retiredTails?.includes(this.tailIdentity(page)))return false;
+      this.liveInput=null;
+      this.supplementHistory(page);
+      // 다른 클라이언트가 실제로 되돌렸는지는 정확한 범위의 삭제 확인으로 판정한다.
+      const last=(this.deferred?.index||recent).at(-1).key;
+      const probe=JSON.stringify([last,page.sourceVersion,index.at(-1)?.key]);
+      if(!(page.meta||page.session)?.loadingHistory&&!keys.has(last)&&!this.reconnecting&&probe!==this.checkedTail&&!this.ranges.has(last)){
+        this.keepRange({start:last,end:last,probe});
+      }
+      return false;
+    }
+    if(!edit&&this.removedTail&&!keys.has(this.removedTail.key)){
+      // 삭제가 확인된 원본의 재전달만 막는다. 새 버전에서 같은 키를 쓰는 것은 허용한다.
+      const retired=this.previousTails?.at(-1);
+      if(retired)this.retiredTails=[...(this.retiredTails||[]).slice(-7),retired];
+      const deleted=this.removedTail.deleted.filter(key=>!keys.has(key));
+      page={...page,deleted:[...(page.deleted||[]),...deleted]};
+    }
+    if(edit||this.removedTail)this.previousTails=[];
+    this.removedTail=null;this.checkedTail=null;
+    this.host.checkScrollIntent?.();
     if(disjoint&&!this.host.following&&!this.host.cached){
       // Keep the reading position and its paging cursor; the latest page is
       // available separately, and its control state can be applied right away.
@@ -394,6 +505,8 @@ class ChatTimelineSync {
       this.liveInput=page.liveInput;
     }
     // 화면에 적용하거나 보류한 페이지의 버전만 감시에 넘긴다.
+    const tail=this.tailIdentity(page);
+    if(tail&&this.previousTails?.at(-1)!==tail)this.previousTails=[...(this.previousTails||[]).slice(-7),tail];
     this.version=page.sourceVersion||this.version;
     this.host.confirmSubmissionSnapshot?.(page.meta||page.session,submissionRevision);
     return true;
@@ -516,6 +629,7 @@ class ChatTimelineSync {
     this.cancelProcesses();
     this.rows=[];this.turns.clear();this.processes.clear();this.files.clear();this.ranges.clear();
     this.recent=[];this.recentRange=null;this.before=null;this.hasMore=false;this.liveInput=null;
+    this.removedTail=null;this.checkedTail=null;
   }
   keepRange(range){if(range?.start&&range?.end)this.ranges.set(range.start,range);}
   observeRecent(page){
@@ -603,6 +717,13 @@ class ChatTimelineSync {
       if(signal.aborted||!this.active())return;
       if(!page){read.retry=true;return;}
       const current=this.ranges.get(key);
+      if(range.probe){
+        // 최신 행의 삭제 여부만 확인한다. 정상 응답을 상시 조회 범위로 남기지 않는다.
+        if(current!==range)continue;
+        this.ranges.delete(key);
+        if(key!==(this.deferred?.index||this.recent)?.at(-1)?.key||observed.has(key))continue;
+        if(!page.deleted?.includes(key)){this.checkedTail=range.probe;continue;}
+      }
       if(current!==range){
         // 초기화 응답은 요청한 범위에만 유효하다. 같은 시작점의 새 범위는 다시 확인한다.
         read.refreshAgain||=!!current;
@@ -632,6 +753,13 @@ class ChatTimelineSync {
     }
     if(!cached&&!history){this.observeRecent(page);this.acceptMetadata(page);}
     const deleted=new Set(page.deleted||[]);
+    const tail=(this.deferred?.index||this.recent)?.at(-1)?.key;
+    if(history&&range&&tail&&deleted.has(tail)&&!observed?.has(tail)){
+      this.removedTail={key:tail,deleted:[...deleted].filter(key=>!observed?.has(key))};
+      this.liveInput=null;
+      this.needsRefresh=true;
+      this.cancelWatch();this.wake?.();
+    }
     const latest=new Set(history?this.recent?.map(row=>row.key):[]);
     const keepCurrent=key=>latest.has(key)||observed?.has(key);
     let current=latest.size||observed?.size?new Map(this.rows.filter(row=>keepCurrent(row.key)).map(row=>[row.key,row])):null;
@@ -717,10 +845,17 @@ class ChatTimelineSync {
         if(!history||!group.cursor||!keepCurrent(descriptor.key)){
           if(group.cursor&&group.cursor!==descriptor.processCursor){
             this.cancelProcess(group);group.previous=null;group.next=null;group.loadedVersion=null;
+            group.heldWindow=null;
             group.latestPrefixes=null;group.edgePrefix=null;
             group.recoveredAt=null;group.error=null;group.recovering=false;group.denied=false;
             group.rows=group.rows.filter(row=>!group.provisional?.has(row.key));
-            group.provisional=null;
+            group.provisional=null;group.archiveRead=false;
+          }else if(group.archiveRead&&!group.denied&&!cached&&!this.target.offline&&!window.OfflineChatReader?.enabled){
+            // 서버가 묶음을 확인한 뒤에만 보관함의 경계를 버린다. 첫 접속이 실패하면
+            // 이미 받은 행과 이어 읽기 버튼은 그대로 쓸 수 있어야 한다.
+            this.cancelProcess(group);
+            group.archiveRead=false;group.error=null;group.loadedVersion=null;group.previous=null;group.next=null;
+            group.edgePrefix=null;group.latestPrefixes=null;
           }
           group.cursor=descriptor.processCursor;
           group.version=descriptor.version;
@@ -784,9 +919,13 @@ class ChatTimelineSync {
       const marker={...row,role:'activity',kind:'syncProcessPage',id:undefined,processKey:row.key};
       const filling=this.processLoading(group),slow=!!(group.backfill?.slow||group.loading?.slow);
       append({...marker,key:'process-earlier:'+row.key,pageDirection:'earlier',pageVisible:!!group.previous&&!filling&&!group.error});
-      for(const step of group.rows)append(step);
+      // 보충 조회가 지연되거나 실패해도 도착한 최신 작업을 숨기지 않는다.
+      const held=group.heldWindow;
+      const visible=held?mergeChatSyncRows(held.shown||held.rows,group.rows,{process:true,older:!!held.forward}):group.rows;
+      for(const step of visible)append(step);
+      const pageOffline=!!(group.error&&!group.denied&&(group.archiveRead||group.transientError)&&this.waitingForConnection());
       append({...marker,key:'process-later:'+row.key,pageDirection:'later',pageVisible:!!group.next||!!group.error||!!filling,
-        pageError:!!group.error,pageLoading:!!filling,pageSlow:!!filling&&slow});
+        pageOffline,pageError:!!group.error&&!pageOffline,pageLoading:!!filling,pageSlow:!!filling&&slow});
     }
     return rows;
   }
@@ -852,7 +991,17 @@ class ChatTimelineSync {
       const old=group.backfill;
       group.backfill=null;group.filling=null;old.controller.abort();
     }
-    if(prior&&prefixes)group.rows=[];
+    if(prior&&prefixes){
+      if(first&&group.rows.length){
+        const rows=group.provisional?group.rows.filter(row=>!group.provisional.has(row.key)):group.rows;
+        const held=group.heldWindow;
+        if(!group.previous&&!group.next)group.heldWindow={rows,prefixes:prior};
+        // 보충 중 또 창이 이동하면 확정된 행은 계속 표시하되, 검증된 앞부분과 구분한다.
+        else if(held)held.shown=mergeChatSyncRows(held.shown||held.rows,rows,{process:true,older:!!held.forward});
+        else group.heldWindow={rows};
+      }
+      group.rows=[];
+    }
     return false;
   }
   async readProcess(key,direction,source='manual',retry=null){
@@ -872,6 +1021,8 @@ class ChatTimelineSync {
     const seen=retry?.seen??group.filling?.seen;
     const controller=new AbortController();
     const loading=group[slot]={direction,version,controller};
+    const archiveRead=this.target.offline||window.OfflineChatReader?.enabled;
+    if(archiveRead)group.archiveRead=true;
     previous?.controller.abort();
     const status=this.turns.get(group.turnId)?.status;
     const query={key:group.cursor,...(direction==='earlier'?{before:group.previous,limit:100}:direction==='later'?{after:group.next,limit:100}:
@@ -929,14 +1080,23 @@ class ChatTimelineSync {
       // 완료된 첫 페이지와 실행 중이던 마지막 페이지에는 공통 키가 없을 수 있다.
       // 첫 페이지를 확인한 뒤에만 이전 꼬리를 내려놓고 next로 이어간다.
       if(currentVersion&&direction==='recent'&&status==='completed'&&!page.previous&&!this.target.offline){
+        if(page.next&&group.runningWindow&&group.rows.length&&!group.previous&&!group.next)
+          group.heldWindow={rows:group.rows,forward:true};
         group.rows=[];
         group.runningWindow=false;
       }
-      const deleted=new Set(currentVersion?page.deleted||[]:[]);
+      const deleted=new Set(currentVersion&&!archiveRead?page.deleted||[]:[]);
+      if(deleted.size&&group.heldWindow){
+        group.heldWindow.rows=group.heldWindow.rows.filter(row=>!deleted.has(row.key));
+        if(group.heldWindow.shown)group.heldWindow.shown=group.heldWindow.shown.filter(row=>!deleted.has(row.key));
+      }
       let incoming=page.rows||[];
       if(!currentVersion&&!backfill||this.target.offline){
         const retained=new Map(group.rows.map(row=>[row.key,row]));
-        if(!currentVersion){
+        if(archiveRead){
+          group.provisional??=new Set();
+          for(const row of incoming)if(!retained.has(row.key))group.provisional.add(row.key);
+        }else if(!currentVersion){
           // 확정된 기록은 그대로 두고 임시 기록은 최신 한 페이지 분량만 보관한다.
           const keys=new Set(incoming.map(row=>row.key));
           group.provisional??=new Set();
@@ -948,7 +1108,7 @@ class ChatTimelineSync {
           return previous&&(!currentVersion||previous.version!==row.version)?previous:row;
         });
       }
-      if(currentVersion&&direction==='recent'&&group.provisional){
+      if(currentVersion&&!archiveRead&&direction==='recent'&&group.provisional){
         // 확정된 페이지를 기준으로 임시 항목을 교체한다. 이전 페이지의
         // 확정 항목은 기존 페이지 커서로 계속 읽을 수 있다.
         for(const key of group.provisional)deleted.add(key);
@@ -961,6 +1121,21 @@ class ChatTimelineSync {
           group.edgePrefix=page.previous&&page.processPrefixes?.[page.previous];
         }
         if(direction==='recent'||direction==='later')group.next=page.next;
+        // 최신 창이 통째로 이동해도 같은 경계 이전의 키와 버전이 일치하면
+        // 이미 받은 앞부분을 다시 읽지 않는다. 편집된 경우에는 끝까지 검증한다.
+        const held=group.heldWindow;
+        if(held?.prefixes&&backfill&&group.previous){
+          const boundary=incoming.find(row=>held.prefixes[row.key]&&held.prefixes[row.key]===page.processPrefixes?.[row.key]);
+          if(boundary){
+            const start=held.rows.findIndex(row=>row.key===boundary.key);
+            const end=group.rows.findIndex(row=>row.key===boundary.key);
+            if(start>=0&&end>=0){
+              group.rows=held.rows.slice(0,start).concat(group.rows.slice(end));
+              group.previous=null;group.edgePrefix=null;
+            }
+          }
+        }
+        if(!group.previous&&!group.next)group.heldWindow=null;
         for(const file of page.files||[])if(currentVersion||!this.files.has(file.id))this.files.set(file.id,file);
       }
       if(direction==='recent')group.loadedVersion=version;
@@ -974,6 +1149,7 @@ class ChatTimelineSync {
         group.failedVersion=version;
         // 최신 페이지와 이전 페이지가 병행돼도 권한 거부는 다른 요청의 복구로 지우지 않는다.
         if(denied){
+          group.heldWindow=null;
           group.denied=true;group.recovering=false;
           this.cancelProcess(group);
         }else if(error.code==='sync_cursor_changed'){
@@ -1101,6 +1277,7 @@ class ChatTimelineSync {
       group.closedByUser=!open&&chatTurnStopped(status);
       if(!open&&status==='completed'&&(group.runningWindow||group.loading||group.backfill)){
         group.rows=[];group.previous=null;group.next=null;group.runningWindow=false;group.loadedVersion=null;
+        group.heldWindow=null;
         group.provisional=null;
         group.edgePrefix=null;group.latestPrefixes=null;
         reset=true;

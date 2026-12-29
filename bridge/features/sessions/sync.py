@@ -12,6 +12,10 @@ _RUNNING = {'inProgress', 'active'}
 CONTEXT_FIELDS = ('contextUsage', 'contextUsageStatus', 'lastPromptContextUsage')
 
 
+class HistoryReadBusy(Exception):
+    """다른 읽기가 진행 중이다. 커서를 초기화하지 않고 같은 위치를 재시도한다."""
+
+
 class SyncCursorChanged(ValueError):
     """A validated read cursor no longer belongs to the current projection."""
 
@@ -266,8 +270,8 @@ def reference_rows(timeline, result):
 def _process_prefixes(group, index, before):
     """경계 앞의 항목과 버전이 같은지 최신 창과 이전 페이지에서 대조한다."""
     # 최신 창이 한 줄씩 이동해도 겹치는 경계에서 비교할 수 있다.
-    # 이전 페이지에는 요청한 경계와 다음에 읽을 경계만 필요하다.
-    keys = {row['key'] for row in (index[:1] if before else index)}
+    # 재연결 시 창이 한 페이지 이상 이동해도 이전 창과 겹치는 경계를 찾는다.
+    keys = {row['key'] for row in index}
     if before:
         keys.add(before)
     prefixes = {}

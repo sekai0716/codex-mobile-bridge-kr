@@ -139,7 +139,7 @@
     const stayed=()=>original?.view===view&&view.before===original.offlineBefore;
     const hold={};
     const ownsView=()=>sync.reconnecting===hold&&retained()&&stillSelected(route());
-    let merged=false;
+    let merged=false,restoredBoundary=false;
     try{
       if(sameView()){
         // The handoff owns the first gateway page until its cursor is ready.
@@ -155,8 +155,11 @@
       // The archive and gateway issue different history cursors. Preserve the
       // original gateway boundary if the reader stayed in the same window.
       const keep=stayed();
-      view.before=keep?original.before:fresh.before;
-      view.hasMore=keep?original.hasMore:fresh.hasMore;
+      restoredBoundary=keep;
+      if(wasOffline){
+        view.before=keep?original.before:fresh.before;
+        view.hasMore=keep?original.hasMore:fresh.hasMore;
+      }
       const applied=await view.mergeSyncRecent(fresh,submissionRevision,signal);
       if(!ownsView()||signal.aborted||applied!==true)return false;
       merged=true;
@@ -172,7 +175,7 @@
           sync.retryVisibleReads();
         }else{
           if(wasOffline){
-            const keep=stayed();
+            const keep=stayed()||restoredBoundary&&view.before===original.before;
             sync.before=view.before=keep?original.before:null;
             sync.hasMore=view.hasMore=keep?original.hasMore:false;
           }

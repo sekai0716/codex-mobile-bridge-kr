@@ -623,8 +623,29 @@ test('a partial completion never pushes earlier questions or activity past the n
  sync.dispose();
 });
 
+test('a late accepted guide fills its turn once without reactivating old requests',()=>{
+ const {ChatTimelineSync}=syncProjection();
+ const sync=new ChatTimelineSync({target:{},host:{abort:new AbortController(),active:()=>true,following:true,renderSync(){}}});
+ const input={turnId:'a',key:'input',role:'user',turnStartedAt:500};
+ const next={...input,turnId:'b',key:'next',turnStartedAt:3000};
+ const question={...input,key:'ask',role:'assistant',kind:'agentMessage',timestamp:1000};
+ const answer={...question,key:'final',timestamp:2000,turnStatus:'completed'};
+ const guide={...input,key:'guide',kind:'steeringUserMessage',requestId:'g1',status:'accepted',timestamp:800};
+ const native={...guide,key:'native',requestId:undefined,timestamp:900};
+ sync.mergeRecent(liveRecent('complete',[input,answer,next]));
+ for(const key of ['guide','rekeyed']){
+  const late=liveRecent('partial',[input,{...guide,key},{...guide,key:'dup'},
+   {...guide,key:'pending',requestId:'g2',status:'pending'},native,{...native,key:'reply',interaction:'response'},question]);
+  sync.mergeRecent({...late,meta:{requests:[{id:'closed'}]}});
+  assert.equal(sync.version,'complete');
+  assert.equal(sync.value.meta.requests?.length||0,0);
+  assert.deepEqual(Array.from(sync.rows,row=>row.key),['input','guide','native','ask','final','next']);
+ }
+ sync.dispose();
+});
+
 test('a late partial question stays before the final even across a cursor reset',()=>{
- for(const [early,late] of [[1000,2000],['1970-01-01T00:00:01Z',2000],[1000,'1970-01-01T01:00:02+01:00']]){
+ for(const [early,late,clock] of [[1000,2000],['1970-01-01T00:00:01Z',2000],[1000,'1970-01-01T01:00:02+01:00'],[1000,2000,true]]){
   const {ChatTimelineSync}=syncProjection();
   const sync=new ChatTimelineSync({target:{},host:{abort:new AbortController(),active:()=>true,following:true,renderSync(){}}});
   const input={turnId:'a',key:'input',role:'user'},next={turnId:'b',key:'next',role:'user'};
@@ -632,8 +653,13 @@ test('a late partial question stays before the final even across a cursor reset'
   const answer={...question,key:'final',timestamp:late,turnStatus:'completed'};
   const work={turnId:'a',key:'activity',role:'activity',kind:'processPage'};
   const complete=[input,answer,next],partial=[input,work,question];
+  if(clock){
+   for(const row of [input,answer,work,question])row.turnStartedAt=500;
+   next.turnStartedAt=next.timestamp=3000;
+  }
   sync.mergeRecent(liveRecent('complete',complete));
   sync.mergeRecent(liveRecent('partial',partial));
+  if(clock)assert.equal(sync.version,'complete');
   assert.deepEqual(Array.from(sync.rows,r=>r.key),['input','activity','ask','final','next']);
   sync.mergeRecent(liveRecent('complete-again',complete));
   sync.accept({rows:[],reset:true,deleted:['ask']},{history:true,range:true});
@@ -1373,6 +1399,82 @@ test('completion switches a live process tail to forward pages without rotating 
   assert.ok(frames.length>1&&frames.every(rows=>rows.length&&rows.every((n,i)=>!i||n>rows[i-1])));
   assert.equal(f.pager().pageLoading,false);
  });
+});
+
+test('a changed process prefix never collapses the displayed work while replacement pages recover',async t=>{
+ t.mock.timers.enable({apis:['setTimeout']});
+ for(const [delta,edit] of [[1,'edit'],[30,'']]){
+  const f=scrollingProcess();t.after(()=>f.sync.dispose());
+  const step=async()=>{f.pending.shift().resolve();await new Promise(setImmediate);};
+  await f.publish();
+  while(f.pending.length)await step();
+  const loaded=f.reads.length;
+  const frames=[],render=f.sync.host.renderSync;
+  f.sync.host.renderSync=page=>{
+   render(page);
+   frames.push(Array.from(page.rows,r=>r.key).filter(k=>/^k\d+$/.test(k)));
+  };
+  await f.publish(delta,edit);
+  assert.equal(f.pending.length,1);
+  f.pending.shift().reject(Object.assign(Error('timeout'),{code:'sync_read_timeout'}));
+  await new Promise(setImmediate);
+  t.mock.timers.tick(801);await new Promise(setImmediate);
+  while(f.pending.length)await step();
+  assert.ok(frames.length>1);
+  assert.ok(frames.every(rows=>rows.length>=240&&new Set(rows).size===rows.length),frames.map(r=>r.length).join(','));
+  assert.deepEqual(frames.at(-1),Array.from({length:240+delta},(_,i)=>'k'+i));
+  const requests=f.reads.length;
+  assert.equal(requests-loaded,edit?5:3,'an unchanged prefix only needs the missing gap, including one timeout retry');
+  for(let i=0;i<5;i++)f.sync.refreshRunning();
+  assert.equal(f.reads.length,requests);
+  assert.equal(f.pager().pageVisible,false);
+ }
+});
+
+test('successive disjoint windows preserve every confirmed command until the missing pages arrive',async t=>{
+ const f=scrollingProcess();t.after(()=>f.sync.dispose());
+ await f.publish();
+ const flush=async()=>{while(f.pending.length){f.pending.shift().resolve();await new Promise(setImmediate);}};
+ await flush();
+ const keys=()=>Array.from(f.sync.project(),r=>r.key).filter(k=>/^k\d+$/.test(k));
+ await f.publish(30);
+ const kept=keys();assert.ok(kept.includes('k259'));
+ await f.publish(30);
+ assert.deepEqual(keys().slice(0,kept.length),kept);
+ assert.equal(keys().at(-1),'k299');
+ await flush();
+ assert.deepEqual(keys(),Array.from({length:300},(_,i)=>'k'+i));
+});
+
+test('a failed gap read cannot hide a later live command or paint one twice',async t=>{
+ const f=scrollingProcess();t.after(()=>f.sync.dispose());
+ await f.publish();
+ while(f.pending.length){f.pending.shift().resolve();await new Promise(setImmediate);}
+ await f.publish(30);
+ f.pending.shift().reject(Object.assign(Error('failed'),{status:500}));await new Promise(setImmediate);
+ await f.publish(1);await f.publish(1);
+ const keys=Array.from(f.sync.project(),r=>r.key).filter(k=>/^k\d+$/.test(k));
+ assert.equal(keys[0],'k0');
+ assert.equal(keys.at(-1),'k271');
+ assert.equal(new Set(keys).size,keys.length);
+});
+
+test('a provisional latest response never collapses the previous window on a second update',async t=>{
+ const f=scrollingProcess();t.after(()=>f.sync.dispose());
+ await f.publish();
+ while(f.pending.length){f.pending.shift().resolve();await new Promise(setImmediate);}
+ let resolve;
+ const original=f.sync.read,frames=[],render=f.sync.host.renderSync;
+ f.sync.host.renderSync=page=>{render(page);frames.push(Array.from(page.rows,r=>r.key).filter(k=>/^k\d+$/.test(k)));};
+ f.sync.read=async(...args)=>{
+  f.sync.read=original;
+  const page=await original(...args);
+  await new Promise(done=>{resolve=done;});return page;
+ };
+ await f.publish(1);await f.publish(30);resolve();await new Promise(setImmediate);
+ while(f.pending.length){f.pending.shift().resolve();await new Promise(setImmediate);}
+ assert.ok(frames.every(keys=>keys.length>=240&&keys.length===new Set(keys).size),frames.map(keys=>keys.length).join(','));
+ assert.equal(frames.at(-1).length,271);
 });
 
 test('slow backfill advances during repeated live updates, including a sliding latest window',async t=>{

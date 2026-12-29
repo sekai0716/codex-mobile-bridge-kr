@@ -141,6 +141,28 @@ test('a completed read detaches navigation and caller cancellation',async()=>{
  assert.equal(f.state.signal.aborted,false);
 });
 
+for(const mode of ['recent','process','body','range'])test('busy '+mode+' history does not take the composer offline',async()=>{
+ const f=fixture();
+ let fallbacks=0;
+ f.window.BridgeHotOffline={fallback:async()=>{fallbacks++;return {rows:[]};}};
+ const pending=f.api('/api/sessions/fixture/sync?mode='+mode);
+ f.headers({status:503,ok:false,headers:{get:()=> 'application/json; charset=utf-8'},
+   json:async()=>({code:'sync_history_busy',error:'busy'})});
+ await assert.rejects(pending,{status:503,code:'sync_history_busy'});
+ assert.equal(fallbacks,0);assert.equal(f.state.calls,1);assert.equal(f.state.invalidations,0);
+});
+
+for(const kind of ['gateway','invalid-json','html'])test('a real 503 still opens offline history for '+kind,async()=>{
+ const f=fixture();
+ let fallbacks=0,reads=0;
+ f.window.BridgeHotOffline={fallback:async()=>{fallbacks++;return {rows:['saved']};}};
+ const pending=f.api('/api/sessions/fixture/sync?mode=recent');
+ f.headers({status:503,ok:false,headers:{get:()=>kind==='html'?'text/html':'application/json'},
+   json:async()=>{reads++;if(kind==='invalid-json')throw new SyntaxError('truncated');return {code:'gateway_unavailable'};}});
+ assert.deepEqual(await pending,{rows:['saved']});
+ assert.equal(fallbacks,1);assert.equal(f.state.calls,1);assert.equal(reads,kind==='html'?0:1);
+});
+
 for(const failure of ['gateway','transport'])test(failure+' keeps a pending offline fallback cancellable',async()=>{
  const f=fixture(),upstream=new AbortController();
  let started,finish;

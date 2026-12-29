@@ -66,7 +66,7 @@ def _prepared_static(data, content_type, use_gzip):
 
 from bridge.features.sessions.cli_release import CliConnections
 from bridge.app.lifecycle import private_json
-from bridge.features.sessions.sync import parse_query as sync_query, wait_for_watch, SyncCursorChanged
+from bridge.features.sessions.sync import parse_query as sync_query, wait_for_watch, SyncCursorChanged, HistoryReadBusy
 from bridge.features.sessions.offline_delivery import DeliveryBlocked, request as delivery_request
 from bridge.features.sessions.history_transfer import HistoryTransfer, HistorySources, CHUNK_BYTES as HISTORY_CHUNK_BYTES
 
@@ -1796,6 +1796,9 @@ class Handler(BaseHTTPRequestHandler):
         except (CatalogIdentityChanged, SideChatReceiptUnknown) as exc:
             self.close_connection = True
             self.output(409, {"error": str(exc), "code": exc.code})
+        except HistoryReadBusy:
+            self.close_connection = True
+            self.output(503, {'error': '读取失败，点击重试', 'code': 'sync_history_busy'})
         except SyncCursorChanged as exc:
             self.close_connection = True
             self.output(409, {"error": str(exc), "code": exc.code})

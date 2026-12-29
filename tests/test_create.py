@@ -24,8 +24,10 @@ class CreationTests(unittest.TestCase):
             self.assertEqual(host, 'local', 'Local creation must not access SSH')
             return original(host)
         with patch.object(self.bridge, 'for_host', side_effect=selected), \
-             patch('bridge.app.service.create_empty', return_value=self.tid):
+             patch('bridge.app.service.create_empty', return_value=self.tid), \
+             patch('bridge.app.service.open_in_desktop') as opened:
             self.bridge.create_chat('local|p', 'Local', str(uuid.uuid4()))
+        opened.assert_called_once_with(self.tid, 'local')
 
     def test_new_directory_can_create_cli_without_existing_cli_history(self):
         self.bridge.store.list = lambda **kwargs: []

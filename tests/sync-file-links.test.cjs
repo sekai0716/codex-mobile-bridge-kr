@@ -16,6 +16,117 @@ async function fixture(){
  return {context,window:context.window,cache,scope,row,files,page,read:context.window.BridgeChatSync.read};
 }
 
+for(const scenario of ['long','short','same turn','overlap','handoff','replayed'])test('rejected reconnect snapshots stay out of durable and memory previews: '+scenario,async t=>{
+ const short=scenario==='short';
+ const f=await fixture(),scope=f.cache.scope('codex','local','chat1');
+ const Timeline=vm.runInContext(fs.readFileSync('web/features/chat/timeline-sync.js','utf8')+'\nChatTimelineSync',f.context);
+ f.context.chatTurnStopped=()=>false;f.context.chatFinalAnswer=()=>false;
+ const snapshot=n=>{
+  const overlap=scenario==='overlap'||scenario==='same turn';
+  const start=short?115:overlap&&n===60?99:n;
+  const rows=Array.from({length:short?(n===100?5:4):20},(_,i)=>({...f.row,key:'r'+(start+i),
+    ...(scenario==='overlap'?{turnId:'single'}:scenario==='same turn'?{turnId:'single',turnStartedAt:1700000000000,timestamp:1700000000000+start+i}:
+       {turnId:'turn'+(start+i),turnStartedAt:scenario==='replayed'?undefined:1700000000000+start+i})}));
+  return {rows,index:rows,before:short?null:rows[0].key,hasMore:!short,version:'v'+n,sourceVersion:'s'+n,meta:{status:'active'}};
+ };
+ let latest=snapshot(100);
+ const sync=new Timeline({host:{abort:new AbortController(),active:()=>true,following:true,renderSync(){}},
+  target:{scope,url:'/fixture',request:async()=>latest}});
+ t.after(()=>sync.dispose());
+ const update=async()=>{await sync.mergeRecent(await sync.read('recent',{},'live'));await new Promise(setImmediate);};
+ if(scenario==='replayed'){latest=snapshot(60);await update();latest=snapshot(100);}
+ await update();latest=snapshot(60);
+ if(scenario==='handoff'||scenario==='replayed'){
+  sync.reconnecting={};sync.target.offline=true;
+  const first=await sync.read('recent',{},'manual');
+  sync.target.offline=false;await sync.mergeRecent(first);sync.reconnecting=null;
+ }
+ if(scenario!=='handoff')await update();
+ assert.equal(sync.recent.at(-1).key,'r119');
+ assert.equal((await f.cache.localPreview(scope)).rows.at(-1).key,'r119');
+ assert.equal([...f.cache.memory(scope).pages.values()][0].index.at(-1).key,'r119');
+ latest=snapshot(101);await update();
+ assert.equal(sync.recent.at(-1).key,short?'r119':'r120');
+});
+
+test('same-key stream replay cannot replace a finished answer, while a new edit remains valid',async t=>{
+ const f=await fixture(),scope=f.cache.scope('codex','local','stream');
+ const Timeline=vm.runInContext(fs.readFileSync('web/features/chat/timeline-sync.js','utf8')+'\nChatTimelineSync',f.context);
+ f.context.chatTurnStopped=()=>false;f.context.chatFinalAnswer=()=>false;
+ let latest;
+ const sync=new Timeline({host:{abort:new AbortController(),active:()=>true,following:true,renderSync(){}},
+  target:{scope,url:'/fixture',request:async()=>latest}});
+ t.after(()=>sync.dispose());
+ const update=async(sourceVersion,version,text,status,requests=[])=>{
+  const row={...f.row,version,text,turnStatus:status==='active'?'inProgress':'completed'};
+  latest={version,sourceVersion,index:[row],rows:[row],meta:{status,requests}};
+  const applied=await sync.mergeRecent(await sync.read('recent',{},'live'));
+  await new Promise(setImmediate);
+  return applied;
+ };
+ await update('s1','v1','answer','active');
+ await update('s2','v2','answer complete','idle');
+ sync.reconnecting={};
+ assert.equal(await update('s1','v1','answer','active'),false);
+ sync.reconnecting=null;
+ assert.equal(sync.version,'s2');assert.equal(sync.value.meta.status,'idle');
+ assert.equal(sync.rows.at(-1).text,'answer complete');
+ assert.equal((await f.cache.localPreview(scope)).rows.at(-1).text,'answer complete');
+ assert.equal([...f.cache.memory(scope).pages.values()][0].index.at(-1).version,'v2');
+ assert.equal(await update('s3','v1','answer','idle'),true);
+ assert.equal(sync.rows.at(-1).text,'answer');
+ assert.equal(await update('s1','v1','answer','active'),false);
+ assert.equal(sync.value.meta.status,'idle');
+ assert.equal((await f.cache.localPreview(scope)).rows.at(-1).turnStatus,'completed');
+ assert.equal(await update('s4','v1','answer','active'),true);
+ assert.equal(sync.value.meta.status,'active');
+ const question=[{id:'q'}];
+ assert.equal(await update('s5','v1','answer','active',question),true);
+ assert.equal(await update('s6','v1','answer','active'),true);
+ assert.equal(await update('s5','v1','answer','active',question),false);
+ assert.equal(sync.value.meta.requests.length,0);
+ assert.equal(await update('s7','v1','answer','active',[{id:'another'}]),true);
+ assert.equal(sync.value.meta.requests.length,1);
+});
+
+for(const busy of [false,true])for(const remain of [0,12])
+test('a confirmed external rollback retires all missing tail rows, busy='+busy+' remaining='+remain,async t=>{
+ const f=await fixture(),scope=f.cache.scope('codex','local','rollback');
+ const Timeline=vm.runInContext(fs.readFileSync('web/features/chat/timeline-sync.js','utf8')+'\nChatTimelineSync',f.context);
+ f.context.chatTurnStopped=()=>false;f.context.chatFinalAnswer=()=>false;
+ const rows=Array.from({length:20},(_,i)=>({...f.row,key:'r'+i,turnId:'t'+i,turnStartedAt:1000+i,order:i}));
+ let count=20,checked=[],generation='';
+ const request=async url=>{
+  const q=new URL(url,'http://fixture').searchParams;
+  if(q.get('mode')==='range'){
+   checked=q.getAll('known').map(pair=>pair.split(':')[0]);
+   return {rows:[],index:[],deleted:rows.slice(count).filter(r=>checked.includes(r.key)||r.key===q.get('end')).map(r=>r.key),reset:true};
+  }
+  const recent=rows.slice(0,count);
+  return {rows:recent,index:recent,before:null,hasMore:false,sourceVersion:'s'+count+generation,meta:{status:'idle'}};
+ };
+ const sync=new Timeline({host:{abort:new AbortController(),active:()=>true,following:true,renderSync(){}},
+  target:{scope,url:'/fixture',request}});
+ t.after(()=>sync.dispose());
+ const update=async()=>sync.mergeRecent(await sync.read('recent',{},'live'));
+ await update();
+ if(busy)for(let i=0;i<100;i++)f.cache.memory(scope).rows.set('p'+i,{key:'p'+i,version:'v'});
+ count=remain;
+ assert.equal(await update(),false);
+ assert.equal(sync.rows.length,20);
+ await sync.reconcile({controller:new AbortController(),observed:new Map()});
+ assert.equal(await update(),true);
+ assert.deepEqual(Array.from(sync.rows,r=>r.key),rows.slice(0,count).map(r=>r.key));
+ assert.equal(new Set(checked).size,checked.length);
+ assert.ok(checked.length<=100);
+ count=20;
+ assert.equal(await update(),false);
+ assert.equal(sync.rows.length,remain);
+ generation='-new';
+ assert.equal(await update(),true);
+ assert.equal(sync.rows.length,20);
+});
+
 test('Codex history cache preserves saved titles that match the unnamed-chat translation key',async()=>{
  const f=await fixture(),scope=f.cache.scope('codex','local','history');
  for(const [title,titleIsDefault] of [['未命名聊天',true],['未命名聊天',false],['이름없는 채팅',false]]){

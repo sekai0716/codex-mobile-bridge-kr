@@ -15,6 +15,18 @@ async function runPersistentDraftTests(){
     bindCodexDraft({draftAccountIdentity:'account-a'});
     $('message').value='draft A';$('message').setSelectionRange(3,3);$('message').dispatchEvent(new Event('input',{bubbles:true}));
     check(composerDrafts.load(scope(a)).text==='draft A','DOM input saves draft A immediately');
+    for(let i=0;i<3;i++){
+      bindCodexDraft({loadingHistory:true});
+      check($('message').value==='draft A'&&$('message').selectionStart===3,'Temporary identity gaps keep selection and input');
+      bindCodexDraft({draftAccountIdentity:'account-a'});
+    }
+    // 새로고침 직후 계정 확인보다 타이핑이 빠른 경우
+    codexDraftScope=null;codexDraftTouched=false;$('message').value='이어쓰기';
+    $('message').dispatchEvent(new Event('input',{bubbles:true}));
+    bindCodexDraft({draftAccountIdentity:'account-a'});
+    check($('message').value==='draft A\n이어쓰기'&&composerDrafts.load(scope(a)).text===$('message').value,'Typing during reload preserves the unsent draft after verification');
+    check($('message').selectionStart===$('message').value.length,'Restoring a prefix moves the caret with the typed text');
+    $('message').value='draft A';$('message').setSelectionRange(3,3);$('message').dispatchEvent(new Event('input',{bubbles:true}));
     currentId=b;codexDraftScope=null;codexDraftTouched=false;$('message').value='';bindCodexDraft({draftAccountIdentity:'account-a'});
     check($('message').value==='','Chat B does not display chat A draft');
     currentId=a;codexDraftScope=null;codexDraftTouched=false;$('message').value='';bindCodexDraft({draftAccountIdentity:'account-a'});
@@ -29,6 +41,10 @@ async function runPersistentDraftTests(){
     check(currentId===a&&chatTimeline?.active(),'A is open before submission');
     state={status:'idle',draftAccountIdentity:'account-a',access:{source:'desktop',canSend:true}};
     bindCodexDraft(state);
+    bindCodexDraft({loadingHistory:true});
+    check(!composerCanSend(),'A bound composer cannot send until the account is confirmed again');
+    bindCodexDraft(state);
+    check(composerCanSend(),'Reconfirming the bound account enables sending');
     let resolveSend,sentPayload=null;
     window.fetch=async(url,options)=>{if(String(url).includes('/api/sessions/'+a+'/send')){sentPayload=JSON.parse(options.body);return new Promise(resolve=>{resolveSend=resolve;});}return fixtureFetch(url,options);};
     $('message').value='submitted';$('message').dispatchEvent(new Event('input',{bubbles:true}));

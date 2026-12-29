@@ -33,7 +33,10 @@ class ComposerDrafts {
     const key=this.key(scope);if(!key)return null;
     // Re-read the stored value so another tab's edit or removal is always seen.
     const previous=this.#readDraftForSave(key);
-    const text=String(fields.text||'').slice(0,100000);
+    // Codex 계정 확인 전후의 원고 두 개와 줄바꿈을 보존한다. 전송 제한은 별도다.
+    const rawText=String(fields.text||'');
+    if(scope.provider==='codex'&&rawText.length>200001)return null;
+    const text=scope.provider==='codex'?rawText:rawText.slice(0,100000);
     const clamp=value=>Math.max(0,Math.min(text.length,Number(value)||0));
     const quotes=Array.isArray(fields.quotes)?fields.quotes.filter(value=>value&&typeof value.text==='string'&&value.text.trim()).slice(0,8).map(value=>({
       text:value.text.slice(0,100000),source:typeof value.source==='string'?value.source.slice(0,500):'',provider:typeof value.provider==='string'?value.provider.slice(0,40):'',

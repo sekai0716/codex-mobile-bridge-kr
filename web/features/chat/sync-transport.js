@@ -39,12 +39,12 @@ async function readChatSyncWithDeadline(mode,signal,load){
   try{return await Promise.race([stopped,load(controller.signal,restartDeadline)]);}
   finally{clearTimeout(timer);signal?.removeEventListener('abort',cancel);}
 }
-async function readChatSync(target,mode,params={},source='manual',isActive=chatSyncForeground,signal,canStore,onProgress){
+async function readChatSync(target,mode,params={},source='manual',isActive=chatSyncForeground,signal,canStore,onProgress,verify){
   const cache=window.BridgeChatSyncCache,offline=window.OfflineChatReader?.enabled;
   const history=source!=='prefetch'&&!offline&&cache?.beginHistoryRead?.(target.scope,mode);
   if(history)signal?.addEventListener('abort',history.close,{once:true});
   try{
-    const load=(requestSignal,onScanProgress)=>readChatSyncPage(target,mode,params,source,isActive,requestSignal,cache,{history,canStore},()=>{
+    const load=(requestSignal,onScanProgress)=>readChatSyncPage(target,mode,params,source,isActive,requestSignal,cache,{history,canStore,verify},()=>{
       onScanProgress?.();onProgress?.();
     });
     // 보관함의 작업·본문 조회도 응답을 기다리다 화면에 남지 않게 취소와 기한을 적용한다.
@@ -88,6 +88,13 @@ async function readChatSyncPage(target,mode,params,source,isActive,signal,cache,
     while(active()&&(!target.authorized||target.authorized())){
       const query=new URLSearchParams({mode,...params});
       for(const [key,value] of known||[])query.append(key,value);
+      // 접힌 작업 수백 건이 캐시를 채워도 삭제 확인에는 실제 대화 행을 보낸다.
+      if(mode==='range'&&storage.verify?.length){
+        query.delete('known');
+        for(const row of storage.verify.slice(-80)){
+          if(row.version&&row.key!==params.end)query.append('known',row.key+':'+row.version);
+        }
+      }
       if(scan)query.set('scan',scan);
       const value=await target.request(target.url+(target.url.includes('?')?'&':'?')+query,undefined,signal,target.authorized);
       if(!active())return null;

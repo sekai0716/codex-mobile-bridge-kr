@@ -125,6 +125,59 @@ for(const provider of ['codex','claude'])test(`a rejected recent read starts liv
   assert.equal(f.flushes,0);
 });
 
+test('reconnect at the bottom never paints an older disjoint snapshot over the last confirmed page',async t=>{
+ for(const native of [true,false]){
+  const f=fixture({native,transport:true});
+  const snapshot=n=>{
+   const rows=Array.from({length:20},(_,i)=>({key:'r'+(n+i),turnId:'turn'+(n+i),
+    role:'assistant',text:'answer'+(n+i),version:'v',turnStartedAt:1700000000000+n+i}));
+   return {rows,index:rows,before:rows[0].key,hasMore:true,sourceVersion:'s'+n,meta:{status:'active'}};
+  };
+  let online=60;
+  const {view,frames}=f.openChat('codex','same',async mode=>mode==='watch'?pending():snapshot(online),snapshot(100));
+  t.after(()=>view.sync.dispose());
+  view.following=true;view.atBottom=()=>true;
+  f.connectivity(false,'disconnected');await settled();
+  f.connectivity(true,'connected');await f.reconnect();await settled();
+  assert.ok(frames.every(rows=>rows.at(-1)==='answer119'),frames.map(r=>r.at(-1)).join(','));
+  assert.equal(view.before,'r100');
+  online=140;await view.mergeSyncRecent(snapshot(online));
+  assert.equal(frames.at(-1).at(-1),'answer159');
+  // 한쪽 경계가 겹치는 과거 응답도 감시 버전을 되돌리지 않는다.
+  await view.mergeSyncRecent(snapshot(130));
+  assert.equal(view.sync.version,'s140');
+  assert.equal(view.sync.recent.at(-1).key,'r159');
+  const sync=view.sync,original=sync.read;
+  let checks=0;
+  sync.read=async(mode,params)=>{
+   assert.equal(mode,'range');assert.equal(params.start,'r159');checks++;
+   const row=snapshot(140).rows.at(-1);
+   return {rows:[row],index:[row]};
+  };
+  for(let i=0;i<3;i++){
+   await view.mergeSyncRecent(snapshot(130));
+   await sync.reconcile({controller:new AbortController(),observed:new Map()});
+  }
+  sync.read=original;
+  assert.equal(checks,1,'a verified tail must not become a permanent history range');
+  assert.equal(sync.ranges.size,0);
+  await view.mergeSyncRecent({index:[],rows:[],meta:{loadingHistory:true}});
+  await view.mergeSyncRecent(snapshot(60));
+  assert.equal(view.sync.version,'s140');
+  assert.equal(frames.at(-1).at(-1),'answer159');
+  view.following=false;
+  await view.mergeSyncRecent(snapshot(200));await view.mergeSyncRecent(snapshot(180));
+  assert.equal(view.sync.deferred.sourceVersion,'s200');
+  view.sync.latest();
+  assert.equal(frames.at(-1).at(-1),'answer219');
+  view.following=true;
+  await view.mergeSyncRecent(snapshot(60));
+  view.sync.accept({index:[],rows:[],reset:true,deleted:['r219']},{history:true,range:true});
+  await view.mergeSyncRecent(snapshot(60));
+  assert.equal(view.sync.version,'s60','an authoritative range removal can replace the last turn');
+ }
+});
+
 test('a failed recent read preserves the original gateway history boundary and visible rows',async()=>{
   const f=fixture();
   let recentReads=0;
@@ -286,6 +339,50 @@ for(const native of [true,false])test(`${native?'Android':'browser'} rechecks ar
       assert.ok(watches>0);
       if(scenario==='persistent miss')assert.equal(view.sync.processes.get('process').error,'recent');
       else assert.deepEqual(frames.at(-1).filter(Boolean),['Latest','Answer']);
+    }finally{view.abort.abort();view.sync.dispose();}
+  });
+});
+
+for(const native of [true,false])test(`${native?'Android':'browser'} opens a partial archive with three live groups and reconciles each once`,async t=>{
+  for(const entry of ['empty','partial','denied','first gateway read fails'])await t.test(entry,async()=>{
+    const f=fixture({native,transport:true});
+    f.connectivity(false,'offline');await settled();
+    const keys=['a','b','c'],visits=[],requests=[];
+    const processes=keys.map((key,i)=>({key,order:i*2+1,kind:'processPage',turnId:'turn',processCursor:key,version:'v1'}));
+    const rows=processes.flatMap((group,i)=>[{key:'msg'+i,turnId:'turn',role:'user',text:'Question '+i,order:2*i},group]);
+    const page={...recent('stable'),rows,index:rows,turns:[{id:'turn',status:'inProgress',processes}]};
+    const activity=(key,text)=>({rows:[{key:'step'+key,role:'activity',turnId:'turn',text,version:text}]});
+    f.window.OfflineChatReader.request=async path=>{
+      const key=new URL(path,'https://fixture.invalid').searchParams.get('key');
+      if(!key)return page;
+      visits.push(key);
+      if(entry==='partial'&&key==='b')return activity(key,'Saved b');
+      if(entry==='denied'&&key==='c')throw Object.assign(Error('permission'),{status:403});
+      throw Error('Offline history unavailable');
+    };
+    let recentReads=0;
+    const {view,frames}=f.openChat('codex','same',(mode,params)=>{
+      if(mode==='watch')return {notModified:true,version:'stable'};
+      if(mode==='recent'){
+        if(++recentReads===1&&entry==='first gateway read fails')throw Object.assign(Error('Busy'),{status:503});
+        return page;
+      }
+      assert.equal(mode,'process');requests.push(params.key);
+      return activity(params.key,'Latest '+params.key);
+    });
+    try{
+      view.sync.enabled=true;
+      await view.sync.mergeRecent(page);await settled();
+      assert.deepEqual(visits,keys);
+      if(entry==='partial')assert.deepEqual(frames.at(-1).filter(Boolean),['Question 0','Question 1','Saved b','Question 2']);
+      const missing=view.sync.project().filter(row=>row.kind==='syncProcessPage'&&row.pageVisible&&row.pageError);
+      f.connectivity(true,'back');await f.reconnect();await settled();
+      for(let i=0;i<6;i++){f.tick(2400);f.tick(500);await settled();}
+      const allowed=entry==='denied'?['a','b']:keys;
+      assert.deepEqual(requests.sort(),allowed);
+      assert.deepEqual(frames.at(-1).filter(Boolean),keys.flatMap((key,i)=>['Question '+i,...allowed.includes(key)?['Latest '+key]:[]]));
+      assert.equal(missing.length,entry==='denied'?1:0,'no retry links for rows waiting for a connection');
+      assert.ok(frames.every(frame=>frame.filter(x=>x?.startsWith('Question')).join('|')==='Question 0|Question 1|Question 2'));
     }finally{view.abort.abort();view.sync.dispose();}
   });
 });

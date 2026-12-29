@@ -284,6 +284,324 @@ async function runChatActivityGroupChecks(){
 }
 
 // 명령 기록을 닫은 뒤 겹치지 않는 최신 페이지가 도착하거나 이미 보류된 상황을 검사한다.
+async function runRefreshPositionChecks(){
+  await BridgeFeatures.load('chat');
+  const checks=[],frame=()=>new Promise(requestAnimationFrame);
+  const settle=async()=>{await frame();await frame();await frame();};
+  const viewport=document.createElement('div'),container=document.createElement('div');
+  const elements={viewport,container,older:document.createElement('button'),newer:document.createElement('button')};
+  viewport.style.cssText='position:fixed;inset:1rem 1rem auto;height:330px;overflow:auto;overflow-anchor:none';
+  viewport.append(container);document.body.append(viewport);
+  const request=async()=>{throw Error('Unexpected network request');};
+  const timeline=new ChatTimeline({elements,request,url:()=>'/fixture?',syncTarget:{url:'/fixture',request},renderMeta(){},status(){},
+    renderText:(body,text)=>{
+      if(text!=='gallery'){body.textContent=text;return;}
+      const image=document.createElement('img');image.style.cssText='display:block;height:90px;width:90px';
+      body.append(image);
+      for(let i=0;i<15;i++){
+        const p=document.createElement('p');p.textContent='Paragraph '+i;body.append(p);
+      }
+    }});
+  const row=i=>({key:'r'+i,turnId:'t'+i,kind:'agentMessage',role:'assistant',text:i===9?'gallery':'Message '+i,version:'v1'});
+  let rows=Array.from({length:18},(_,i)=>row(i)),revision=0;
+  const paint=(deleted=[])=>timeline.sync.mergeRecent({sourceVersion:'s'+(++revision),index:rows,rows,deleted,before:null,hasMore:false,meta:{requests:[]}});
+  const node=i=>timeline.nodes.get('r'+i).node;
+  const offset=element=>element.getBoundingClientRect().top-viewport.getBoundingClientRect().top;
+  const check=(name,delta)=>checks.push([name,Math.round(delta)]);
+  try{
+    paint();await settle();
+    viewport.scrollTop+=offset(node(6))+5;
+    const start=offset(node(6));
+    rows.push(row(18));paint();await settle();
+    check('scroll before browser event',offset(node(6))-start);
+    viewport.scrollTop+=offset(node(6))+5;await settle();
+    const kept=offset(node(7));
+    rows=rows.filter(r=>r.key!=='r6');paint(['r6']);await settle();
+    check('first visible row removed',offset(node(7))-kept);
+    const paragraph=node(9).querySelectorAll('p')[6];
+    viewport.scrollTop+=offset(paragraph)+2;await settle();
+    const reading=offset(paragraph);
+    node(9).querySelector('img').style.height='240px';await settle();
+    check('late image height inside a message',offset(paragraph)-reading);
+    rows.push(row(19));paint();await settle();
+    check('another live update',offset(paragraph)-reading);
+    timeline.jumpBottom();await settle();rows.push(row(20));paint();await settle();
+    check('following the bottom',viewport.scrollHeight-viewport.clientHeight-viewport.scrollTop);
+    if(checks.some(([,delta])=>Math.abs(delta)>2))throw Error(JSON.stringify(checks));
+    return {passed:checks.length,checks};
+  }finally{timeline.dispose();viewport.remove();}
+}
+
+async function runProcessDetailReturnChecks(){
+  await BridgeFeatures.load('chat');
+  const checks=[],frame=()=>new Promise(requestAnimationFrame);
+  const until=async(test,label)=>{
+    const end=performance.now()+4000;
+    while(!test()){
+      if(performance.now()>end)throw Error(label);
+      await frame();
+    }
+  };
+  for(const path of ['scroll','refresh','foreground','network','transient','repeated','archive','handoff','busy-archive','offline-open']){
+    const viewport=document.createElement('div'),container=document.createElement('div');
+    viewport.style.cssText='position:fixed;inset:10px 10px auto;height:230px;overflow:auto;overflow-anchor:none';
+    viewport.append(container);document.body.append(viewport);
+    const elements={viewport,container,older:document.createElement('button'),newer:document.createElement('button')};
+    const reads={left:0,right:0,body:0,diff:0,recent:0},blocked=[],writes=[];
+    const archive=path==='archive',handoff=path==='handoff',busy=path==='busy-archive';
+    const offlineOpen=path==='offline-open',lateReturn=busy||offlineOpen;
+    const repeated=path==='repeated'||archive||handoff||lateReturn;
+    const hold=()=>new Promise(resolve=>blocked.push(resolve));
+    const interrupt=async()=>{
+      if(archive){
+        // 보관함 전환 시 원래 요청의 두 본문이 모두 시작된 뒤에 저장본 누락을 반환한다.
+        await hold();timeline.syncTarget.offline=true;throw Error('Offline history unavailable');
+      }
+      await hold();
+    };
+    const check=(ok,what)=>{if(!ok)throw Error(path+' '+what+' '+JSON.stringify(reads));checks.push(path+' '+what);};
+    let changed=false;
+    const row=(key,role,text)=>({key,turnId:'t',role,text,kind:role==='user'?'userMessage':'agentMessage',version:'v1'});
+    const command=(key,truncated=false)=>({...row(key,'activity','command '+key),kind:'commandExecution',
+      title:'Command',status:'completed',detailCursor:key,truncated});
+    const request=async(url,write)=>{
+      if(write!==undefined){writes.push(url);throw Error('Unexpected write');}
+      const q=new URL(url,location.href).searchParams,mode=q.get('mode'),key=q.get('key');
+      if(mode==='watch')return new Promise(()=>{});
+      if(mode==='recent'){
+        const processes=['left','right'].map(key=>({...row(key,'activity',''),kind:'processPage',
+          processCursor:key,version:changed&&key==='right'?'v2':'v1'}));
+        const rows=[row('start','user','Start'),processes[0],row('comment','assistant','Progress '.repeat(96)),processes[1]];
+        if(repeated)rows.push({...row('patch','activity',''),kind:'fileChange',
+          fileSummary:{added:1,removed:1,files:[{path:'example.txt',hasDiff:true,added:1,removed:1}]}});
+        return {index:rows,rows,turns:[{id:'t',status:'inProgress',processes}],meta:{status:'active',requests:[]},
+          sourceVersion:'s'+(++reads.recent),before:null,hasMore:false};
+      }
+      if(mode==='process'){
+        const rows=key==='left'?[command('one',true)]:[command('two'),...changed?[command('three')]:[]];
+        if(++reads[key]===2&&key==='right')await hold();
+        return {rows,index:rows,previous:null,next:null,deleted:[]};
+      }
+      if(mode==='body'&&key==='patch'){
+        reads.diff++;
+        if(offlineOpen&&reads.diff===1)throw Error('Offline history unavailable');
+        if(busy&&reads.diff===1)throw Object.assign(Error('Busy'),{status:503});
+        if(!lateReturn&&reads.diff<=2)await interrupt();
+        return {key,fileIndex:0,version:'v1',offset:0,next:null,text:'@@ -1 +1 @@\n-old\n+new\n'};
+      }
+      if(mode!=='body'||key!=='one')throw Error('Unexpected read '+mode);
+      if(++reads.body<=(repeated&&!lateReturn?2:1)){
+        if(offlineOpen)throw Error('Offline history unavailable');
+        if(path==='transient'||busy)throw Object.assign(Error('Busy'),{status:503});
+        await interrupt();
+      }
+      return {key,version:'v1',offset:0,next:null,text:'full command and output',files:[]};
+    };
+    const timeline=new ChatTimeline({elements,request,url:()=>'/fixture?',syncTarget:{url:'/fixture',request},
+      renderMeta(){},status(){},renderText:(body,text)=>body.textContent=text});
+    const sync=timeline.sync,commandNode=()=>timeline.nodes.get('one')?.node;
+    const scroll=async()=>{
+      viewport.scrollTop=0;await frame();await frame();
+      viewport.scrollTop=viewport.scrollHeight;await frame();await frame();
+    };
+    const original=window.BridgeChatForeground;
+    try{
+      await sync.start();void sync.updates();
+      await until(()=>commandNode()&&timeline.nodes.has('two'),path+' initial processes');
+      check(viewport.scrollHeight>viewport.clientHeight,'scrollable');
+      await scroll();
+      if(offlineOpen)timeline.syncTarget.offline=true;
+      commandNode().open=true;
+      await until(()=>reads.body===1,path+' open body');
+      if(repeated){
+        timeline.nodes.get('patch').node.open=true;
+        await until(()=>reads.diff===1,path+' open diff');
+      }
+      if(lateReturn){
+        timeline.syncTarget.offline=true;
+        sync.cancelReads({refreshProcessView:true});
+        await new Promise(resolve=>setTimeout(resolve,600));
+        check(reads.body===1&&reads.diff===1,'no timer retry while offline');
+        timeline.syncTarget.offline=false;
+        await sync.start('manual');sync.retryVisibleReads();
+        await until(()=>commandNode().querySelector('.detail-more').hidden&&container.querySelector('.wb-diff-line.added'),
+          path+' missing body or diff after reconnect '+JSON.stringify(reads));
+        check(reads.body===2&&reads.diff===2&&reads.left===1&&reads.right===1&&!writes.length,'resume after offline delay');
+        continue;
+      }
+      if(archive||handoff){
+        for(let i=1;i<=2;i++){
+          await until(()=>reads.body===i&&reads.diff===i,path+' both reads '+i);
+          if(archive){
+            for(const release of blocked.splice(0))release();
+            await frame();await frame();
+          }else timeline.syncTarget.offline=true;
+          sync.cancelReads({refreshProcessView:true});
+          await frame();
+          timeline.syncTarget.offline=false;
+          await sync.start('manual');sync.retryVisibleReads();
+        }
+        await until(()=>commandNode().querySelector('.detail-more').hidden&&container.querySelector('.wb-diff-line.added'),
+          path+' repeated fallback '+JSON.stringify(reads));
+        check(reads.body===3&&reads.diff===3&&reads.left===1&&reads.right===1&&!writes.length,'both archive misses recover');
+        continue;
+      }
+      changed=true;
+      await sync.start('live');
+      await until(()=>reads.right===2,path+' updating other process');
+      await scroll();
+      if(path==='refresh')sync.refreshLatest();
+      if(path==='foreground'||repeated){
+        window.BridgeChatForeground=false;window.dispatchEvent(new Event('bridge-chat-foreground'));
+        await frame();
+        window.BridgeChatForeground=original;window.dispatchEvent(new Event('bridge-chat-foreground'));
+      }
+      if(repeated)await until(()=>reads.body===2&&reads.diff===2&&timeline.nodes.has('three'),'first return '+path);
+      if(path==='network'||repeated)window.dispatchEvent(new Event('bridge-channel-changed'));
+      if(['refresh','foreground','network'].includes(path))await until(()=>reads.recent>=3,path+' refreshed');
+      if(repeated)await until(()=>reads.recent>=4,'second return '+path);
+      for(const release of blocked)release();
+      await until(()=>timeline.nodes.has('three')&&commandNode().querySelector('.detail-more').hidden,
+        path+' command and process did not finish');
+      await scroll();await sync.start('live');await scroll();
+      check(commandNode().open&&commandNode().querySelector('.activity-body').textContent==='full command and output','complete body');
+      check(!container.querySelector('.chat-process-page:not([hidden])'),'no stale process pager');
+      check(Array.from(container.querySelectorAll('[data-key]')).map(node=>node.dataset.key)
+        .filter(key=>['one','comment','two','three'].includes(key)).join(',')==='one,comment,two,three','ordered rows');
+      if(repeated)check(reads.diff===3&&container.querySelectorAll('.wb-diff-line.added').length===1,'diff resumed once per return');
+      const interrupted=path==='foreground'||path==='network'||repeated;
+      check(reads.left===1&&reads.right===(interrupted?3:2)&&reads.body===(repeated?3:interrupted||path==='transient'?2:1),
+        'unchanged pages reused and interrupted reads resumed once');
+      check(!writes.length&&elements.newer.hidden,'no writes or stale jump button');
+    }finally{
+      window.BridgeChatForeground=original;
+      for(const release of blocked)release();
+      timeline.dispose();viewport.remove();
+    }
+  }
+  return {passed:checks.length,checks};
+}
+
+async function runArchiveGroupDisplayChecks(){
+  await BridgeFeatures.load('chat');
+  const viewport=document.createElement('div'),container=document.createElement('div');
+  viewport.style.cssText='position:fixed;inset:10px 10px auto;height:320px;overflow:auto';
+  viewport.append(container);document.body.append(viewport);
+  const elements={viewport,container,older:document.createElement('button'),newer:document.createElement('button')};
+  const keys=['a','b','c'],requests=[],checks=[];
+  const check=(ok,label)=>{if(!ok)throw Error(label+' '+JSON.stringify(requests));checks.push(label);};
+  const processes=keys.map((key,i)=>({key,order:i*2+1,kind:'processPage',role:'activity',
+    turnId:'t',version:'v1',processCursor:key}));
+  const rows=processes.flatMap((group,i)=>[{key:'q'+i,kind:'userMessage',role:'user',order:i*2,turnId:'t',
+    text:'Question '+i,version:'v1'},group]);
+  const request=async(url,body)=>{
+    if(body!==undefined)throw Error('unexpected write');
+    const q=new URL(url,location.href).searchParams,mode=q.get('mode'),key=q.get('key');
+    if(mode==='recent')return {rows,index:rows,turns:[{id:'t',status:'inProgress',processes}],
+      meta:{status:'active',requests:[]},sourceVersion:'same',before:null,hasMore:false};
+    if(mode!=='process')throw Error('unexpected '+mode);
+    if(target.offline)throw Error('Offline history unavailable');
+    requests.push(key);
+    const result=[{key:'cmd'+key,turnId:'t',kind:'commandExecution',role:'activity',
+      text:'command '+key,version:'v1',status:'completed'}];
+    return {rows:result,index:result,previous:null,next:null};
+  };
+  const target={offline:true,url:'/fixture',request};
+  const timeline=new ChatTimeline({elements,request,url:()=>'/fixture?',syncTarget:target,
+    renderMeta(){},status(){},renderText:(body,text)=>body.textContent=text});
+  const settle=async()=>{await new Promise(requestAnimationFrame);await new Promise(requestAnimationFrame);};
+  const visible=()=>[...container.querySelectorAll('.chat-process-page')].filter(n=>n.getClientRects().length);
+  try{
+    await timeline.sync.start();await settle();
+    const questions=keys.map((_,i)=>timeline.nodes.get('q'+i).node);
+    check(visible().length===3&&visible().every(n=>n.getAttribute('role')==='status'&&
+      n.textContent===BridgeI18n.t('本机仅保存了部分内容')),'partial archive status instead of dead buttons');
+    target.offline=false;
+    await timeline.sync.start();await settle();
+    await timeline.sync.start('live');await settle();
+    check(requests.sort().join(',')==='a,b,c'&&!visible().length,'recovered and stable on second update');
+    check(questions.every((node,i)=>node.isConnected&&node===timeline.nodes.get('q'+i).node),'no question replacement');
+    const order=Array.from(container.querySelectorAll('[data-key]'),n=>n.dataset.key).filter(k=>/^(q\d|cmd[a-c])$/.test(k));
+    check(order.join(',')==='q0,cmda,q1,cmdb,q2,cmdc','all three groups at original positions');
+    return {passed:checks.length,checks};
+  }finally{timeline.dispose();viewport.remove();}
+}
+
+async function runFoldedFileReturnChecks(){
+  return runOfflineFileReturnChecks('folded');
+}
+
+async function runRefusedFileReturnChecks(){
+  return runOfflineFileReturnChecks('refused');
+}
+
+async function runOfflineFileReturnChecks(scenario){
+  await BridgeFeatures.load('chat');
+  const checks=[],frame=()=>new Promise(requestAnimationFrame);
+  const cases=scenario==='refused'?[[1,true,'denied'],[2,true,'denied'],[4,true,'denied']]:
+    scenario==='folded'?[[2,false,'card'],[4,false,'list'],[2,false,'file'],[4,false,'denied'],
+    [4,true,'list'],[2,true,'card']]:[[1,false],[1,true,'card'],[2,false],[4,true]];
+  for(const [count,normalize,close] of cases){
+    const viewport=document.createElement('div'),container=document.createElement('div');
+    viewport.append(container);document.body.append(viewport);
+    const elements={viewport,container,older:document.createElement('button'),newer:document.createElement('button')};
+    const files=Array.from({length:count},(_,i)=>({path:'file-'+i+'.js',hasDiff:true,added:1,removed:1}));
+    const patch={key:'edit',turnId:'t',order:0,role:'activity',kind:'fileChange',version:'v1',
+      fileSummary:{basis:'recorded',added:count,removed:count,files}};
+    const reads=[],target={offline:true,url:'/fixture',request:async(url,write)=>{
+      if(write!==undefined)throw Error('unexpected write');
+      const q=new URL(url,location.href).searchParams,mode=q.get('mode');
+      if(mode==='recent'){
+        const rows=[normalize&&target.offline?{...patch,attachments:[],editable:false,forkable:false}:patch];
+        return {rows,index:rows,turns:[{id:'t',status:'completed',processes:[]}],sourceVersion:'s',
+          meta:{status:'idle',requests:[]},before:null,hasMore:false};
+      }
+      if(mode!=='body')throw Error('unexpected '+mode);
+      if(target.offline&&close==='denied')throw Object.assign(Error('Forbidden'),{status:403});
+      if(target.offline)throw Error('Offline history unavailable');
+      const fileIndex=Number(q.get('file'));reads.push(fileIndex);
+      return {key:'edit',fileIndex,version:'v1',offset:0,next:null,text:'@@ -1 +1 @@\n-old\n+file '+fileIndex+'\n'};
+    }};
+    const timeline=new ChatTimeline({elements,request:target.request,url:()=>'/fixture?',syncTarget:target,
+      renderMeta(){},status(){},renderText:(body,text)=>body.textContent=text});
+    const card=()=>timeline.nodes.get('edit').node;
+    const selected=()=>count===1?card():card().querySelectorAll('.turn-diff-file details')[count-1];
+    const check=(ok,label)=>{if(!ok)throw Error(count+' files '+close+' normalized='+normalize+' '+label+' reads='+JSON.stringify(reads));checks.push(label);};
+    try{
+      await timeline.sync.start();await frame();
+      card().open=true;
+      if(count>3)card().querySelector('.turn-diff-files-toggle').click();
+      selected().open=true;await frame();await frame();
+      const listToggle=()=>card().querySelector('.turn-diff-files-toggle').click();
+      if(close==='card')card().open=false;
+      if(close==='file')selected().open=false;
+      if(close==='list'||close==='denied'&&count>3)listToggle();
+      await frame();
+      target.offline=false;
+      await timeline.sync.start('manual');timeline.sync.retryVisibleReads();
+      await frame();await frame();
+      if(close){
+        check(!reads.length,'closed file has no background read');
+        if(close==='card'){check(!card().open,'closed card stays closed');card().open=true;}
+        if(close==='file'){check(!selected().open,'closed file stays closed');selected().open=true;}
+        if(close==='list'||close==='denied'&&count>3)listToggle();
+      }
+      await frame();await frame();
+      if(close==='denied'){
+        check(!reads.length,'access refusal is not retried');
+        if(scenario!=='refused')continue;
+        const retry=selected().querySelector('button.turn-diff-action:not([hidden])');
+        check(retry?.getClientRects().length,'explicit retry is available');retry.click();
+        await frame();await frame();
+      }
+      check(card().open&&selected().open&&!selected().closest('[hidden]'),'open file is preserved');
+      check(reads.length===1&&reads[0]===count-1&&selected().querySelector('.wb-diff-line.added code')?.textContent==='+file '+(count-1),
+        'only selected file loaded once');
+    }finally{timeline.dispose();viewport.remove();}
+  }
+  return {passed:checks.length,checks};
+}
+
 async function runActivityLiveFollowChecks(){
   await BridgeFeatures.load('chat');
   const checks=[],frame=()=>new Promise(requestAnimationFrame);
@@ -329,6 +647,13 @@ async function runActivityLiveFollowChecks(){
     check(group.open&&gap()<=1&&!elements.newer.hidden,'a held page is available when returning to the bottom');
     group.firstElementChild.click();await settle();
     check(timeline.following&&!timeline.sync.deferred&&elements.newer.hidden&&container.textContent.includes('Previously deferred answer'),'closing the activity group at bottom applies the ready page without another watch event');
+    merge('v5',[old]);await settle();
+    viewport.scrollTop-=170;await settle();
+    check(!elements.newer.hidden&&!timeline.following,'scrolling up shows the jump button');
+    viewport.style.height=(viewport.scrollHeight+50)+'px';await settle();
+    check(gap()<=1&&elements.newer.hidden,'resizing to the physical end clears a stale jump button');
+    merge('v6',[{...old,text:'Short answer',version:'2'}]);await settle();
+    check(gap()<=1&&elements.newer.hidden,'refreshing short content at bottom leaves no jump button');
     return {width:innerWidth,passed:checks.length,checks};
   }finally{timeline.dispose();viewport.remove();}
 }

@@ -1994,12 +1994,18 @@ async function holdForegroundReply(page,{status,sync=true,transition='resume'}){
     fixture.heldForegroundReads=0;
     window.fetch=async(url,options)=>{
       const path=new URL(url,location.href);
+      // 기본 시험 서버는 실제 게이트웨이가 없어 목록의 5초 주기 요청에도 503을 보낸다.
+      // 이 경우는 같은 채팅의 최근 기록만 밀리고 나머지 연결은 정상인 상황이다.
+      if(transition==='busyHistory'&&path.pathname==='/api/activity')
+        return new Response(JSON.stringify({sessions:[]}),{headers:{'Content-Type':'application/json'}});
       const read=sync?path.pathname.endsWith('/sync')&&path.searchParams.get('mode')==='recent':path.pathname.endsWith('/changes');
       if(!released&&read&&path.pathname.split('/').at(-2)===first){
         const response=sync?await originalFetch(url,options):new Response(JSON.stringify({...fixture.page(),sequence:2}),
           {headers:{'Content-Type':'application/json'}});
         fixture.heldForegroundReads++;
         await held;
+        if(transition==='busyHistory')return new Response(JSON.stringify({code:'sync_history_busy',error:'busy'}),
+          {status:503,headers:{'Content-Type':'application/json'}});
         return response;
       }
       return originalFetch(url,options);
@@ -2016,7 +2022,8 @@ async function holdForegroundReply(page,{status,sync=true,transition='resume'}){
 }
 
 for(const [status,sync,transition] of [
-  ['active',true,'resume'],['idle',true,'offlineResume'],['active',false,'resume'],['active',true,'networkSwitch']
+  ['active',true,'resume'],['idle',true,'offlineResume'],['active',false,'resume'],['active',true,'networkSwitch'],
+  ['active',true,'busyHistory'],['idle',true,'busyHistory']
 ]){
   test(`mobile foreground waits for current send state (${sync?'sync':'legacy'}, ${status}, ${transition})`,async({page})=>{
     await prepare(page,[],sync);
@@ -2033,8 +2040,18 @@ for(const [status,sync,transition] of [
     await input.press('Control+Enter');
     await expect(input).toHaveValue(draft);
     expect(await page.evaluate(()=>sendControlsFixture.writes)).toEqual([]);
+    if(transition==='busyHistory')await page.evaluate(()=>{
+      const fallback=window.BridgeHotOffline?.fallback;
+      sendControlsFixture.archiveAttempts=[];
+      window.BridgeHotOffline={...window.BridgeHotOffline,fallback:(...args)=>{
+        sendControlsFixture.archiveAttempts.push([args[0],args.at(-1)?.status]);
+        if(fallback)return fallback(...args);
+        throw args.at(-1);
+      }};
+    });
     await page.evaluate(()=>sendControlsFixture.releaseForegroundReply());
     await expect(page.locator('#messages').getByText('Latest reply after returning to the chat',{exact:true})).toBeVisible();
+    if(transition==='busyHistory')expect(await page.evaluate(()=>sendControlsFixture.archiveAttempts)).toEqual([]);
     await expect(send).toBeEnabled();
     await expect(input).toHaveValue(draft);
     expect(await page.evaluate(()=>sendControlsFixture.writes)).toEqual([]);

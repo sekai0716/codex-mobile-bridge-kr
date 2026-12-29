@@ -194,6 +194,8 @@
       return {rows,index:rows,hasMore:false,hasEarlier:false,files:[]};
     }
     if(mode==='body'){
+      // 보관함은 일반 본문만 저장한다. 파일별 diff 대신 같은 행의 본문을 반환하지 않는다.
+      if(params.has('file'))throw Error('此段正文未保存到本机，请联网上看。');
       const saved=archived(state.messages,params.get('key')),offset=Number(params.get('offset')||0);
       if(!saved||saved.row.version!==params.get('version')||!Number.isSafeInteger(offset)||offset<0)
         throw Error('此段正文未保存到本机，请联网上看。');

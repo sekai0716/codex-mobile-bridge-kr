@@ -338,6 +338,8 @@ class TimelineSyncTests(unittest.TestCase):
         self.assertEqual(index_only['rows'], [])
         self.assertEqual(latest['rows'][0]['key'], timeline.process_groups[group][-20]['key'])
         previous = sync.read(timeline, 'process', key=group, before=latest['previous'])
+        self.assertEqual(previous['processPrefixes'][latest['previous']], latest['processPrefixes'][latest['previous']])
+        self.assertTrue(all(row['key'] in previous['processPrefixes'] for row in previous['index']))
         self.assertTrue(previous['hasMore'])
         self.assertTrue(set(row['key'] for row in latest['rows']).isdisjoint(row['key'] for row in previous['rows']))
         turn['status'] = 'completed'
@@ -716,6 +718,168 @@ class CodexProviderSyncTests(unittest.TestCase):
     setUp = test_bridge.IntegrationTests.setUp
     tearDown = test_bridge.IntegrationTests.tearDown
 
+    def test_history_slot_rejects_contention_without_releasing_another_read(self):
+        lock = threading.Lock()
+        with lock, self.assertRaises(sync.HistoryReadBusy):
+            with self.bridge._history_slot(lock, None, timeout=.01):
+                self.fail('a busy historical read must not run')
+        with self.bridge._history_slot(lock, None, timeout=.01):
+            self.assertTrue(lock.locked())
+        self.assertFalse(lock.locked())
+
+    def test_slow_projection_does_not_queue_live_process_body_or_reconnect_requests(self):
+        thread = test_bridge.THREAD
+        self.fixture.state.update(turns=[{'turnId': 'work', 'status': 'inProgress', 'items': [
+            raw_example()[0]['items'][0], {'id': 'cmd', 'type': 'commandExecution', 'command': 'check'}]}],
+            threadRuntimeStatus={'type': 'active'})
+        session = self.bridge.session(thread)
+        def read(mode, **params):
+            return self.bridge.timeline_read(thread, 'sync', sync_mode=mode, **params)
+        initial = read('recent')
+        key = initial['turns'][-1]['processes'][0]['key']
+        activity = read('process', key=key, after='latest')['rows'][0]
+        slot = self.bridge._history_slot
+        cases = [
+            (session.recent_lock, 'process', lambda: read('process', key=key, after='latest')),
+            (session.recent_lock, 'body', lambda: read('body', key=activity['key'], version=activity['version'], offset=0)),
+            (session.recent_lock, 'cursor', lambda: self.bridge._recent_process_evidence(session, key, None)),
+            (session.recent_lock, 'projection', lambda: self.bridge._timeline_projection(
+                session, thread, 'sync', 'process', None, False, {'key': key, 'after': 'latest'},
+                recent_process=True, recent_sequence=session.sync_timeline.sequence)),
+            (session.sync_recent_history_lock, 'source', lambda: read('recent')),
+        ]
+        with patch.object(self.bridge, '_history_slot', side_effect=lambda lock, trace: slot(lock, trace, timeout=.025)), \
+                ThreadPoolExecutor(max_workers=2) as pool:
+            for lock, name, request in cases:
+                with self.subTest(name=name):
+                    with lock:
+                        waiting = pool.submit(request)
+                        with self.assertRaises(sync.HistoryReadBusy):
+                            waiting.result(.5)
+                        self.assertIn('version', pool.submit(read, 'watch').result(2))
+        self.assertEqual(read('process', key=key, after='latest')['rows'][0]['key'], activity['key'])
+        self.assertEqual(read('recent')['turns'][-1]['id'], 'work')
+        self.assertFalse(session.history_reads)
+
+    def test_retried_history_read_never_reuses_a_changed_source(self):
+        session = SimpleNamespace(id=test_bridge.THREAD, condition=threading.Condition(), history_reads={},
+                                  connected=True, runtime='desktop', owner='app', connection_epoch=1, watch_revision=1)
+        read = self.bridge._shared_history_read
+        stamp = [1]
+        def produce():
+            pending, = session.history_reads.values()
+            def joining(timeout):
+                stamp[0] += 1
+                return {'text': 'stale'}
+            with patch.object(pending, 'result', joining), self.assertRaises(sync.HistoryReadBusy):
+                read(session, 'body', {'key': 'a'}, lambda: self.fail('duplicate'), None)
+            return {'text': 'first'}
+        with patch.object(self.bridge.store, 'history_revision', side_effect=lambda _: list(stamp)):
+            self.assertEqual(read(session, 'body', {'key': 'a'}, produce, None), {'text': 'first'})
+            self.assertFalse(session.history_reads)
+            with self.assertRaises(sync.SyncCursorChanged):
+                read(session, 'body', {'key': 'a'}, Mock(side_effect=sync.SyncCursorChanged()), None)
+            self.assertFalse(session.history_reads)
+            def reconnected():
+                session.connection_epoch += 1
+                return {'text': 'old owner'}
+            with self.assertRaises(sync.HistoryReadBusy):
+                read(session, 'body', {'key': 'a'}, reconnected, None)
+            self.assertFalse(session.history_reads)
+        with patch.object(self.bridge.store, 'history_revision', side_effect=FileNotFoundError()):
+            with self.assertRaises(sync.HistoryReadBusy):
+                read(session, 'body', {'key': 'a'}, reconnected, None)
+            self.assertFalse(session.history_reads)
+
+    def test_retried_history_reads_join_a_pending_scan_and_leave_no_queue_after_success(self):
+        thread = test_bridge.THREAD
+        self.fixture.state['turns'] = raw_example()
+        session = self.bridge.session(thread)
+        key = self.bridge.timeline_read(thread, 'sync', sync_mode='recent')['turns'][-1]['processes'][0]['key']
+        # 원본이 바뀌어 최근 인덱스의 즉시 응답을 쓸 수 없는 경우
+        session.sync_timeline.meta['syncStaleSource'] = True
+        ready, release = threading.Event(), threading.Event()
+        original = self.bridge._sync_history_source
+        def slow(*args):
+            ready.set()
+            self.assertTrue(release.wait(10))
+            return original(*args)
+        def read():
+            return self.bridge.timeline_read(thread, 'sync', sync_mode='process', key=key)
+        with patch.object(self.bridge, '_sync_history_source', side_effect=slow) as calls, ThreadPoolExecutor(max_workers=4) as pool:
+            first = pool.submit(read)
+            self.assertTrue(ready.wait(3))
+            pending, = session.history_reads.values()
+            joined = threading.Barrier(4, timeout=5)
+            original_result = pending.result
+            def joining(timeout):
+                joined.wait()
+                return original_result(timeout)
+            with patch.object(pending, 'result', joining):
+                retries = [pool.submit(read) for _ in range(3)]
+                try:
+                    joined.wait()
+                finally:
+                    release.set()
+            page = first.result(3)
+            for retry in retries:
+                self.assertEqual(retry.result(3), page)
+            self.assertEqual(calls.call_count, 1)
+            self.assertEqual(read(), page)
+            self.assertEqual(calls.call_count, 2)
+
+    def test_repeated_process_read_after_recent_refresh_keeps_a_bounded_window(self):
+        import sqlite3
+        from contextlib import closing
+
+        thread = test_bridge.THREAD
+        rollout = self.root / 'sessions/fixture.jsonl'
+        rollout.write_bytes(b'')
+        with closing(sqlite3.connect(self.root / 'thread_history_1.sqlite')) as db:
+            db.executescript("""
+                CREATE TABLE thread_items(thread_id,turn_id,rollout_ordinal,item_json,PRIMARY KEY(thread_id,rollout_ordinal));
+                CREATE TABLE thread_turns(thread_id,turn_id,status,error_json,started_at,first_user_item_id);
+                CREATE TABLE thread_history_projection_state(thread_id,next_rollout_byte_offset);
+            """)
+            db.execute('INSERT INTO thread_history_projection_state VALUES(?,0)', (thread,))
+            for n in range(180):
+                turn = f'turn{n}'
+                items = [{'type': 'userMessage', 'id': f'q{n}', 'content': [{'type': 'text', 'text': f'Q{n}'}]},
+                         {'type': 'commandExecution', 'id': f'c{n}', 'command': f'echo {n}', 'status': 'completed'},
+                         {'type': 'agentMessage', 'id': f'a{n}', 'text': f'A{n}'}]
+                db.execute('INSERT INTO thread_turns VALUES(?,?,?,?,?,?)', (thread, turn, 'completed', None, n, f'q{n}'))
+                db.executemany('INSERT INTO thread_items VALUES(?,?,?,?)',
+                               ((thread, turn, n * 3 + i, json.dumps(row)) for i, row in enumerate(items)))
+
+            def advance():
+                with rollout.open('ab') as stream:
+                    stream.write(b'{"type":"event_msg","payload":{"type":"token_count"}}\n')
+                db.execute('UPDATE thread_history_projection_state SET next_rollout_byte_offset=?', (rollout.stat().st_size,))
+                db.commit()
+
+            def read(mode, **options):
+                return self.bridge.timeline_read(thread, 'sync', sync_mode=mode, **options)
+
+            advance()
+            latest = self.bridge.store.history(thread, turn_limit=1, item_limit=3)['turns'][-1]
+            self.fixture.state.update(turns=[latest], turnsPagination={'hasLoadedOldest': False})
+            self.assertTrue(self.bridge.session(thread).connected)
+            first = read('recent')
+            older = read('older', before=first['rows'][0]['key'], limit=20)
+            key = next(r['key'] for r in older['rows'] if r.get('kind') == 'processPage')
+            expected = read('process', key=key)['rows']
+            self.assertEqual(len(expected), 1)
+            with patch.object(self.bridge.store, 'history', wraps=self.bridge.store.history) as history:
+                for _ in range(64):
+                    advance()
+                    self.assertEqual(read('recent')['rows'], first['rows'])
+                    self.assertEqual(read('process', key=key)['rows'], expected)
+                    self.assertLessEqual(max(c.kwargs['item_limit'] for c in history.call_args_list), 140)
+                    self.assertLessEqual(max(c.kwargs['turn_limit'] for c in history.call_args_list), 22)
+            # 이전에 없던 위치까지 실제로 요청하면 계속 탐색할 수 있어야 한다.
+            deeper = read('older', before=older['rows'][0]['key'], limit=100)
+            self.assertEqual(sum(sync.primary(row) for row in deeper['rows']), 100)
+
     def test_changed_rollout_recovers_missing_desktop_snapshot_without_reopening(self):
         thread = test_bridge.THREAD
         rollout = self.root / 'sessions/fixture.jsonl'
@@ -1009,6 +1173,57 @@ class CodexProviderSyncTests(unittest.TestCase):
             with session.sync_history_lock:
                 earlier = pool.submit(read, 'process', key=group, before=page['previous'], limit=100).result(2)
         self.assertEqual([row['text'] for row in earlier['rows'] + page['rows']], [str(i) for i in range(56)])
+
+    def test_current_tool_details_and_file_diff_bypass_an_unrelated_history_scan(self):
+        from test_tool_images import image
+
+        thread = test_bridge.THREAD
+        diff = '@@ -1 +1 @@\n-before\n+after\n'
+        items = [raw_example()[0]['items'][0],
+                 {'id': 'cmd', 'type': 'commandExecution', 'command': 'check', 'status': 'completed',
+                  'aggregatedOutput': 'output' * 2000},
+                 {'id': 'shot', 'type': 'mcpToolCall', 'server': 'cua_repl', 'tool': 'js',
+                  'arguments': {'title': 'Preview'}, 'status': 'completed', 'result': {'content': [image()]}},
+                 {'id': 'patch', 'type': 'fileChange', 'status': 'completed',
+                  'changes': [{'path': 'a.py', 'diff': diff}]},
+                 {'id': 'reply', 'type': 'agentMessage', 'text': 'done', 'phase': 'final_answer'}]
+        self.fixture.state.update(turns=[{'turnId': 'done', 'status': 'completed', 'items': items}],
+                                  threadRuntimeStatus={'type': 'idle'})
+        session = self.bridge.session(thread)
+
+        def read(mode, **options):
+            return self.bridge.timeline_read(thread, 'sync', sync_mode=mode, **options)
+
+        recent = read('recent')
+        group = recent['turns'][-1]['processes'][0]['key']
+        process = read('process', key=group)
+        cmd = next(row for row in process['rows'] if row['kind'] == 'commandExecution')
+        shot = next(row for row in process['rows'] if row.get('computerUse'))
+        patch_row = next(row for row in recent['rows'] if row.get('fileSummary'))
+        with ThreadPoolExecutor(max_workers=3) as pool, session.sync_history_lock:
+            results = [pool.submit(read, 'body', key=row['key'], version=row['version'], **options)
+                       for row, options in ((cmd, {}), (shot, {}), (patch_row, {'file': 0}))]
+            command, screenshot, patch_data = [future.result(2) for future in results]
+        self.assertIn('output' * 1000, command['text'])
+        self.assertTrue(screenshot['attachments'][0]['desktopId'])
+        self.assertEqual(patch_data['text'], diff)
+        index = session.sync_timeline
+        owner, revision = index.meta['syncProcessSource']
+        for change in [{'syncPartialTurns': {cmd['turnId']}}, {'syncStaleSource': True},
+                       {'syncProcessSource': (('other', 0), revision)}, {'syncProcessSource': (owner, 'obsolete')}]:
+            with self.subTest(change=change), patch.dict(index.meta, change):
+                self.assertIsNone(self.bridge._current_detail(session, {'key': cmd['key'], 'version': cmd['version']}))
+        # 파일 목록을 확인하는 동안 연결이 바뀌면 기존 연결에서 준비한 본문을 버린다.
+        def changed(*_):
+            with session.condition:
+                session.changed()
+        with patch.object(self.bridge, '_timeline_files', side_effect=changed):
+            self.assertIsNone(self.bridge._current_detail(session, {'key': cmd['key'], 'version': cmd['version']}))
+        with patch.object(self.bridge, '_sync_history_source', wraps=self.bridge._sync_history_source) as history:
+            with self.assertRaises(ValueError):
+                read('body', key=patch_row['key'], version='0' * 24, file=0)
+            history.assert_called_once()
+        self.opened_desktop.assert_not_called()
 
     def test_confirmed_completed_process_does_not_queue_behind_old_history(self):
         thread = test_bridge.THREAD
@@ -2135,6 +2350,15 @@ class HttpSyncAuthorizationTests(unittest.TestCase):
     tearDown = test_bridge.HttpTests.tearDown
     request = test_bridge.HttpTests.request
     login = test_bridge.HttpTests.login
+
+    def test_contention_returns_a_temporary_error_without_disclosing_it_before_login(self):
+        path = f'/api/sessions/{test_bridge.THREAD}/sync?mode=older&before={"a" * 24}-0'
+        target = self.server.bridge.timeline_read = Mock(side_effect=sync.HistoryReadBusy())
+        self.assertEqual(self.request('GET', path)[0], 401)
+        target.assert_not_called()
+        status, _, result = self.request('GET', path, headers=self.login())
+        self.assertEqual((status, result['code']), (503, 'sync_history_busy'))
+        self.assertNotIn('reset', result)
 
     def test_resuming_legacy_changes_skips_only_the_wait(self):
         path = f'/api/sessions/{test_bridge.THREAD}/changes?after=7&epoch=same&paged=1'

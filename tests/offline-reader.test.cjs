@@ -39,6 +39,7 @@ test('offline long-body lookup preserves native version and offsets',async()=>{
   const part=await f.request('body',{key:'online-epoch.thought',version:'thought-v',offset:0});
   assert.equal(part.text,f.long);assert.equal(part.next,null);
   await assert.rejects(f.request('body',{key:'online-epoch.thought',version:'changed',offset:0}));
+  await assert.rejects(f.request('body',{key:'online-epoch.thought',version:'thought-v',offset:0,file:0}));
 });
 test('archive list and detail retain whether the placeholder was a saved title',async()=>{
  for(const [title,titleIsDefault] of [['未命名聊天',false],['이름없는 채팅',false],['이름없는 채팅',true]]){
