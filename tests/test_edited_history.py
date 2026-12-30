@@ -96,6 +96,79 @@ class EditedHistoryTests(unittest.TestCase):
         other.replace(self.root)
         self.assertEqual([row['turnId'] for row in self.store.history(self.thread)['turns']], ['earlier', 'next', 'edited'])
 
+    def test_unavailable_parent_stops_this_read_even_while_new_events_arrive(self):
+        from bridge.app.service import Bridge, LiveSession
+
+        bridge = Bridge.__new__(Bridge)
+        bridge.store, bridge.host = self.store, 'local'
+        archive = self.home / 'missing.jsonl'
+        read = self.store.history
+        for mode, options in [('body', {'key': 'old'}), ('process', {'key': 'old'}),
+                              ('older', {'before': 'old'}), ('range', {'start': 'old', 'end': 'other'})]:
+            with self.subTest(mode=mode):
+                session = LiveSession(self.thread)
+                self.root.rename(archive)
+                limits = []
+
+                def growing(*args, **kwargs):
+                    limits.append(kwargs['turn_limit'])
+                    self.assertLessEqual(len(limits), 3, 'repeatedly scanning the same unavailable prefix')
+                    with self.path.open('ab') as stream:
+                        stream.write(b'{"type":"event_msg","payload":{"type":"token_count"}}\n')
+                    return read(*args, **kwargs)
+
+                try:
+                    with patch.object(self.store, 'history', side_effect=growing):
+                        _, partial, _, _ = bridge._sync_history_source(session, mode, options)
+                    self.assertEqual(limits, [2])
+                    self.assertFalse(partial['historyComplete'])
+                    self.assertEqual([row['id'] for row in partial['turns']], ['edited'])
+                finally:
+                    archive.rename(self.root)
+                _, restored, _, _ = bridge._sync_history_source(session, mode, options)
+                self.assertTrue(restored['historyComplete'])
+                self.assertEqual([row['id'] for row in restored['turns']], ['earlier', 'keep', 'edited'])
+
+    def test_complete_saved_source_stops_expanding_until_the_partial_owner_has_a_matching_edge(self):
+        from bridge.app.service import Bridge, LiveSession
+
+        bridge = Bridge.__new__(Bridge)
+        bridge.store, bridge.host = self.store, 'local'
+        bridge._check_desktop_snapshot = lambda *_: None
+        bridge._access = lambda *_: {}
+        owner = {'id': 'tool', 'type': 'commandExecution', 'command': 'check'}
+        question = {'type': 'userMessage', 'id': 'q', 'content': [{'type': 'text', 'text': 'original'}]}
+        for source in ('native-index', 'rollout'):
+            for mode, options in [('recent', {}), ('body', {'key': 'old'}), ('process', {'key': 'old'}),
+                                  ('older', {'before': 'old'}), ('range', {'start': 'old', 'end': 'other'})]:
+                with self.subTest(mode=mode, source=source):
+                    session = LiveSession(self.thread)
+                    session.connected, session.owner = True, 'desktop-agent'
+                    session.state = {'id': self.thread, 'turnsPagination': {'hasLoadedOldest': False},
+                                     'turns': [{'turnId': 'edited', 'status': 'inProgress', 'items': [owner],
+                                                'itemsPagination': {'hasLoadedOldest': False}}]}
+                    reads = []
+                    matched = False
+                    def revision(_):
+                        return [1, 2, len(reads) + 10, 1, 1]
+                    def read(sid, **kw):
+                        reads.append(kw)
+                        self.assertLessEqual(len(reads), 3, 'expanding past the start of the complete saved source')
+                        return {'id': sid, '_historyRevision': revision(sid), 'historyReadSource': source,
+                                'turnsPagination': {'hasLoadedOldest': True},
+                                'turns': [{'turnId': 'edited', 'status': 'inProgress',
+                                           'items': [question, owner if matched else {**owner, 'id': 'other'}]}]}
+                    with (patch.object(self.store, 'history_revision', side_effect=revision),
+                          patch.object(self.store, 'history', side_effect=read)):
+                        _, partial, _, _ = bridge._sync_history_source(session, mode, options)
+                        self.assertEqual(len(reads), 1)
+                        self.assertFalse(partial['turns'][0]['itemsComplete'])
+                        matched = True
+                        reads.append('tick')
+                        _, recovered, _, _ = bridge._sync_history_source(session, mode, options)
+                        self.assertEqual(len(reads), 3)
+                        self.assertEqual([r['id'] for r in recovered['turns'][0]['messages']], ['q', 'tool'])
+
     @unittest.skipUnless(sys.platform.startswith('linux'), 'Requires a file change clock independent of mtime')
     def test_same_length_parent_rewrite_with_restored_mtime_invalidates_pinned_reads(self):
         original = self.root.stat()

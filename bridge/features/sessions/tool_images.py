@@ -82,6 +82,32 @@ def json_size_within(value, limit, *, ensure_ascii):
     return size
 
 
+def _stored_leaves(value):
+    if isinstance(value, StoredString):
+        yield value
+    elif isinstance(value, (dict, list, tuple)):
+        for part in value.values() if isinstance(value, dict) else value:
+            yield from _stored_leaves(part)
+
+
+def _unscanned_size(value, limit):
+    if isinstance(value, str):
+        return value.chars if isinstance(value, StoredString) else len(value)
+    size = json_size_within(value, limit, ensure_ascii=False)
+    if size is None:
+        return None
+    # JSONEncoder sees only the preview. Reject oversized tails before reading them
+    # and count escaping for the remaining, bounded characters.
+    for text in _stored_leaves(value):
+        if text.chars - len(text) > limit - size:
+            return None
+        tail = text.slice(len(text), text.chars)
+        size += len(json.dumps(tail, ensure_ascii=False)) - 2
+        if size > limit:
+            return None
+    return size
+
+
 def decode_tool_image(data, mime):
     if (not isinstance(mime, str) or mime not in RASTER_TYPES or not isinstance(data, str)
             or len(data) > ((MAX_IMAGE_BYTES + 2) // 3) * 4):
@@ -159,7 +185,7 @@ def complete_clipped_image(data, mime, saved_images):
     return matches[0] if len(matches) == 1 else data
 
 
-def inspect_tool_images(output, *, remember=None, saved_images=()):
+def inspect_tool_images(output, *, remember=None, saved_images=(), image_storage=None):
     """Return sanitized output, verified images and evidence an image was present."""
     images, seen_data = [], {}
     total = nodes = parsed_chars = kept = 0
@@ -172,8 +198,7 @@ def inspect_tool_images(output, *, remember=None, saved_images=()):
         nonlocal kept, exhausted
         if not exhausted:
             try:
-                size = len(value) if isinstance(value, str) else json_size_within(
-                    value, MAX_UNSCANNED_CHARS - kept, ensure_ascii=False)
+                size = _unscanned_size(value, MAX_UNSCANNED_CHARS - kept)
             except (TypeError, ValueError, RecursionError):
                 size = None
             if size is not None and kept + size <= MAX_UNSCANNED_CHARS:
@@ -241,9 +266,16 @@ def inspect_tool_images(output, *, remember=None, saved_images=()):
         seen_data[key] = identifier
         if identifier not in (image['desktopId'] for image in images):
             total += decoded_size
+            if image_storage is not None and not stored:
+                # An escaped JSON result can yield an image only after parsing and validation.
+                retained = image_storage.retain_image(data)
+                if retained is not None:
+                    offset, digest = retained
+                    data = _StoredImage(StoredString(data[:256], image_storage, offset, len(data),
+                                                     len(data), digest, [(i, i) for i in range(0, len(data), 65536)]))
             images.append({'type': 'toolImage', 'desktopId': identifier, 'mime': mime,
                            'name': 'Image ' + str(len(images) + 1) + '.' + RASTER_TYPES[mime], 'data': data})
-            if remember is not None and raw is not None:
+            if remember is not None and raw is not None and isinstance(data, str):
                 remember(identifier, mime, data, raw)
         return {'type': 'image', 'mimeType': mime, 'preview': identifier}
 
@@ -310,7 +342,12 @@ def inspect_tool_images(output, *, remember=None, saved_images=()):
             clean['_meta'] = surface_meta(value['_meta'])
         return clean
 
-    clean = walk(output)
+    try:
+        clean = walk(output)
+    finally:
+        # Break the recursive closure immediately so it cannot keep image bytes
+        # or an entire history file alive until the next cyclic collection.
+        del walk
     return clean, images, has_image_content
 
 

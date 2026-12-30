@@ -449,6 +449,11 @@ def join_text(parts):
     return _store_text(chunks())
 
 
+def store_text(text):
+    """Index a single rendered detail for subsequent character-range reads."""
+    return _store_text(text[i:i + 65536] for i in range(0, len(text), 65536))
+
+
 def _store_text(chunks):
     storage = _Storage()
     index, preview = [(0, 0)], ''
@@ -464,5 +469,6 @@ def _store_text(chunks):
         digest.update(chunk)
         chars += len(text)
         size += len(chunk)
+    storage.file.flush()
     storage.end = size
     return StoredString(preview, storage, 0, size, chars, digest.hexdigest(), index)

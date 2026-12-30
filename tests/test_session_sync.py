@@ -1569,6 +1569,55 @@ class CodexProviderSyncTests(unittest.TestCase):
                 orders.extend(row['order'] for row in page['rows'])
         self.assertEqual(orders, list(range(total)))
 
+    def test_large_saved_process_reopens_command_and_screenshot_in_order_after_reconnect(self):
+        import sqlite3
+        from contextlib import closing
+        from test_tool_images import PNG, image
+
+        thread = test_bridge.THREAD
+        rollout = self.root / 'sessions/fixture.jsonl'
+        rollout.write_text('')
+        body = '작업 기록 🖥' * 5000
+        items = [
+            {'id': 'q', 'type': 'userMessage', 'content': [{'type': 'text', 'text': 'original'}]},
+            {'id': 'shot', 'type': 'mcpToolCall', 'server': 'cua_repl', 'tool': 'js',
+             'arguments': {'title': '화면 확인'}, 'result': {'content': [
+                 {'type': 'text', 'text': 'capture-' + body}, image()]}},
+            *({'id': str(i), 'type': 'commandExecution', 'command': str(i),
+               'aggregatedOutput': f'output-{i}-' + body} for i in range(24)),
+            {'id': 'a', 'type': 'agentMessage', 'text': 'answer'}]
+        with closing(sqlite3.connect(self.root / 'thread_history_1.sqlite')) as db, db:
+            db.executescript("""
+                CREATE TABLE thread_items(thread_id,turn_id,rollout_ordinal,item_json);
+                CREATE TABLE thread_turns(thread_id,turn_id,status,error_json,started_at,first_user_item_id);
+                CREATE TABLE thread_history_projection_state(thread_id,next_rollout_byte_offset);
+            """)
+            db.execute('INSERT INTO thread_history_projection_state VALUES(?,?)', (thread, 0))
+            db.execute('INSERT INTO thread_turns VALUES(?,?,?,?,?,?)', (thread, 't', 'completed', None, 1, 'q'))
+            db.executemany('INSERT INTO thread_items VALUES(?,?,?,?)',
+                           ((thread, 't', i, json.dumps(item, ensure_ascii=False)) for i, item in enumerate(items)))
+        read = lambda mode, **kw: self.bridge.timeline_read(thread, 'sync', sync_mode=mode, **kw)
+        stats = []
+        self.bridge.store.read_stats = lambda **values: stats.append(values)
+        for _ in range(2):
+            recent = read('recent')
+            self.assertEqual([r['text'] for r in recent['rows'] if sync.primary(r)], ['original', 'answer'])
+            group = recent['turns'][0]['processes'][0]['key']
+            page = read('process', key=group, limit=50)
+            self.assertEqual([row['order'] for row in page['rows']], list(range(25)))
+            for row in page['rows'][:2]:
+                detail = read('body', key=row['key'], version=row['version'])
+                if row['order'] == 0:
+                    self.assertEqual(len(detail['attachments']), 1)
+                    self.assertNotIn(PNG, json.dumps(detail))
+                    self.assertIn('capture-', detail['text'])
+                else:
+                    self.assertIn('output-0-', detail['text'])
+            json.dumps([recent, page], ensure_ascii=False)
+            self.assertGreater(self.bridge.performance_counts()['timeline_rows'], 0)
+            self.bridge.live.clear()
+        self.assertTrue(any(sample.get('spill_bytes') for sample in stats))
+
     def test_partial_owner_turn_joins_saved_prefix_without_restoring_an_obsolete_answer(self):
         from bridge.app.service import LiveSession
 

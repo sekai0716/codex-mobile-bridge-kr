@@ -13,7 +13,7 @@ from bridge.clients.codex.ipc_json import StoredString, join_text, json_body
 from bridge.features.sessions.activity import (automation_result, command_info, function_message, generated_image_path, lines, memory_sources,
                                                native_activity, readable, records, visible_items)
 from bridge.features.sessions.tool_images import inspect_tool_images, label_computer_use
-from bridge.features.sessions.store import (items_array, native_diff_file_changes, native_file_changes,
+from bridge.features.sessions.store import (SavedBody, items_array, map_body_parts, native_diff_file_changes, native_file_changes,
                                            native_patch_counts, native_turn_file_changes, request_id)
 
 
@@ -284,6 +284,67 @@ def set_tool_attachments(row, images, has_image_content):
             row['computerUse'].pop('imageUnavailable', None)
 
 
+def _restore_part(value, _field):
+    if not isinstance(value, SavedBody):
+        return value
+    if value.image_prefix is not None:
+        return StoredString(value.image_prefix, value.storage, value.offset, value.size,
+                            value.chars, value.digest, [(i, i) for i in range(0, value.size, 65536)])
+    return value.unpack()
+
+
+def _inspect_result(source, inspect, *, content=None, saved_images=(), preview=False):
+    storage = None
+    image_candidates = {}
+
+    def restore(value, field):
+        nonlocal storage
+        if not isinstance(value, SavedBody):
+            return value
+        storage = value.storage
+        if preview and value.image_prefix is None and not value.maybe_json:
+            return ''
+        restored = _restore_part(value, field)
+        if isinstance(restored, StoredString):
+            image_candidates[id(restored)] = value
+        return restored
+
+    # Each field has its own nesting budget, independent of this display envelope.
+    combined = isinstance(content, list) and content is not source
+    output = map_body_parts(source, restore)
+    if combined:
+        output = {'result': output, 'content': map_body_parts(content, restore)}
+    if storage is not None:
+        # Do not duplicate file-backed tool outputs in the shared in-memory cache.
+        clean, images, present = inspect_tool_images(output, saved_images=saved_images, image_storage=storage)
+    else:
+        clean, images, present = inspect(output, saved_images=saved_images)
+    if combined:
+        clean = clean['result']
+    if image_candidates and not preview:
+        # Resource URLs outside a recognized image block are ordinary public JSON.
+        clean = map_body_parts(clean, lambda v, _: image_candidates[id(v)].unpack() if id(v) in image_candidates else v)
+    return clean, images, present
+
+
+def _tool_result(item, inspect, saved_images=(), *, preview=False):
+    source = item.get('result')
+    if source is None:
+        source = item.get('error') or item.get('contentItems', item.get('content', ''))
+    return _inspect_result(source, inspect, content=item.get('content'), saved_images=saved_images, preview=preview)
+
+
+def reasoning_parts(item):
+    """Use the same nonblank blocks for the process preview and its full detail."""
+    for field in ('summary', 'content'):
+        values = item.get(field)
+        if isinstance(values, list):
+            parts = [part for part in values if isinstance(part, str) and part and not part.isspace()]
+            if parts:
+                return parts
+    return []
+
+
 def normalize_item(item, *, image_cache=None, include_body=True, parent_id=None, saved_images=(),
                    retain_transfer_attachments=False):
     kind = item.get("type", "unknown")
@@ -314,6 +375,9 @@ def normalize_item(item, *, image_cache=None, include_body=True, parent_id=None,
             if saved_images:
                 set_tool_attachments(row, saved_images, True)
         return row
+    if kind in ('function_call_output', 'custom_tool_call_output') and 'output' in item:
+        # A legacy result with no paired call uses the original JSON display.
+        item = {**item, 'output': map_body_parts(item['output'], lambda v, _: v.unpack() if isinstance(v, SavedBody) else v)}
     if kind in ("userMessage", "steeringUserMessage"):
         if kind == "steeringUserMessage":
             item = {**item, "content": item.get("input", [])}
@@ -351,11 +415,11 @@ def normalize_item(item, *, image_cache=None, include_body=True, parent_id=None,
         row.update(role='activity', title=title, text=lines(item.get('revisedPrompt'), readable(item.get('failure'))))
         if path := generated_image_path(item):
             row['attachments'] = [{'type': 'localImage', 'path': path, 'name': ntpath.basename(path)}]
-        elif isinstance(src := item.get('src'), str) and src.startswith('data:image/'):
-            header, _, data = src.partition(',')
-            if header.endswith(';base64'):
+        elif isinstance(src := _restore_part(item.get('src'), 'url'), str) and src.startswith('data:image/'):
+            comma = src.find(',')
+            if comma >= 0 and src.endswith(';base64', 0, comma):
                 inspect = image_cache.inspect if image_cache is not None else inspect_tool_images
-                _, images, present = inspect({'type': 'image', 'mimeType': header[5:-7], 'data': data})
+                _, images, present = inspect({'type': 'image', 'image_url': src})
                 set_tool_attachments(row, images, present)
     elif kind in ("ImageView", "imageView"):
         raw = item.get("path", "")
@@ -374,14 +438,12 @@ def normalize_item(item, *, image_cache=None, include_body=True, parent_id=None,
         if path:
             row["attachments"] = [{"type": "localImage", "path": path, "name": Path(path).name}]
     elif kind == "reasoning":
-        summary = [x for x in item.get("summary", []) if isinstance(x, str) and x.strip()] if isinstance(item.get("summary"), list) else []
-        # Third-party Responses backends often leave `summary` empty and put the
-        # chain of thought in `content` only. Fall back to it so the row is not
-        # an expandable but visually empty panel.
-        content = [x for x in item.get("content", []) if isinstance(x, str) and x.strip()] if isinstance(item.get("content"), list) else []
-        row.update(role="activity", title="추론 요약", text=join_text(summary or content))
+        row.update(role="activity", title="추론 요약", text=join_text(reasoning_parts(item)))
     elif kind == "commandExecution":
-        row.update(role="activity", title="명령을 실행하다", text=item.get("command", ""), output=item.get("aggregatedOutput", ""), exitCode=item.get("exitCode"))
+        output = item.get('aggregatedOutput', '')
+        row.update(role="activity", title="명령을 실행하다", text=item.get("command", ""),
+                   output=output.unpack() if isinstance(output, SavedBody) else output,
+                   exitCode=item.get("exitCode"))
         metadata, operations = command_info(item)
         if metadata:
             row['commandInfo'] = metadata
@@ -422,15 +484,7 @@ def normalize_item(item, *, image_cache=None, include_body=True, parent_id=None,
                    activityFiles=[{key: change[key] for key in ('path', 'added', 'removed')} for change in changes])
     elif kind in ("mcpToolCall", "dynamicToolCall"):
         inspect = image_cache.inspect if image_cache is not None else inspect_tool_images
-        source = item.get("result")
-        if source is None:
-            source = item.get("error") or item.get("contentItems", item.get("content", ""))
-        content = item.get("content")
-        if isinstance(content, list) and content is not source:
-            clean, images, has_image_content = inspect({"result": source, "content": content}, saved_images=saved_images)
-            output = clean["result"]
-        else:
-            output, images, has_image_content = inspect(source, saved_images=saved_images)
+        output, images, has_image_content = _tool_result(item, inspect, saved_images)
         row.update(role="activity", title=" · ".join(str(x) for x in (item.get("server"), item.get("tool", item.get("toolName"))) if x),
                    text=json_body(item.get("arguments", item.get("input", {}))), output=json_body(output))
         tool = item.get('tool') or item.get('toolName')
@@ -679,7 +733,7 @@ def default_chat_title(state):
 
 
 def normalize_state(state, connected=True, *, image_cache=None, item_limit=None, process_bodies=True,
-                    retain_transfer_attachments=False, saved_image_calls=None):
+                    retain_transfer_attachments=False, saved_image_calls=None, saved_previews=False):
     turns = ordered_turns(state)
     # Select bodies before normalization (tool results can contain megabytes).
     # The original state remains intact for revisions, approvals and commands.
@@ -767,10 +821,14 @@ def normalize_state(state, connected=True, *, image_cache=None, item_limit=None,
                     calls[message['id']] = message
             elif kind in ('function_call_output', 'custom_tool_call_output') and item.get('call_id') in calls:
                 if not process_bodies:
-                    calls[item['call_id']]['_detailSource'].append(item)
+                    call = calls[item['call_id']]
+                    call['_detailSource'].append(item)
+                    if saved_previews:
+                        _, images, present = _inspect_result(item.get('output', ''), inspect_tool_images, preview=True)
+                        set_tool_attachments(call, images, present)
                     continue
                 inspect = image_cache.inspect if image_cache is not None else inspect_tool_images
-                output, images, has_image_content = inspect(item.get('output', ''))
+                output, images, has_image_content = _inspect_result(item.get('output', ''), inspect)
                 call = calls[item['call_id']]
                 call['output'] = output if isinstance(output, str) else json_body(output)
                 if call.get('computerUse'):
@@ -784,9 +842,13 @@ def normalize_state(state, connected=True, *, image_cache=None, item_limit=None,
                 saved_images = ()
                 if saved_image_calls and tool_counts.get(item.get('id')) == 1:
                     saved_images = saved_image_calls.get((turn.get('turnId'), item.get('id'))) or ()
-                message = normalize_item(item, image_cache=image_cache, include_body=process_bodies,
+                message = normalize_item(item, image_cache=image_cache,
+                                         include_body=process_bodies or (saved_previews and kind == 'imageGeneration'),
                                          parent_id=state.get('id', state.get('sessionId')), saved_images=saved_images,
                                          retain_transfer_attachments=retain_transfer_attachments)
+                if saved_previews and not process_bodies and kind in ('mcpToolCall', 'dynamicToolCall'):
+                    _, images, present = _tool_result(item, inspect_tool_images, preview=True)
+                    set_tool_attachments(message, images, present)
             identifier = review_tool_id(item)
             if identifier and tool_counts.get(identifier) == 1 and identifier in reviews:
                 review_records = list(reviews[identifier].values())

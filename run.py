@@ -18,6 +18,7 @@ from bridge.features.auth.auth import password_record, INITIAL_CREDENTIAL_NAMES,
 from bridge.api.httpd import GatewayServer
 from bridge.app.lifecycle import GatewayControl
 from bridge.app.service import Bridge
+from bridge.diagnostics import gateway_metrics
 from bridge.features.network.tunnel import QuickTunnel
 from bridge.features.network.ssh_tunnel import SSHTunnel
 from bridge.features.notifications.addresses import AddressNotifications, ready_url, gateway_ready, entry_urls
@@ -302,6 +303,7 @@ def main(connections=None, connection_secrets=None, *, defer_legacy_credentials=
             monitor.network_changed = lambda: notify_route_rechecks(route_rechecks)
         for listener in servers:
             listener.connection_discovery = discovery
+        gateway_metrics.start(args.config.parent, bridge.performance_counts)
         notifications.start()
         address_notifications.start()
         monitor.start()
@@ -316,6 +318,7 @@ def main(connections=None, connection_secrets=None, *, defer_legacy_credentials=
     except KeyboardInterrupt:
         pass
     finally:
+        gateway_metrics.close()
         for listener, thread in listener_threads:
             listener.shutdown()
             thread.join()

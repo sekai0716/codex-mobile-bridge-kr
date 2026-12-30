@@ -48,20 +48,31 @@ def verify(home, db, snapshot):
         raise ValueError('聊天历史已经变化，请重新准备传输')
 
 
-def turns(home, snapshot, limit=None, after=-1):
+def turns(home, snapshot, limit=None, after=-1, *, decode=None):
     """Release every bounded read transaction before projecting or yielding content."""
     cursor = after
     pending = None
     sid, end = snapshot['id'], snapshot['end']
+    def display_row(row):
+        if decode is None:
+            return row
+        return {'turn_id': row['turn_id'], 'item_id': row['item_id'], 'rollout_ordinal': row['rollout_ordinal'],
+                'item': decode(row['item_json'])}
+
     while True:
         with connection(home) as db:
             verify(home, db, snapshot)
             columns = 'turn_id,item_id,rollout_ordinal,item_json'
             if limit is not None:
-                rows = db.execute('SELECT ' + columns + ' FROM thread_items WHERE thread_id=? AND rollout_ordinal<=? '
-                                  'ORDER BY rollout_ordinal DESC LIMIT ?', (sid, end, limit + 1)).fetchall()
-                more = len(rows) > limit
-                rows = list(reversed(rows[:limit]))
+                query = db.execute('SELECT ' + columns + ' FROM thread_items WHERE thread_id=? AND rollout_ordinal<=? '
+                                   'ORDER BY rollout_ordinal DESC LIMIT ?', (sid, end, limit + 1))
+                rows, more = [], False
+                for row in query:
+                    if len(rows) == limit:
+                        more = True
+                        break
+                    rows.append(display_row(row))
+                rows.reverse()
             else:
                 rows = db.execute('SELECT ' + columns + ' FROM thread_items WHERE thread_id=? AND rollout_ordinal>? '
                                   'AND rollout_ordinal<=? ORDER BY rollout_ordinal LIMIT 128', (sid, cursor, end)).fetchall()
@@ -83,7 +94,7 @@ def turns(home, snapshot, limit=None, after=-1):
         if not rows:
             break
         if initial is not None:
-            rows.insert(0, initial)
+            rows.insert(0, display_row(initial))
         for index, row in enumerate(rows):
             tid = row['turn_id']
             if pending is None or pending['turnId'] != tid:
@@ -94,7 +105,7 @@ def turns(home, snapshot, limit=None, after=-1):
                            'turnStartedAtMs': header['started_at'] * 1000 if header.get('started_at') else None,
                            'turnCompletedAtMs': header['completed_at'] * 1000 if header.get('completed_at') else None, '_firstUserItemId': header.get('first_user_item_id'),
                            '_itemsComplete': not (more and index == 0), 'items': []}
-            item = json.loads(row['item_json'])
+            item = row['item'] if limit is not None and decode is not None else json.loads(row['item_json'])
             if not isinstance(item, dict) or not isinstance(item.get('type'), str):
                 raise ValueError('原生历史消息格式不可读取')
             pending['items'].append(item)
@@ -108,8 +119,8 @@ def turns(home, snapshot, limit=None, after=-1):
         yield pending
 
 
-def history(home, meta, snapshot, limit):
-    saved = list(turns(home, snapshot, limit))
+def history(home, meta, snapshot, limit, *, decode=None):
+    saved = list(turns(home, snapshot, limit, decode=decode))
     return {'id': snapshot['id'], 'title': meta.get('name') or meta.get('title'), 'cwd': meta['cwd'],
             'modelProvider': meta.get('model_provider'), 'latestModel': meta.get('model'), 'turns': saved,
             'turnsPagination': {'hasLoadedOldest': snapshot['signature'][0] <= limit}, 'requests': [],

@@ -1,5 +1,6 @@
 """Read-only discovery and history for existing Codex chats."""
 import copy
+import hashlib
 import uuid
 import re
 import os
@@ -12,11 +13,150 @@ import shlex
 import shutil
 import sqlite3
 import tempfile
+import time
 from contextlib import closing, contextmanager, ExitStack
 from pathlib import Path
 
 ROLLOUT_TIME_BYTES = 2 * 1024 * 1024
 LIVE_ROLLOUT_BYTES = 64 * 1024
+
+
+def map_body_parts(value, convert, depth=0, field=None):
+    """Copy only changed branches of recognized tool result envelopes."""
+    if isinstance(value, (SavedBody, str)):
+        return convert(value, field)
+    if depth == 8:
+        return value
+    result = value
+    if isinstance(value, dict):
+        keys = ('text', 'content', 'contentItems', 'result', 'data', 'image_url', 'imageUrl',
+                'url', '_meta', 'codex/toolSurface', 'screenshot')
+    elif isinstance(value, list):
+        keys = range(len(value))
+    else:
+        return value
+    for key in keys:
+        if isinstance(value, dict) and key not in value:
+            continue
+        image_data = key == 'data' and value.get('type') in ('image', 'image_url', 'output_image', 'input_image', 'inputImage')
+        part = map_body_parts(value[key], convert, depth + 1, 'image_data' if image_data else key)
+        if part is not value[key]:
+            if result is value:
+                result = value.copy()
+            result[key] = part
+    return result
+
+
+class SavedBody:
+    """A local display value. Never part of an IPC snapshot or the SSH protocol."""
+
+    __slots__ = ('storage', 'offset', 'size', 'digest', 'chars', 'image_prefix', 'maybe_json')
+
+    def __init__(self, storage, offset, raw, chars, image_prefix, maybe_json):
+        self.storage, self.offset = storage, offset
+        self.size, self.chars = len(raw), chars
+        self.digest = hashlib.sha256(raw).hexdigest()
+        self.image_prefix = image_prefix
+        self.maybe_json = maybe_json
+
+    def __deepcopy__(self, memo):
+        return self
+
+    def __eq__(self, other):
+        return isinstance(other, SavedBody) and self.digest == other.digest
+
+    def unpack(self):
+        with self.storage.lock:
+            self.storage.file.seek(self.offset)
+            raw = self.storage.file.read(self.size)
+        if len(raw) != self.size:
+            raise OSError('Incomplete saved activity body')
+        return raw.decode('utf-8', errors='surrogatepass')
+
+
+class _HistoryBodies:
+    """One private, automatically removed file per large read, shared by its views."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.file = None
+        self.size = self.resident = 0
+        self.image_offsets = {}
+        self.unavailable = False
+
+    def __del__(self):
+        if self.file is not None:
+            self.file.close()
+
+    def _append(self, raw):
+        offset = self.size
+        if self.file is None:
+            self.file = tempfile.TemporaryFile(buffering=0)
+        else:
+            self.file.seek(offset)
+        if self.file.write(raw) != len(raw):
+            raise OSError('Incomplete saved activity write')
+        self.size += len(raw)
+        return offset
+
+    def retain_image(self, data):
+        """Share validated image bytes extracted from JSON strings between projections."""
+        if len(data) <= 4096:
+            return None
+        raw = data.encode('ascii')
+        digest = hashlib.sha256(raw).hexdigest()
+        with self.lock:
+            offset = self.image_offsets.get(digest)
+            if offset is None:
+                if self.unavailable:
+                    return None
+                try:
+                    offset = self._append(raw)
+                except OSError:
+                    self.unavailable = True
+                    return None
+                self.image_offsets[digest] = offset
+        return offset, digest
+
+    def _store(self, text, field):
+        if type(text) is not str or len(text) <= 4096 or self.unavailable:
+            return text
+        # 짧은 최근 조회는 디스크를 쓰지 않는다. 큰 조회의 긴 본문만 상세 열기까지 분리한다.
+        self.resident += sys.getsizeof(text)
+        if self.resident <= 1024 * 1024:
+            return text
+        raw = text.encode('utf-8', errors='surrogatepass')
+        try:
+            with self.lock:
+                offset = self._append(raw)
+        except OSError:
+            # 이미 보관한 본문은 유지하고 이번 조회의 나머지는 원래 문자열로 둔다.
+            self.unavailable = True
+            return text
+        # ASCII 이미지의 문자와 바이트 위치는 같다. 기존 IPC 이미지 판독기를 재사용한다.
+        image = text.isascii() and (field == 'image_data'
+                                    or field in ('url', 'image_url', 'imageUrl') and text.startswith('data:image/'))
+        prefix = text[:256].lstrip()
+        return SavedBody(self, offset, raw, len(text), text[:256] if image else None,
+                         not prefix or prefix.startswith(('{', '[')))
+
+    def add(self, item):
+        if item.get('type') == 'imageGeneration':
+            src = item.get('src')
+            if type(src) is str and src.startswith('data:image/'):
+                item['src'] = self._store(src, 'url')
+            return
+        if item.get('type') == 'commandExecution':
+            fields = ('aggregatedOutput',)
+        elif item.get('type') in ('function_call_output', 'custom_tool_call_output'):
+            fields = ('output',)
+        elif item.get('type') in ('mcpToolCall', 'dynamicToolCall') and item.get('tool') != 'automation_update':
+            fields = ('result', 'content', 'contentItems')
+        else:
+            return
+        for field in fields:
+            if field in item:
+                item[field] = map_body_parts(item[field], self._store)
 
 
 def _rollout_revision(stat):
@@ -653,10 +793,12 @@ class SessionStore:
     CLI_ORIGINATORS = ('codex-tui', 'codex_cli_rs', 'codex_exec', 'codex-mobile-bridge-cli',
                        'codex_mobile_bridge_wsl', 'codex_mobile_bridge')
 
-    def __init__(self, codex_home, source='all'):
+    def __init__(self, codex_home, source='all', *, compact_history=False, read_stats=None):
         if source not in ('all', 'desktop', 'cli', 'ide'):
             raise ValueError('알 수 없는 세션 소스')
         self.source = source
+        self.compact_history = compact_history
+        self.read_stats = read_stats
         self.home = Path(codex_home).resolve()
         self.history_cache = OrderedDict()
         self.input_time_cache = OrderedDict()
@@ -1281,7 +1423,8 @@ class SessionStore:
         extras = [name for name in ('item_id', 'item_type', 'started_at_ms', 'completed_at_ms') if name in columns]
         if metadata and not {'item_id', 'item_type'} <= columns:
             return []
-        fields = ['thread_id', 'turn_id', *([] if metadata else ['item_json']), *extras]
+        fields = ['thread_id', 'turn_id', *([] if metadata else ['CAST(item_json AS BLOB) AS item_json']), *extras]
+        bodies = _HistoryBodies() if self.compact_history and not metadata else None
         item_filter = (
             "AND item_type IN ('AgentMessage','agentMessage','assistantMessage','UserMessage','userMessage','steeringUserMessage') "
             if metadata else
@@ -1315,9 +1458,36 @@ class SessionStore:
                 return None
             clause = '' if end is None else 'AND rollout_ordinal < ? AND COALESCE(updated_at_ordinal, rollout_ordinal) < ? '
             args = (segment,) if end is None else (segment, end, end)
-            rows.extend(conn.execute('SELECT ' + ', '.join(fields) + ' FROM thread_items WHERE thread_id=? '
-                                     + clause + item_filter + 'ORDER BY rollout_ordinal DESC LIMIT ?',
-                                     (*args, limit - len(rows))))
+            cursor = conn.execute('SELECT ' + ', '.join(fields) + ' FROM thread_items WHERE thread_id=? '
+                                  + clause + item_filter + 'ORDER BY rollout_ordinal DESC LIMIT ?',
+                                  (*args, limit - len(rows)))
+            raw_size = count = 0
+            prior = bodies.size if bodies else 0
+            for row in cursor:
+                if metadata:
+                    rows.append(row)
+                    continue
+                # 원문을 목록에 모으면 큰 조회에서 JSON 전체와 해석 결과가 동시에 남는다.
+                # 마지막 한 행은 앞쪽 턴이 잘렸는지 판단하는 용도로만 쓴다.
+                raw_size += len(row['item_json'] or b'')
+                count += 1
+                if len(rows) == limit - 1:
+                    rows.append({'turn_id': row['turn_id']})
+                    break
+                item = json.loads(row['item_json'])
+                if not isinstance(item, dict) or not isinstance(item.get('type'), str):
+                    return None
+                if bodies:
+                    bodies.add(item)
+                if item['type'] in ('agentMessage', 'assistantMessage', 'userMessage', 'steeringUserMessage') and item.get('timestamp') is None:
+                    item.update(_indexed_item_clock(row, item.get('id')))
+                if item['type'] == 'CollabAgentToolCall':
+                    item = stored_collab_call(item)
+                rows.append({'thread_id': row['thread_id'], 'turn_id': row['turn_id'], 'item': item})
+            if self.read_stats and not metadata:
+                self.read_stats(index_rows=count, index_bytes=raw_size,
+                                spill_bytes=bodies.size - prior if bodies else 0,
+                                spill_errors=int(bool(bodies and bodies.unavailable)))
             if len(rows) >= limit or not header.get('history_base'):
                 return rows
             base = header['history_base']
@@ -1472,6 +1642,14 @@ class SessionStore:
                 'next': next_offset}
 
     def history(self, thread_id, turn_limit=None, item_limit=None):
+        started = time.monotonic()
+        try:
+            return self._read_history(thread_id, turn_limit, item_limit)
+        finally:
+            if self.read_stats:
+                self.read_stats(reads=1, source_ms=round((time.monotonic() - started) * 1000))
+
+    def _read_history(self, thread_id, turn_limit, item_limit):
         meta = self.get(thread_id)
         path = Path(meta['rollout_path']).resolve()
         if not self._rollout_in_home(path):
@@ -1481,7 +1659,23 @@ class SessionStore:
         except FileNotFoundError:
             index = _retained_index_module()
             snapshot = index.pin(self.home, thread_id)
-            return {**index.history(self.home, meta, snapshot, max(1, int(item_limit or 40))),
+            bodies = _HistoryBodies() if self.compact_history else None
+            count = size = 0
+
+            def decode(raw):
+                nonlocal count, size
+                count += 1
+                size += len(raw.encode('utf-8') if isinstance(raw, str) else raw)
+                item = json.loads(raw)
+                if bodies and isinstance(item, dict):
+                    bodies.add(item)
+                return item
+
+            retained = index.history(self.home, meta, snapshot, max(1, int(item_limit or 40)), decode=decode)
+            if self.read_stats:
+                self.read_stats(index_rows=count, index_bytes=size, spill_bytes=bodies.size if bodies else 0,
+                                spill_errors=int(bool(bodies and bodies.unavailable)))
+            return {**retained,
                     '_historyRevision': _retained_history_revision(snapshot)}
         if item_limit is not None:
             limit = max(1, int(item_limit))
@@ -1553,20 +1747,13 @@ class SessionStore:
                                                 'items': []}
                     return headers[row['turn_id']]
 
-                # 오래된 순서로 해석하면서 큰 JSON 원문을 바로 놓아준다.
+                # 역순으로 읽은 구간을 원래 대화 순서로 조립한다.
                 while rows:
                     row = rows.pop()
                     if row['turn_id'] not in turns:
                         turns[row['turn_id']] = {**header_for(row), 'items': [],
                                                 '_itemsComplete': not (more and row['turn_id'] == omitted_turn)}
-                    item = json.loads(row['item_json'])
-                    if not isinstance(item, dict) or not isinstance(item.get('type'), str):
-                        return None
-                    if item.get('type') in ('agentMessage', 'assistantMessage', 'userMessage', 'steeringUserMessage') and item.get('timestamp') is None:
-                        item.update(_indexed_item_clock(row, item.get('id')))
-                    if item.get('type') == 'CollabAgentToolCall':
-                        item = stored_collab_call(item)
-                    turns[row['turn_id']]['items'].append(item)
+                    turns[row['turn_id']]['items'].append(row['item'])
                 metadata_turns = {}
                 for row in reversed(metadata_rows):
                     if not isinstance(row['item_id'], str) or not row['item_id']:
@@ -1761,6 +1948,8 @@ class SessionStore:
             if cached is not None:
                 self.history_cache.move_to_end(cache_key)
         if cached is not None and _parents_current(cached[0]):
+            if self.read_stats:
+                self.read_stats(cache_hits=1)
             result = copy.deepcopy(cached[1])
             result.update(chat_title_fields(meta.get('name') or meta.get('title')), cwd=meta['cwd'])
             result['modelProvider'] = meta.get('model_provider')
@@ -1772,11 +1961,22 @@ class SessionStore:
         if not os.path.samestat(stat, pinned):
             raise OSError('过程记录已变化，正在更新')
         cacheable = sum(end - start for _, _, start, end in segments) <= 4 * 1024 * 1024
-        result = self._decode_history(thread_id, meta, _records(_history_lines(segments)), complete)
+        bodies = _HistoryBodies() if self.compact_history else None
+        result = self._decode_history(thread_id, meta, _records(_history_lines(segments)), complete, bodies=bodies)
+        if self.read_stats:
+            self.read_stats(rollout_bytes=sum(end - start for _, _, start, end in segments),
+                            spill_bytes=bodies.size if bodies else 0,
+                            spill_errors=int(bool(bodies and bodies.unavailable)))
         # The leaf revision cannot tell us if an inherited segment was restored
         # or replaced. Never retain a window that stopped at a missing parent.
         parents = tuple((path, _rollout_revision(stamp)) for path, stamp, _, _ in segments[:-1])
-        cacheable = cacheable and (complete or segments[0][2] > 0) and _parents_current(parents)
+        # 이미 가장 이른 파일의 처음까지 읽었지만 부모 구간을 찾지 못한 경우다.
+        # 마지막 파일에 새 행이 계속 추가돼도 같은 요청에서 탐색 범위를 늘릴 수 없다.
+        if not complete and segments[0][2] == 0:
+            result['_missingHistoryBase'] = True
+            if self.read_stats:
+                self.read_stats(missing_base=1)
+        cacheable = cacheable and not result.get('_missingHistoryBase') and _parents_current(parents)
         # 조회 중 추가된 내용도 실제로 읽은 파일 버전에만 보관한다.
         revision = _rollout_revision(pinned)
         result['_historyRevision'] = list(revision)
@@ -1784,7 +1984,7 @@ class SessionStore:
         return copy.deepcopy(result) if stored else result
 
     @staticmethod
-    def _decode_history(thread_id, meta, records, complete, join_text=None):
+    def _decode_history(thread_id, meta, records, complete, join_text=None, *, bodies=None):
         items, turns, current = [], [], None
         positions = {}
         completed = set()
@@ -1876,6 +2076,8 @@ class SessionStore:
                     elif item.get('type') not in ('UserMessage', 'AgentMessage', 'FileChange', 'fileChange', 'ImageView', 'imageView'):
                         entry = rollout_activity(item)
                         if entry:
+                            if bodies:
+                                bodies.add(entry)
                             put(entry, done)
                             if (entry['type'] in ('commandExecution', 'dynamicToolCall', 'mcpToolCall')
                                     and isinstance(entry.get('id'), str)):
@@ -1950,7 +2152,10 @@ class SessionStore:
                             continue
                     put(data, True)
                 elif payload.get("type") in ("function_call", "custom_tool_call", "function_call_output", "custom_tool_call_output"):
-                    items.append({"id": payload.get("call_id", str(len(items))), "type": "storedToolEvent", **payload})
+                    entry = {"id": payload.get("call_id", str(len(items))), "type": "storedToolEvent", **payload}
+                    if bodies:
+                        bodies.add(entry)
+                    items.append(entry)
         if typed_calls:
             for turn in turns:
                 turn['items'] = [item for item in turn['items'] if not (item.get('type') in

@@ -88,6 +88,77 @@ class ConversationProjectionTests(unittest.TestCase):
         self.assertEqual(tail['offset'], DETAIL_CHARS)
         self.assertEqual(tail['key'], detail['key'])
 
+    def test_large_detail_eviction_restores_only_the_deferred_source_and_preserves_directory(self):
+        value, _ = self.source(5)
+        timeline = Timeline()
+        timeline.update(value, conversation=True)
+        group = next(row for row in timeline.conversation_rows if row.get('processCursor'))
+        cursor = group['processCursor']
+        initial = timeline.process(cursor, sync=True)
+        for index in (0, 1, 2, 0, 4, 3, 1):
+            row = initial['rows'][index]
+            detail = timeline.detail(row['detailCursor'], version=row['version'])
+            self.assertTrue(detail['text'].startswith('PRIVATE_COMMAND\n\nPRIVATE_OUTPUT'))
+            self.assertNotIn(row['key'], timeline.detail_sources)
+            self.assertGreaterEqual(len(timeline.detail_sources), 3)
+            self.assertEqual(timeline.process(cursor, sync=True), initial)
+
+    def test_opened_detail_never_replaces_the_process_summary_across_sizes_and_storage(self):
+        from bridge.clients.codex.ipc_json import store_text
+
+        for size in (0, 8, 4091, 4092, 600000):
+            for stored in (False, True):
+                with self.subTest(size=size, stored=stored):
+                    output = 's' * size
+                    command = {'type': 'commandExecution', 'id': 'cmd', 'command': 'pwd',
+                               'aggregatedOutput': store_text(output) if stored else output}
+                    items = [command, {'type': 'reasoning', 'summary': ['summary'], 'id': 'summary'},
+                             {'type': 'mcpToolCall', 'id': 'tool', 'tool': 'js', 'result': 'internal text'}]
+                    view = normalize_state({'turns': [{'turnId': 'a', 'items': items}]}, process_bodies=False)
+                    timeline = Timeline()
+                    timeline.update({**view, 'sequence': 1}, conversation=True)
+                    cursor = timeline.conversation_rows[0]['processCursor']
+                    before = timeline.process(cursor, sync=True)
+                    self.assertEqual([row['text'] for row in before['rows']], ['pwd', 'summary', ''])
+                    for row in before['rows']:
+                        timeline.detail(row['detailCursor'], version=row['version'])
+                    self.assertEqual(timeline.process(cursor, sync=True), before)
+
+    def test_stored_summary_preview_is_never_mistaken_for_the_complete_response(self):
+        from bridge.clients.codex.ipc_json import store_text
+
+        summary = 'x' * 20000
+        for parts in ([summary], [store_text(summary)], [store_text('x' * 1200), 'last']):
+            view = normalize_state({'turns': [{'turnId': 'a', 'items': [
+                {'type': 'reasoning', 'id': 's', 'summary': parts}]}]}, process_bodies=False)
+            timeline = Timeline()
+            timeline.update({**view, 'sequence': 1}, conversation=True)
+            cursor = timeline.conversation_rows[0]['processCursor']
+            before = timeline.process(cursor, sync=True)
+            row = before['rows'][0]
+            self.assertTrue(row['truncated'])
+            self.assertEqual(row['text'], summary[:1200])
+            page = timeline.detail(row['detailCursor'], version=row['version'])
+            self.assertTrue(page['text'].startswith(row['text']))
+            self.assertEqual(timeline.process(cursor, sync=True), before)
+
+    def test_whitespace_summary_never_hides_the_real_activity_body(self):
+        for summary, content, expected in (([' '], ['long' * 700], 'long' * 700),
+                                           (['', '\t'], ['short'], 'short'),
+                                           (['', 'one', ' ', 'two'], ['other'], 'one\ntwo')):
+            with self.subTest(summary=summary):
+                view = normalize_state({'turns': [{'turnId': 'a', 'items': [
+                    {'type': 'reasoning', 'id': 's', 'summary': summary, 'content': content}]}]}, process_bodies=False)
+                timeline = Timeline()
+                timeline.update({**view, 'sequence': 1}, conversation=True)
+                cursor = timeline.conversation_rows[0]['processCursor']
+                before = timeline.process(cursor, sync=True)
+                row = before['rows'][0]
+                self.assertEqual(row['truncated'], len(expected) > 1200)
+                self.assertEqual(row['text'], expected[:1200])
+                self.assertEqual(timeline.detail(row['detailCursor'], version=row['version'])['text'], expected)
+                self.assertEqual(timeline.process(cursor, sync=True), before)
+
     def test_native_update_changes_process_revision_without_reclassifying_supplement(self):
         value, _ = self.source(2)
         timeline = Timeline()

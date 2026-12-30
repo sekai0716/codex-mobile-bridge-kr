@@ -8,7 +8,8 @@ import json
 import uuid
 from collections import OrderedDict
 
-from bridge.clients.codex.ipc_json import StoredString
+from bridge.clients.codex.ipc_json import StoredString, store_text
+from bridge.features.sessions.store import SavedBody
 
 PAGE_BYTES = 192 * 1024
 TEXT_PREVIEW = 8000
@@ -38,7 +39,7 @@ def _text_slice(parts, start, end):
 
 
 def _content_identity(value):
-    if isinstance(value, StoredString):
+    if isinstance(value, (StoredString, SavedBody)):
         return {'ipcTextSha256': value.digest, 'chars': value.chars}
     if isinstance(value, str) and len(value) > 4096:
         return {'ipcTextSha256': hashlib.sha256(value.encode(errors='surrogatepass')).hexdigest(), 'chars': len(value)}
@@ -74,6 +75,25 @@ def _message_text(message):
     return tuple(parts) if any(isinstance(part, StoredString) for part in parts) else ''.join(parts)
 
 
+def _process_preview(row, text, sources):
+    """The process directory is independent of whether the user opened its body."""
+    plain = row['role'] in ('assistant', 'reasoning', 'user') or row.get('kind') in ('step', 'reasoning', 'todo/write', 'plan')
+    cap = 1200 if plain else 180
+    if sources and row.get('kind') == 'reasoning':
+        from .model import reasoning_parts
+        # One extra character distinguishes complete summaries from stored previews.
+        parts = reasoning_parts(sources[0])
+        joined = (piece for i, s in enumerate(parts) for piece in (('\n', s) if i else (s,)))
+        text = _text_slice(joined, 0, cap + 1)
+    elif sources and row.get('kind') == 'commandExecution':
+        text = sources[0].get('command') or ''
+    if isinstance(text, StoredString):
+        text = _text_slice((text,), 0, cap + 1)
+    preview = text[:cap].encode()[:cap].decode(errors='ignore') if isinstance(text, str) else ''
+    complete_summary = sources and row.get('kind') == 'reasoning' and text == preview and bool(text)
+    return preview, bool(preview != text or sources and not complete_summary)
+
+
 class Timeline:
     def __init__(self, image_cache=None):
         self.image_cache = image_cache
@@ -84,6 +104,8 @@ class Timeline:
         self.order_origin = 0
         self.details = {}
         self.detail_sources = {}
+        self.opened_previews = {}
+        self.large_detail_sources = OrderedDict()
         self.file_patches = {}
         self.detail_image_evidence = {}
         self.source_attachments = {}
@@ -301,6 +323,8 @@ class Timeline:
                 self.image_views[key] = paths
         self.rows, self.details = rows, details
         self.detail_sources = detail_sources
+        self.opened_previews.clear()
+        self.large_detail_sources.clear()
         self.file_patches = file_patches
         self.initial_users = initial_users
         self.detail_image_evidence.clear()
@@ -402,18 +426,41 @@ class Timeline:
         if position is None:
             raise ValueError('내용이 업데이트되었습니다. 채팅을 다시 열어주세요.')
         row = self.rows[position]
-        if row['key'] in self.detail_sources:
+        key = row['key']
+        text = self.details[key]
+        if key in self.large_detail_sources:
+            self.large_detail_sources.move_to_end(key)
+        elif key in self.detail_sources:
             from .model import normalize_state
-            value = normalize_state({'turns': [{'items': self.detail_sources[row['key']]}]}, image_cache=self.image_cache)['turns'][0]['messages'][0]
-            self.details[row['key']] = _message_text(value)
-            self.detail_sources.pop(row['key'])
+            preview = _process_preview(row, text, self.detail_sources[key])
+            value = normalize_state({'turns': [{'items': self.detail_sources[key]}]}, image_cache=self.image_cache)['turns'][0]['messages'][0]
+            text = _message_text(value)
+            # 긴 출력을 펼친 뒤 전체 문자열을 행마다 남기지 않는다.
+            # 두 작업을 번갈아 읽는 경우까지 다음 페이지를 재사용한다.
+            if type(text) is str and len(text) > 4096:
+                try:
+                    if len(text) > 512 * 1024:
+                        text = store_text(text)
+                except OSError:
+                    # 임시 공간이 없더라도 요청한 페이지와 원본을 유지한다.
+                    pass
+                else:
+                    self.large_detail_sources[key] = self.details[key], self.detail_sources.pop(key)
+                    self.opened_previews[key] = preview
+                    self.details[key] = text
+                    if len(self.large_detail_sources) > 2:
+                        previous, original = self.large_detail_sources.popitem(last=False)
+                        self.details[previous], self.detail_sources[previous] = original
+                        del self.opened_previews[previous]
+            else:
+                self.opened_previews[key] = preview
+                self.details[key] = text
+                self.detail_sources.pop(key)
             if value.get('attachments'):
                 self.detail_image_evidence[row['key']] = [a for a in value['attachments']
                     if a.get('type') == 'toolImage' and a.get('desktopId') and a.get('data')]
                 row['attachments'] = [{k: v for k, v in a.items() if k != 'data'} for a in value['attachments']]
-        if file_index is None:
-            text = self.details[row['key']]
-        else:
+        if file_index is not None:
             patches = self.file_patches.get(row['key'])
             if not patches or type(file_index) is not int or not 0 <= file_index < len(patches[1]) or version != row['version']:
                 raise ValueError('메시지가 변경되었습니다. 다시 열어보세요.')
@@ -462,25 +509,15 @@ class Timeline:
             entry = {field: row[field] for field in fields if field in row}
             entry['detailCursor'] = self.cursor(row['key'])
             key = row['key']
-            entry['hasDetail'] = bool(self.details.get(key) or key in self.detail_sources or row.get('attachments'))
+            entry['hasDetail'] = bool(self.details.get(key) or key in self.detail_sources or key in self.opened_previews
+                                      or row.get('attachments'))
             if sync:
-                text = self.details.get(key, '')
-                sources = self.detail_sources.get(key)
-                if sources and row.get('kind') == 'reasoning':
-                    item = sources[0]
-                    summary = item.get('summary') or item.get('content') or ()
-                    if isinstance(summary, list):
-                        text = '\n'.join(part for part in summary if isinstance(part, str))
-                elif sources and row.get('kind') == 'commandExecution':
-                    text = sources[0].get('command') or ''
-                plain = row['role'] in ('assistant', 'reasoning', 'user') or row.get('kind') in ('step', 'reasoning', 'todo/write', 'plan')
-                cap = 1200 if plain else 180
-                preview = text.encode()[:cap].decode(errors='ignore') if isinstance(text, str) else ''
                 # Opaque tool bodies, image evidence and large payloads remain
                 # on the item detail route. Do not forward unresolved paths.
-                complete_summary = sources and row.get('kind') == 'reasoning' and text == preview and bool(text)
+                preview, truncated = self.opened_previews.get(key) or _process_preview(
+                    row, self.details.get(key, ''), self.detail_sources.get(key))
                 entry.update(order=row['order'] - rows[0]['order'], text=preview,
-                             truncated=bool(preview != text or sources and not complete_summary or row.get('attachments')),
+                             truncated=bool(truncated or row.get('attachments')),
                              **({field: row[field] for field in ('phase', 'turnStartedAt', 'turnCompletedAt', 'turnCompletionKnown', 'model', 'effort') if field in row}))
                 if assistant_output(row):
                     entry.update(model=row.get('model'), effort=row.get('effort'))

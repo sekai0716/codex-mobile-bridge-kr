@@ -363,7 +363,8 @@ def _project_codex_rows(view, sid, uploads, filesystem_local, order):
                 detail = timeline.detail(timeline.cursor(raw['key']), version=raw['version'])
                 attachments = timeline.detail_image_evidence.get(raw['key']) or detail.get('attachments')
             if raw is not row:
-                record['hasDetail'] = bool(timeline.details.get(raw['key']) or attachments)
+                record['hasDetail'] = bool(timeline.details.get(raw['key']) or raw['key'] in timeline.detail_sources
+                                           or attachments)
             candidates = _attachment_sources(attachments or (), uploads=uploads, sid=sid,
                 local_image=filesystem_local and (raw.get('role') == 'user' or raw.get('kind') in ('ImageView', 'imageView')))
             yield record, question_time, _body_parts(timeline, raw), candidates

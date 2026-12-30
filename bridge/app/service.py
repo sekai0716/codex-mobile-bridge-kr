@@ -19,6 +19,7 @@ from types import SimpleNamespace
 from bridge.features.endpoints.registry import codex_list_hosts
 from bridge.app.lifecycle import private_json
 from bridge.resources import source_text
+from bridge.diagnostics import gateway_metrics
 from bridge.features.sessions.offline_delivery import (
     DeliveryBlocked, admit as admit_delivery, fingerprint as delivery_fingerprint, proof as delivery_proof,
     delivery_turn_id, outbox_waiting, require_intent,
@@ -170,6 +171,7 @@ class LiveSession:
         self.state = None
         self.history_state = None
         self.saved_view = None
+        self.saved_view_limit = None
         self.saved_metadata = None
         self.recorded_context_usage = None
         self.context_usage_revision = None
@@ -401,7 +403,8 @@ class LiveSession:
     def set_history(self, state, *, accept=None, revision=None):
         with self.condition:
             limit = self.timeline_limit
-        saved_view = normalize_state(state, False, image_cache=self.tool_image_cache, item_limit=limit)
+        # Keep preview evidence, never an eagerly expanded second copy of the activity window.
+        saved_view = normalize_state(state, False, item_limit=limit, process_bodies=False, saved_previews=True)
         saved_image_calls = {}
         if saved_view.get('id') == self.id:
             for turn in saved_view['turns']:
@@ -454,6 +457,7 @@ class LiveSession:
                         saved_image_calls.setdefault(key, self.saved_image_calls[key])
             first_read = self.saved_view is None
             self.history_state, self.saved_view = state, saved_view
+            self.saved_view_limit = limit
             self.sync_history_revision = revision
             self.saved_metadata = state.get('_historyMetadata') or saved_view
             self.saved_image_calls, self.saved_file_changes = saved_image_calls, saved_file_changes
@@ -591,13 +595,16 @@ class LiveSession:
         saved_prefix = self.saved_view
         if sync_history and self.connected and self.history_state and (not result['historyComplete']
                 or any(turn.get('itemsComplete') is False for turn in result['turns'])):
-            saved_prefix = normalize_state(self.history_state, False, image_cache=self.tool_image_cache, process_bodies=False)
+            saved_prefix = normalize_state(self.history_state, False, image_cache=self.tool_image_cache, process_bodies=process_bodies)
             prepend_saved_process(result['turns'], saved_prefix['turns'])
         if saved_prefix and (not result['historyComplete'] or self.origin in ('cli', 'ide') and self.runtime == 'desktop'):
             saved = saved_prefix['turns']
             turns = result['turns']
             first = next((i for i, turn in enumerate(saved) if turns and turn['id'] == turns[0]['id']), None)
             if not turns or first is not None:
+                if process_bodies and saved_prefix is self.saved_view and self.history_state and (not turns or first):
+                    # Public full views cannot expose private deferred sources from the saved prefix.
+                    saved = normalize_state(self.history_state, False, item_limit=self.saved_view_limit)['turns']
                 result['turns'] = saved[:first] + turns if turns else saved
                 result['historyComplete'] = saved_prefix['historyComplete']
         result["savedHistoryMore"] = bool(self.saved_view and not result["historyComplete"] and not self.saved_view["historyComplete"])
@@ -688,7 +695,8 @@ class Bridge:
         self.notification_boundary = set()
         self.notification_event = threading.Event()
         self.notification_slots = threading.BoundedSemaphore(4)
-        self.store = RemoteStore(alias) if alias else SessionStore(codex_home)
+        self.store = RemoteStore(alias) if alias else SessionStore(codex_home, compact_history=True,
+                                                                  read_stats=gateway_metrics.note)
         self.catalog_reader = RemoteCatalog(alias) if alias else Catalog(codex_home, codex_bin,
             observation_enabled=lambda: self.observation_enabled())
         self.terminals = TerminalManager()
@@ -6203,6 +6211,11 @@ class Bridge:
                                         native_revision=session.revision)
                             break
                     seek_process = local_desktop and mode == 'process' and bool(partial_turns)
+                    # 실시간 턴의 연결 지점이 아직 저장되지 않았거나 부모 파일이 없으면
+                    # 같은 요청에서 더 읽을 수 없다. 화면의 미완료 표시는 그대로 둔다.
+                    if (self.local and refresh and not unavailable and candidate
+                            and (candidate.get('_missingHistoryBase') or self._native_history_complete(candidate))):
+                        break
                     if ((view.get('historyComplete') and not partial_head and not seek_process and not expand_recent_process)
                             or unavailable or unchanged and expanding
                             or (mode == 'recent' and (expected or {}).get('savedHistoryPartial') and not expand_recent_process)):
@@ -6312,7 +6325,24 @@ class Bridge:
         provider, control = observation
         return history_sync.digest([thread_id, provider, control, revision, self._goal_data_revision(), queue_meta])
 
+    def performance_counts(self):
+        counts = {'sessions': len(self.live), 'output_cache_bytes': TOOL_IMAGE_CACHE.output_bytes,
+                  'image_cache_bytes': TOOL_IMAGE_CACHE.image_bytes,
+                  'history_cache_entries': len(getattr(self.store, 'history_cache', ()))}
+        if self.lock.acquire(blocking=False):
+            try:
+                sessions = list(self.live.values())
+            finally:
+                self.lock.release()
+            counts['timeline_rows'] = sum(len(t.rows) for s in sessions
+                                          for t in (s.timeline, s.sync_timeline, s.history_timeline))
+        return counts
+
     def timeline_read(self, thread_id, mode='page', **options):
+        with gateway_metrics.measure(options.get('sync_mode') or mode):
+            return self._measured_timeline_read(thread_id, mode, **options)
+
+    def _measured_timeline_read(self, thread_id, mode='page', **options):
         sync_mode = options.pop('sync_mode', None)
         if sync_mode != 'process':
             return self._read_timeline(thread_id, mode, sync_mode, options)
@@ -6393,8 +6423,10 @@ class Bridge:
         # 클라이언트가 재시도한 뒤에도 수십 초 전 조회가 대기열에 누적되지 않게 한다.
         started = time.monotonic()
         acquired = lock.acquire(timeout=timeout)
+        elapsed = (time.monotonic() - started) * 1000
+        gateway_metrics.note(wait_ms=round(elapsed))
         if trace is not None:
-            trace['wait_ms'] += (time.monotonic() - started) * 1000
+            trace['wait_ms'] += elapsed
         if not acquired:
             raise history_sync.HistoryReadBusy()
         try:
@@ -6428,11 +6460,13 @@ class Bridge:
                 session.history_reads[key] = leader = Future()
         if pending is not None:
             started = time.monotonic()
+            gateway_metrics.note(joined=1)
             try:
                 result = pending.result(timeout=6)
             except FutureTimeoutError as exc:
                 raise history_sync.HistoryReadBusy() from exc
             finally:
+                gateway_metrics.note(wait_ms=round((time.monotonic() - started) * 1000))
                 if trace is not None:
                     trace['path'] = 'joined'
                     trace['wait_ms'] += (time.monotonic() - started) * 1000

@@ -82,7 +82,7 @@ class HistoryTransferTests(unittest.TestCase):
         self.source = HistorySources(self.host, None)
         self.transfer = HistoryTransfer(self.data, self.source)
 
-    def add_turn(self, suffix, *, answer='Answer', attachments=(), complete=True):
+    def add_turn(self, suffix, *, answer='Answer', attachments=(), complete=True, summary='Saved reasoning summary'):
         turn = 'turn-' + suffix
         rows = [
             ('event_msg', {'type': 'task_started', 'turn_id': turn}),
@@ -90,7 +90,7 @@ class HistoryTransferTests(unittest.TestCase):
             ('response_item', {'type': 'message', 'id': 'u-' + suffix, 'role': 'user', 'content': [
                 {'type': 'input_text', 'text': 'Prompt https://example.org/resource [ref](README.md)'}, *attachments]}),
             ('response_item', {'type': 'reasoning', 'id': 'r-' + suffix, 'summary': [
-                {'type': 'summary_text', 'text': 'Saved reasoning summary'}]}),
+                {'type': 'summary_text', 'text': summary}]}),
             ('response_item', {'type': 'message', 'id': 'a-' + suffix, 'role': 'assistant', 'content': [
                 {'type': 'output_text', 'text': answer}]}),
         ]
@@ -128,6 +128,30 @@ class HistoryTransferTests(unittest.TestCase):
         self.assertEqual(item['bytes'], len(raw))
         self.assertEqual(item['version'], hashlib.sha256(raw).hexdigest())
         return bytes(raw)
+
+    def test_large_lazy_process_records_keep_their_detail_flag_and_all_pages(self):
+        from bridge.features.sessions.history_transfer import _project_codex_rows
+        from bridge.features.sessions.model import normalize_state
+
+        body = '긴 본문 🖥' * 5000
+        self.add_turn('long', summary=body)
+        first = self.begin()
+        snapshot = self.ready(first)
+        records = [json.loads(self.fetch(first, row))['messages'][0] for row in snapshot['items'] if row['kind'] == 'record']
+        step = next(item for item in records if item['row'].get('kind') == 'reasoning')
+        self.assertTrue(step['row']['hasDetail'])
+        self.assertEqual(''.join(part['text'] for part in sorted(step['bodyParts'].values(), key=lambda part: part['offset'])), body)
+        view = normalize_state({'id': THREAD, 'turns': [{'turnId': 'long', 'status': 'completed', 'items': [
+            {'id': 'x', 'type': 'commandExecution', 'command': 'cmd', 'aggregatedOutput': body},
+            {'id': 'y', 'type': 'reasoning', 'summary': [body]},
+            {'id': 'z', 'type': 'mcpToolCall', 'tool': 'js', 'result': body}]}]}, process_bodies=False)
+        kinds = []
+        for record, _, parts, _ in _project_codex_rows(view, THREAD, self.uploads, True, 0):
+            if record['kind'] != 'processPage':
+                self.assertTrue(record['hasDetail'])
+                self.assertIn(body, ''.join(part['text'] for part in parts))
+                kinds.append(record['kind'])
+        self.assertEqual(kinds, ['commandExecution', 'reasoning', 'mcpToolCall'])
 
     def test_fixed_manifest_and_exact_versions_resume_across_restart(self):
         self.add_turn('old', answer='完整正文🚀' * 80000)

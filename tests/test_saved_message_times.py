@@ -210,6 +210,399 @@ class RolloutMessageTimeTests(unittest.TestCase):
         self.write(self.records(native_id=None))
         self.assertTrue(self.store._history('thread', self.meta)['turns'][0]['items'][0]['_syntheticId'])
 
+    def test_overlapping_local_pages_do_not_keep_full_index_json_or_expanded_tool_text(self):
+        import tracemalloc
+        from bridge.features.sessions.model import normalize_state
+        from bridge.features.sessions.timeline import Timeline
+
+        self.write([])
+        body = ('한글 로그 🖥\n' * 2048)
+        self.make_index([{'id': str(i), 'type': 'commandExecution', 'command': 'ls',
+                          'aggregatedOutput': body + str(i)} if i % 2 else
+                         {'id': str(i), 'type': 'mcpToolCall', 'tool': 'js', 'server': 'cua_repl',
+                          'arguments': {'title': 'view'}, 'result': {'content': [
+                              {'type': 'text', 'text': body + str(i)}]}} for i in range(96)])
+        original = self.store._indexed_history('thread', self.meta, 96)
+        self.store.compact_history = True
+        tracemalloc.start()
+        try:
+            earlier = self.store._indexed_history('thread', self.meta, 95)
+            latest = self.store._indexed_history('thread', self.meta, 96)
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertLess(peak, 4 * 1024**2)
+        self.assertFalse(earlier['turns'][0]['_itemsComplete'])
+        self.assertEqual([it['id'] for it in earlier['turns'][0]['items']], list(map(str, range(1, 96))))
+        self.assertEqual(normalize_state(original, False), normalize_state(latest, False))
+        timelines = []
+        for state in (original, latest):
+            timeline = Timeline()
+            view = normalize_state(state, False, process_bodies=False)
+            timeline.update({**view, 'sequence': 1}, conversation=True)
+            timelines.append(timeline)
+        self.assertEqual(timelines[0].rows, timelines[1].rows)
+        self.assertEqual(len(timelines[0].rows), 96)
+        for row in timelines[0].rows[:2] + timelines[0].rows[-2:]:
+            key = row['key']
+            for offset in (0, 16000):
+                self.assertEqual(*(t.detail(t.cursor(key), offset=offset)['text'] for t in timelines))
+
+    def test_rollout_large_bodies_are_shared_until_last_reader_and_survive_spool_failure(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from bridge.features.sessions.model import normalize_state
+        from bridge.features.sessions.store import SavedBody
+
+        payloads = [('메시지' + str(n)) * 24000 for n in range(10)]
+        self.write([self.records()[0]] + [
+            {'type': 'event_msg', 'payload': {'type': 'item_completed', 'turn_id': 'turn', 'thread_id': 'thread',
+             'item': {'type': 'CommandExecution', 'id': str(i), 'command': 'check', 'aggregated_output': s}}}
+            for i, s in enumerate(payloads)])
+        self.store.compact_history = True
+        def read():
+            self.store.history_cache.clear()
+            return self.store._history('thread', self.meta)
+        history = read()
+        values = [i['aggregatedOutput'] for i in history['turns'][0]['items']]
+        self.assertIsInstance(values[-2], SavedBody)
+        self.assertIs(values[-1].storage, values[-2].storage)
+        file = values[-1].storage.file
+        duplicate = copy.deepcopy(history)
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            texts = list(pool.map(lambda v: v.unpack(), values[-2:] * 16))
+        self.assertEqual(texts, payloads[-2:] * 16)
+        del history, values
+        self.assertFalse(file.closed)
+        with patch('bridge.features.sessions.store.tempfile.TemporaryFile', side_effect=OSError):
+            self.assertEqual(normalize_state(duplicate, False), normalize_state(read(), False))
+        del duplicate
+        self.assertTrue(file.closed)
+
+    def test_rollout_releases_duplicate_tool_outputs_and_preserves_unpaired_bodies(self):
+        import tracemalloc
+        from bridge.features.sessions.model import normalize_state
+        from bridge.features.sessions.store import _HistoryBodies
+        from test_tool_images import image, PNG
+
+        long = '메모리 🖥' * 4096
+        def records(order):
+            yield self.records()[0]
+            for n in range(64):
+                key = str(n)
+                name = 'custom_tool_call' if n % 2 else 'function_call'
+                yield {'type': 'response_item', 'payload': {'type': name, 'call_id': key, 'name': 'tool'}}
+                item = {'type': 'CommandExecution', 'id': key, 'command': 'check', 'aggregated_output': long + key}
+                typed = {'type': 'event_msg', 'payload': {'type': 'item_completed', 'turn_id': 'turn',
+                                                         'thread_id': 'thread', 'item': item}}
+                if order == 'typed-first':
+                    yield typed
+                output = long + key if n % 2 else [{'type': 'text', 'text': long + key}, image()]
+                yield {'type': 'response_item', 'payload': {'type': name + '_output', 'call_id': key, 'output': output}}
+                if order == 'typed-last':
+                    yield typed
+            yield {'type': 'response_item', 'payload': {'type': 'message', 'role': 'assistant',
+                                                         'content': [{'type': 'output_text', 'text': 'answer'}]}}
+            yield {'type': 'response_item', 'payload': {'type': 'function_call_output', 'call_id': 'orphan',
+                                                        'output': long + 'orphan'}}
+        for order in ('typed-first', 'typed-last', 'raw'):
+            with self.subTest(order=order):
+                expected = self.store._decode_history('thread', self.meta, records(order), True)
+                tracemalloc.start()
+                try:
+                    state = self.store._decode_history('thread', self.meta, records(order), True, bodies=_HistoryBodies())
+                    _, peak = tracemalloc.get_traced_memory()
+                finally:
+                    tracemalloc.stop()
+                self.assertLess(peak, 3 * 1024**2)
+                self.assertEqual(normalize_state(expected, False), normalize_state(state, False))
+                if order == 'raw':
+                    messages = normalize_state(state, False)['turns'][0]['messages']
+                    self.assertEqual(messages[-2]['text'], 'answer')
+                    self.assertIn('orphan', messages[-1]['text'])
+                    self.assertNotIn(PNG, messages[0]['output'])
+
+    def test_large_history_and_opening_every_detail_do_not_retain_the_expanded_transcript(self):
+        import base64
+        import tracemalloc
+        from bridge.features.sessions.model import normalize_state
+        from bridge.features.sessions.timeline import Timeline
+        from test_tool_images import PNG, image
+
+        data = base64.b64encode(base64.b64decode(PNG) + b'x' * 65536).decode()
+        self.write([])
+        self.make_index([{'type': 'mcpToolCall', 'id': str(i), 'server': 'node_repl', 'tool': 'js',
+                          'arguments': {'title': 'view'}, 'result': {'content': [image(data)]}}
+                         if i % 2 else {'type': 'commandExecution', 'id': str(i), 'command': 'cmd',
+                                        'aggregatedOutput': 'x' * 100000 + str(i)} for i in range(96)])
+        self.store.compact_history = True
+        timeline = Timeline()
+        tracemalloc.start()
+        try:
+            state = self.store._indexed_history('thread', self.meta, 96)
+            view = normalize_state(state, False, process_bodies=False)
+            timeline.update({**view, 'sequence': 1}, conversation=True)
+            self.assertLess(tracemalloc.get_traced_memory()[0], 3 * 1024**2)
+            for row in timeline.rows:
+                cursor = timeline.cursor(row['key'])
+                detail = timeline.detail(cursor)
+                if row['kind'] == 'commandExecution':
+                    self.assertTrue(detail['text'].startswith('cmd\n\nx'))
+                    tail = timeline.detail(cursor, offset=99998, version=row['version'])
+                    self.assertTrue(tail['text'].endswith(str(row['order'])))
+                else:
+                    self.assertEqual(len(detail['attachments']), 1)
+                    self.assertNotIn(data, detail['text'])
+                    if row['order'] == 1:
+                        from bridge.features.sessions.tool_images import ToolImageCache
+                        evidence = timeline.detail_image_evidence[row['key']][0]
+                        self.assertEqual(ToolImageCache().preview(evidence), base64.b64decode(data))
+            self.assertLess(tracemalloc.get_traced_memory()[0], 4 * 1024**2)
+        finally:
+            tracemalloc.stop()
+
+    def test_saved_live_window_does_not_retain_expanded_bodies_or_expose_private_references(self):
+        import tracemalloc
+        from bridge.features.sessions.model import normalize_state
+        from test_tool_images import PNG, image
+
+        body = '🖥한글 ' * 10000
+        self.write([])
+        self.make_index([{'id': str(i), 'type': 'commandExecution', 'command': 'pwd',
+                          'aggregatedOutput': body + str(i)} if i % 2 else
+                         {'id': str(i), 'type': 'mcpToolCall', 'tool': 'js', 'arguments': {'title': 'view'},
+                          'result': {'content': [{'type': 'text', 'text': body + str(i)}, image(PNG)]}}
+                         for i in range(40)])
+        self.store.compact_history = True
+        state = self.store._indexed_history('thread', self.meta, 40)
+        session = LiveSession('thread')
+        tracemalloc.start()
+        try:
+            session.set_history(state)
+            self.assertLess(tracemalloc.get_traced_memory()[0], 2 * 1024**2)
+        finally:
+            tracemalloc.stop()
+        self.assertEqual(session.saved_image_calls[('turn', '38')][0]['data'], PNG)
+        expected = [m['output'] for m in normalize_state(state, False)['turns'][0]['messages']]
+        for connected in (False, True):
+            with self.subTest(connected=connected):
+                session.connected = connected
+                session.state = {'id': session.id, 'turns': [], 'turnsPagination': {'hasLoadedOldest': False}}
+                exposed = json.loads(json.dumps(session.view()))
+                self.assertEqual([m['output'] for m in exposed['turns'][0]['messages']], expected)
+                self.assertNotIn('_detailSource', exposed['turns'][0]['messages'][0])
+
+    def test_large_detail_pages_restore_each_output_once_and_survive_temp_space_failure(self):
+        from bridge.features.sessions.model import normalize_state
+        from bridge.features.sessions.store import SavedBody
+        from bridge.features.sessions.timeline import Timeline
+
+        self.write([])
+        body = '한🖥b' * 180000
+        self.make_index([{'id': 'a', 'type': 'commandExecution', 'command': 'cmd', 'aggregatedOutput': body},
+                         {'id': 'b', 'type': 'mcpToolCall', 'tool': 'js', 'result': {'text': body}}])
+        self.store.compact_history = True
+        state = self.store._indexed_history('thread', self.meta, 2)
+        timeline = Timeline()
+        timeline.update({**normalize_state(state, False, process_bodies=False), 'sequence': 1}, conversation=True)
+        messages = normalize_state(state, False)['turns'][0]['messages']
+        for row, message in zip(timeline.rows, messages, strict=True):
+            with self.subTest(kind=row['kind']), patch.object(SavedBody, 'unpack', autospec=True, side_effect=SavedBody.unpack) as unpack:
+                cursor = timeline.cursor(row['key'])
+                offset, pages = 0, []
+                while offset is not None:
+                    page = timeline.detail(cursor, offset=offset, version=row['version'])
+                    pages.append(page['text'])
+                    offset = page['next']
+                self.assertEqual(''.join(pages), message['text'] + '\n\n' + message['output'])
+                self.assertLessEqual(unpack.call_count, 1)
+        timeline.update({**normalize_state(state, False, process_bodies=False), 'sequence': 2}, conversation=True)
+        with patch.object(SavedBody, 'unpack', autospec=True, side_effect=SavedBody.unpack) as unpack:
+            for offset in (0, 16000, 32000):
+                for row in timeline.rows:
+                    timeline.detail(timeline.cursor(row['key']), offset=offset, version=row['version'])
+            self.assertLessEqual(unpack.call_count, 2)
+        timeline.update({**normalize_state(state, False, process_bodies=False), 'sequence': 3}, conversation=True)
+        first = timeline.rows[0]
+        with patch('bridge.clients.codex.ipc_json.tempfile.TemporaryFile', side_effect=OSError('full')):
+            page = timeline.detail(timeline.cursor(first['key']), offset=16000, version=first['version'])
+        self.assertEqual(page['text'], ('cmd\n\n' + body)[16000:32000])
+
+    def test_generated_image_urls_stay_file_backed_after_expansion_and_prefer_saved_path(self):
+        import base64
+        from bridge.features.sessions.model import normalize_item
+        from bridge.features.sessions.store import SavedBody, _HistoryBodies
+        from bridge.features.sessions.tool_images import ToolImageCache
+        from test_tool_images import PNG
+
+        raw = base64.b64decode(PNG) + b'x' * 65536
+        item = {'type': 'imageGeneration', 'src': 'data:image/png;base64,' + base64.b64encode(raw).decode()}
+        storage = _HistoryBodies()
+        storage.add({'type': 'commandExecution', 'aggregatedOutput': 'x' * 1100000})
+        storage.add(item)
+        self.assertIsInstance(item['src'], SavedBody)
+        attachment = normalize_item(item)['attachments'][0]
+        self.assertNotIsInstance(attachment['data'], str)
+        self.assertEqual(ToolImageCache().preview(attachment), raw)
+        item['savedPath'] = '/tmp/fixture.png'
+        self.assertEqual(normalize_item(item)['attachments'][0]['path'], item['savedPath'])
+
+    def test_nested_image_evidence_is_shared_across_saved_and_detail_reads(self):
+        import base64
+        from bridge.features.sessions.model import normalize_state
+        from bridge.features.sessions.store import _HistoryBodies
+        from bridge.features.sessions.timeline import Timeline
+        from bridge.features.sessions.tool_images import ToolImageCache
+        from test_tool_images import PNG, image
+
+        raw = base64.b64decode(PNG) + b'X' * 65536
+        encoded = base64.b64encode(raw).decode()
+        payload = json.dumps({'content': [image(encoded)]}).replace('/', '\\/')
+        items = [{'type': 'mcpToolCall', 'arguments': {'title': 'nested'}, 'tool': 'js', 'id': 'a',
+                  'result': {'content': [{'type': 'text', 'text': payload}]}},
+                 {'type': 'function_call', 'call_id': 'b', 'name': 'js', 'arguments': '{"title":"nested"}'},
+                 {'type': 'function_call_output', 'call_id': 'b', 'output': payload}]
+        state = {'id': 'thread', 'turns': [{'turnId': 'turn', 'items': items, 'status': 'completed'}]}
+        expected = normalize_state(state, False)
+        storage = _HistoryBodies()
+        storage.add({'type': 'commandExecution', 'aggregatedOutput': 'a' * 1100000})
+        for item in items:
+            storage.add(item)
+        session = LiveSession('thread')
+        session.set_history(state)
+        size = storage.size
+        timeline = Timeline(ToolImageCache())
+        timeline.update({**normalize_state(state, False, process_bodies=False), 'sequence': 1}, conversation=True)
+        for row, original in zip(timeline.rows, expected['turns'][0]['messages'], strict=True):
+            with self.subTest(kind=row['kind']):
+                page = timeline.detail(timeline.cursor(row['key']))
+                self.assertIn(original['output'], page['text'])
+                evidence = timeline.detail_image_evidence[row['key']][0]
+                saved = session.saved_image_calls[('turn', original['id'])][0]
+                for attachment in (evidence, saved):
+                    self.assertFalse(isinstance(attachment['data'], str))
+                    self.assertEqual(timeline.image_cache.preview(attachment), raw)
+                self.assertEqual(evidence['data'], saved['data'])
+        self.assertEqual(storage.size, size)
+        self.assertEqual(timeline.image_cache.output_bytes, 0)
+
+        # An image may be validated after the volume fills. Its source must still read back.
+        other = _HistoryBodies()
+        other.add({'type': 'commandExecution', 'aggregatedOutput': 'a' * 1100000})
+        fresh = {'type': 'mcpToolCall', 'tool': 'js', 'result': payload}
+        other.add(fresh)
+        from bridge.features.sessions.model import normalize_item
+        with patch.object(other, '_append', side_effect=OSError('full')):
+            result = normalize_item(fresh)
+        self.assertTrue(other.unavailable)
+        self.assertEqual(timeline.image_cache.preview(result['attachments'][0]), raw)
+        self.assertEqual(fresh['result'].unpack(), payload)
+
+    def test_releasing_the_last_json_image_preview_closes_its_file_without_a_gc_cycle(self):
+        import base64
+        import gc
+        from bridge.features.sessions.model import normalize_item
+        from bridge.features.sessions.store import _HistoryBodies
+        from test_tool_images import PNG, image
+
+        data = base64.b64encode(base64.b64decode(PNG) + b'z' * 65536).decode()
+        payload = json.dumps({'content': [image(data)]})
+        item = {'type': 'dynamicToolCall', 'tool': 'js', 'result': payload}
+        storage = _HistoryBodies()
+        storage.add({'type': 'commandExecution', 'aggregatedOutput': 'x' * 1100000})
+        storage.add(item)
+        file = storage.file
+        enabled = gc.isenabled()
+        gc.disable()
+        try:
+            preview = normalize_item(item)['attachments'][0]
+            del item, storage
+            self.assertFalse(file.closed)
+            del preview
+            self.assertTrue(file.closed)
+        finally:
+            if enabled:
+                gc.enable()
+
+    def test_unconsumed_image_urls_inside_tool_results_are_complete_in_public_json(self):
+        import base64
+        from bridge.features.sessions.store import _HistoryBodies
+        from test_tool_images import PNG
+
+        url = 'data:image/png;base64,' + base64.b64encode(base64.b64decode(PNG) + b'x' * 5000).decode()
+        for result in ({'url': url}, {'content': [{'type': 'resource', 'url': url}]},
+                       {'data': {'type': 'image', 'url': url}}):
+            with self.subTest(keys=tuple(result)):
+                item = {'id': 'm', 'type': 'mcpToolCall', 'tool': 'js', 'result': result}
+                storage = _HistoryBodies()
+                storage.add({'type': 'commandExecution', 'aggregatedOutput': 'a' * 1100000})
+                storage.add(item)
+                session = LiveSession('thread')
+                session.set_history({'id': 'thread', 'turns': [{'turnId': 'turn', 'items': [item]}]})
+                messages = json.loads(json.dumps(session.view()))['turns'][0]['messages']
+                self.assertEqual(json.loads(messages[0]['output']), result)
+
+    def test_tool_budget_counts_full_stored_images_including_nested_urls(self):
+        from bridge.features.sessions.model import normalize_item
+        from bridge.features.sessions.store import _HistoryBodies
+        from bridge.features.sessions import tool_images
+        from test_tool_images import image
+
+        for size in (5100, 16100, 53000):
+            data = 'A' * size
+            url = 'data:image/png;base64,' + data
+            for entry in (image(data), {'type': 'image', 'image_url': {'url': url}},
+                          {'type': 'resource', 'url': url}, {'content': [image(data)] * 4}):
+                with self.subTest(size=size, fields=tuple(entry)), patch.object(tool_images, 'MAX_NODES', 6):
+                    item = {'type': 'mcpToolCall', 'result': {'content': [None] * 4 + [entry]}}
+                    expected = normalize_item(item)['output']
+                    storage = _HistoryBodies()
+                    storage.add({'type': 'commandExecution', 'aggregatedOutput': 'x' * 1100000})
+                    storage.add(item)
+                    actual = normalize_item(item)['output']
+                    self.assertEqual(len(actual), len(expected))
+                    self.assertEqual(actual, expected)
+
+    def test_large_text_in_non_image_data_round_trips_display_json(self):
+        from bridge.features.sessions.model import normalize_item
+        from bridge.features.sessions.store import _HistoryBodies
+
+        tool = {'type': 'mcpToolCall', 'tool': 'js', 'result': {'data': 'a' * 1100000, 'text': 'result'}}
+        expected = normalize_item(tool)
+        _HistoryBodies().add(tool)
+        current = normalize_item(tool)
+        self.assertEqual(type(current['output']), str)
+        self.assertEqual(current, expected)
+
+    def test_mixed_tool_results_restore_the_same_nesting_limit_before_image_inspection(self):
+        from bridge.features.sessions.model import normalize_item
+        from bridge.features.sessions.store import _HistoryBodies
+        from bridge.features.sessions.tool_images import ToolImageCache
+
+        for kind in ('mcpToolCall', 'dynamicToolCall'):
+            with self.subTest(kind=kind):
+                nested = '한글' * 3000
+                for _ in range(8):
+                    nested = {'result': nested}
+                tool = {'type': kind, 'tool': 'js', 'result': nested, 'content': [{'type': 'text', 'text': 'ok'}]}
+                expected = normalize_item(tool, image_cache=ToolImageCache())
+                storage = _HistoryBodies()
+                storage.add({'type': 'commandExecution', 'aggregatedOutput': 'x' * 1100000})
+                storage.add(tool)
+                self.assertEqual(normalize_item(tool, image_cache=ToolImageCache()), expected)
+
+    def test_index_lookahead_only_needs_the_omitted_turn_identity(self):
+        self.write([])
+        self.make_index([{'type': 'reasoning'}, {'type': 'agentMessage', 'text': 'kept', 'id': 'a'}])
+        with closing(sqlite3.connect(self.home / 'thread_history_1.sqlite')) as conn, conn:
+            conn.execute("UPDATE thread_items SET item_json='invalid' WHERE rollout_ordinal=0")
+        tail = self.store._indexed_history('thread', self.meta, 1)
+        self.assertFalse(tail['turns'][0]['_itemsComplete'])
+        self.assertEqual(tail['turns'][0]['items'][0]['text'], 'kept')
+        self.assertIsNone(self.store._indexed_history('thread', self.meta, 2))
+        with closing(sqlite3.connect(self.home / 'thread_history_1.sqlite')) as conn, conn:
+            conn.execute('UPDATE thread_items SET item_json=NULL WHERE rollout_ordinal=0')
+        self.assertIsNotNone(self.store._indexed_history('thread', self.meta, 1))
+
     def test_indexed_replies_recover_exact_turn_labels_outside_rollout_tail(self):
         source, offsets = [], {}
         for number, label in enumerate(({'model': 'first-model', 'effort': 'max'},

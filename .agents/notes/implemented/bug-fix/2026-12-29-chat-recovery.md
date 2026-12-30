@@ -37,6 +37,10 @@
 
 | 재현 | 수정과 확인 기준 | 검사 파일 |
 | --- | --- | --- |
+| 큰 채팅 두 번 조회 후 명령·이미지를 연속으로 펼침 | 원본, 인덱스, 원본이 사라진 인덱스를 나눠 검사한다. 긴 출력의 중복 보관을 제한하고 순서·본문 뒷부분·이미지 바이트·버전이 유지되는지 확인한다. | `test_saved_message_times.py`, `test_retained_index_history.py`, `test_session_sync.py` |
+| 채팅을 열었을 때와 긴 작업 두 개를 번갈아 읽을 때 | 최근 40개 작업이 모두 펼쳐진 상태로 남지 않아야 한다. 명령·도구 결과의 다음 페이지, 전송 기록의 상세 표시, 일반 링크, 생성 이미지와 JSON 문자열 속 이미지, 임시 공간 부족을 확인한다. | `test_saved_message_times.py`, `test_history_transfer.py`, `test_tool_images.py` |
+| 이전 파일이 없거나 저장본과 실시간 작업의 경계가 아직 다름 | 새 이벤트가 계속 들어와도 한 요청에서 이미 읽은 처음까지 탐색을 반복하지 않는다. 부분 기록 표시는 유지하고 다음 요청에서 연결 지점이 복구되면 이어 읽는다. | `test_edited_history.py` |
+| 여러 채팅 조회와 알림 검사가 겹칠 때 메모리 증가 | Linux 프로세스별 메모리, 대기·처리 시간, 조회 건수·용량, 캐시와 진행 중 요청을 대조한다. 진단 로그는 대화·인증 정보를 제외하고 2MiB씩 세 파일 이내로 유지한다. 진단 시작 실패 시에도 게이트웨이를 사용할 수 있어야 한다. | `test_gateway_diagnostics.py`, `test_session_sync.py` |
 | 지원 모델에서 Persistent를 선택하면 추론 강도 오류가 뜸 | 모델 목록, 기존·신규·사이드 채팅, WSL에서 값을 확인한다. Fast를 켜고 끄며 저장값과 다음 요청을 비교한다. | `test_api_model_auth.py`, `test_fast_mode.py`, `test_create.py`, `test_side_chat.py`, `test_wsl_entries.py` |
 | 대화 압축 후 강도가 바뀌거나 새 모델이 미지원 기본값을 물려받음 | 압축 직후 표시와 Fast 변경·분기·다음 요청의 강도를 대조한다. CLI와 WSL에서 미지원 기본값으로 생성 요청이 나가지 않는지 확인한다. | `test_fast_mode.py`, `test_creation_models.py`, `test_wsl_entries.py`, `send-controls.spec.cjs` |
 | 모델 전환, 생성 재시도, 캐시 복구 때 미지원 모델에 Persistent가 남음 | 목록이 늦거나 조회에 실패해도 수동 입력으로 제한을 넘지 못해야 한다. 전환 시 이전 값이 남지 않게 하고, 생성 재시도 시 이미 발급한 채팅 ID를 유지한다. | `critical.spec.cjs`, `send-controls.spec.cjs`, `test_cli_bridge_integration.py`, `test_native_project_creation.py` |

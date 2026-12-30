@@ -53,6 +53,32 @@ class RetainedIndexHistoryTests(unittest.TestCase):
         self.assertEqual(page['threadRuntimeStatus']['type'], 'notLoaded')
         self.assertTrue(self.store.history_revision(THREAD))
 
+    def test_retained_index_pages_bound_tool_text_even_without_a_rollout(self):
+        import tracemalloc
+        from bridge.features.sessions.model import normalize_state
+
+        stats = []
+        body = '기록 🖥' * 4096
+        with closing(sqlite3.connect(self.index)) as db, db:
+            db.executemany('UPDATE thread_items SET item_json=? WHERE rollout_ordinal=?', (
+                (json.dumps({'type': 'commandExecution', 'id': str(i), 'command': 'check',
+                             'aggregatedOutput': body + str(i)}), i) for i in range(1, 65)))
+        expected = self.store.history(THREAD, item_limit=65)
+        self.store = SessionStore(self.home, compact_history=True, read_stats=lambda **v: stats.append(v))
+        tracemalloc.start()
+        try:
+            left = self.store.history(THREAD, item_limit=64)
+            right = self.store.history(THREAD, item_limit=65)
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertLess(peak, 4*1024**2)
+        for state in (left, right):
+            self.assertEqual(normalize_state(state, False)['turns'][0]['messages'],
+                             normalize_state(expected, False)['turns'][0]['messages'])
+        self.assertGreaterEqual(sum(sample.get('index_rows', 0) for sample in stats), 129)
+        self.assertGreater(sum(sample.get('spill_bytes', 0) for sample in stats), 0)
+
     def test_transfer_uses_saved_index_and_explains_missing_raw_history(self):
         host = Mock(store=self.store, entries=None, live={}, lock=threading.RLock())
         host.for_host.return_value = host

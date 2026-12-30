@@ -1,5 +1,6 @@
 """Opt-in phone notifications. Watching a chat never changes its execution owner."""
 from bridge.features.notifications.providers import PROVIDERS, desktop_provider, desktop_client
+from bridge.diagnostics import gateway_metrics
 from bridge.features.notifications.messages import gateway_language, notice
 
 import hashlib
@@ -1151,6 +1152,7 @@ class Notifications:
             write_json(self.data_dir/'notification-delivery.json', self.ledger)
         return True
 
+    @gateway_metrics.measure('scan')
     def scan(self, *, deliver=True):
         # A manual single pass retains synchronous delivery. The live scanner and
         # sender use separate workers, sharing the exact same detection path.
