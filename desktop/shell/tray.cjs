@@ -1,5 +1,15 @@
 'use strict';
 
+// A running watcher alone does not mean that a panel can display the icon.
+function linuxTrayHost(execFile=require('node:child_process').execFile){
+  return new Promise(resolve=>{
+    execFile('/usr/bin/gdbus',['call','--session','--dest','org.kde.StatusNotifierWatcher',
+      '--object-path','/StatusNotifierWatcher','--method','org.freedesktop.DBus.Properties.Get',
+      'org.kde.StatusNotifierWatcher','IsStatusNotifierHostRegistered'],
+    {timeout:1200,maxBuffer:4096},(error,reply)=>resolve(!error&&reply.trim()==='(<true>,)'));
+  }).catch(()=>false);
+}
+
 function primaryUrl(urls=[]){
   const usable=urls.filter(url=>{
     try{const parsed=new URL(url);return ['http:','https:'].includes(parsed.protocol)&&!parsed.username&&!parsed.password;}
@@ -8,7 +18,7 @@ function primaryUrl(urls=[]){
   return usable.find(url=>url.startsWith('https:'))||usable.find(url=>!['127.0.0.1','localhost','[::1]'].includes(new URL(url).hostname))||usable[0];
 }
 
-function createTray({Tray,Menu,icon,show,worker,open,copy,quit,onError,t=text=>text,setTimer=setTimeout,clearTimer=clearTimeout}){
+function createTray({Tray,Menu,icon,show,worker,open,copy,quit,onError,platform=process.platform,t=text=>text,setTimer=setTimeout,clearTimer=clearTimeout}){
   const tray=new Tray(icon);
   let snapshot,busy=false,refreshing=false,disposed=false,rendered,timer,revision=0;
   async function action(callback){
@@ -54,10 +64,15 @@ function createTray({Tray,Menu,icon,show,worker,open,copy,quit,onError,t=text=>t
     catch{if(before===revision)observe(undefined);}
     finally{refreshing=false;}
   }
-  tray.on('double-click',show);
-  render();
+  try{
+    tray.on(platform==='linux'?'click':'double-click',show);
+    render();
+  }catch(error){
+    tray.destroy();
+    throw error;
+  }
   refresh();
   return {refresh,observe,setIcon(icon){if(!disposed)tray.setImage(icon);},relabel(){rendered=undefined;render();},dispose(){disposed=true;if(timer!==undefined)clearTimer(timer);tray.destroy();}};
 }
 
-module.exports={createTray,primaryUrl};
+module.exports={createTray,primaryUrl,linuxTrayHost};

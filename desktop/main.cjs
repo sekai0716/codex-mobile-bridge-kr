@@ -5,7 +5,7 @@ const fs=require('node:fs');
 const {pathToFileURL}=require('node:url');
 const {runWorker,workerFor,createSnapshotWorker,createManagementWorker}=require('./shared/controller.cjs');
 const {pairingImage}=require('./features/connections/qr.cjs');
-const {createTray}=require('./shell/tray.cjs');
+const {createTray,linuxTrayHost}=require('./shell/tray.cjs');
 const {createIconTheme}=require('./shell/icons.cjs');
 const {normalize,translate}=require('./shared/i18n.js');
 const {publishLanguage}=require('./shared/gateway-language.cjs');
@@ -517,6 +517,11 @@ async function acknowledgeUpdate(){
     }catch{}
   }
 }
+function setupTray(){
+  tray=createTray({Tray,Menu,platform:process.platform,icon:iconTheme.trayIcon(),show:showWindow,worker,t,
+    open:url=>shell.openExternal(url),copy:url=>clipboard.writeText(url),quit:()=>app.quit(),
+    onError:error=>{showWindow();dialog.showErrorBox(t('网关操作未完成'),t(error.message));}});
+}
 function createWindow(hidden=false){
   window=new BrowserWindow({show:!hidden,width:1100,height:850,minWidth:820,minHeight:640,title:t('Codex 手机网关'),icon:iconTheme.windowIcon(),backgroundColor:'#f6f7f9',webPreferences:{preload:path.join(__dirname,'preload.cjs'),nodeIntegration:false,contextIsolation:true,sandbox:true}});
   // The native title is owned by the main process, including locale changes.
@@ -525,7 +530,18 @@ function createWindow(hidden=false){
   window.webContents.on('will-navigate',event=>event.preventDefault());
   window.webContents.once('did-finish-load',acknowledgeUpdate);
   window.loadFile(path.join(__dirname,'index.html'));
-  window.on('close',event=>{if(tray&&!quitting){event.preventDefault();window.hide();}});
+  let closeSequence=0;
+  window.on('close',event=>{
+    if(!tray||quitting)return;
+    event.preventDefault();window.hide();
+    if(process.platform==='linux'){
+      // A panel can disappear after startup. Don't strand an invisible controller.
+      const hiddenWindow=window,sequence=++closeSequence;
+      linuxTrayHost().then(present=>{
+        if(!present&&sequence===closeSequence&&!quitting&&window===hiddenWindow&&!window.isVisible())app.quit();
+      });
+    }
+  });
   window.on('closed',()=>{window=null;});
   return window;
 }
@@ -543,15 +559,16 @@ else{
       dataDir=loadDataDir();publishLanguage(dataDir,language);appearance();
       setupUpdater();register();
       if(process.platform==='win32')app.setAppUserModelId('io.github.try2love.codexmobilebridge');
-      if(['win32','darwin'].includes(process.platform)){
-        tray=createTray({Tray,Menu,icon:iconTheme.trayIcon(),show:showWindow,worker,t,
-          open:url=>shell.openExternal(url),copy:url=>clipboard.writeText(url),quit:()=>app.quit(),
-          onError:error=>{showWindow();dialog.showErrorBox(t('网关操作未完成'),t(error.message));}});
-      }
+      if(['win32','darwin'].includes(process.platform))setupTray();
       startupReady=true;
       createWindow(!!tray&&loginStartup.hidden(process.argv,true));
       iconTheme.start();
       restoreOfficialService();
+      if(process.platform==='linux'&&Tray){
+        linuxTrayHost().then(present=>{
+          if(present&&!quitting&&window)setupTray();
+        }).catch(error=>console.warn('Linux tray unavailable:',error.message));
+      }
     }catch(error){
       startupReady=false;
       if(typeof console!=='undefined')console?.error?.(error);

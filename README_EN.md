@@ -278,6 +278,8 @@ Use a Release package above for everyday use. The desktop app manages the gatewa
 
 Download links are in the quick start above. Development artifacts are available from successful **GitHub Actions → Desktop builds** runs, or you can build locally as described below.
 
+On Linux, closing the window hides it to the tray when `/usr/bin/gdbus` detects a compatible panel. Choose **Open control panel** or launch the app again to restore the same window. Choose **Quit control panel (keep gateway running)** to keep mobile access, or **Stop gateway and quit** to stop both. Without a tray, closing the window exits only the controller.
+
 On Windows, closing the window hides it to the tray; launching again restores it. The tray offers separate actions to stop the gateway and quit, or quit only the controller. Stop the gateway and exit before manually upgrading or moving the app. Select Korean or English at the top right. This fork defaults to Korean when no choice is saved; an explicit English choice and existing Windows language preferences are retained, and tray labels follow the selection. Phone language is independent. Uninstalling does not automatically remove gateway settings or credentials.
 
 The App provides:
