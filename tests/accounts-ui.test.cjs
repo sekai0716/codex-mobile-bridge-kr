@@ -277,6 +277,7 @@ test('quota and reset count precede account switching',async()=>{
 
 for(const desktop of [false,true])test(`${desktop?'desktop':'web'} groups reset count, next usable expiry and the selected account action`,()=>{
  const ui=fixture(desktop);ui.panel.onReset=()=>{};let chosen;ui.panel.openReset=row=>chosen=row.id;
+ ui.advance(new Date(2026,11,30,12).getTime()-ui.now());
  const now=ui.now()/1000,expiry=now+86400,card=(id,expiresAt,extra={})=>({id,expiresAt,status:'available',resetType:'codexRateLimits',...extra});
  const official={id:'official',kind:'chatgpt',name:'Official',email:'official@test',details:{usage:{status:'ready',updatedAt:now,limits:[],subscription:{periodEndsAt:now+86400,source:'online'},resetCredits:{availableCount:2,credits:[card('later',expiry+86400),card('expired',now-1),card('other',now+10,{resetType:'other'}),card('used',now+20,{status:'used'}),card('next',expiry)]}}}};
  ui.panel.accept({...ui.value(),accounts:[...ui.value().accounts,official]});
@@ -290,6 +291,16 @@ for(const desktop of [false,true])test(`${desktop?'desktop':'web'} groups reset 
  ui.panel.render();assert.equal(ui.all().find(n=>n.className==='account-muted account-subscription-note').hidden,false);
  const updated=nodes.find(n=>n.className==='account-updated account-muted'),refresh=nodes.find(n=>n.attributes['aria-label']==='남은 사용 한도 보기');assert.equal(updated.textContent,'업데이트됨 '+new Date(now*1000).toLocaleString('ko-KR',{hour:'2-digit',minute:'2-digit'}));assert.equal(updated.parent,refresh.parent);assert.equal(updated.parent.parent.className,'accounts-card-footer');assert.equal(updated.parent.children.at(-1),refresh);assert.equal(updated.title,new Date(now*1000).toLocaleString('ko-KR'));
  ui.language();assert.match(ui.text(),/Usage resets · 2 available/);assert.match(ui.text(),/Subscription period ends:/);
+});
+
+for(const desktop of [false,true])test(`${desktop?'desktop':'web'} next-year subscription expiry includes the year`,()=>{
+ const ui=fixture(desktop);
+ ui.advance(new Date(2026,11,31,12).getTime()-ui.now());
+ const expiry=new Date(2027,0,1,12);
+ const subscription={periodEndsAt:expiry.getTime()/1000,source:'online'};
+ ui.panel.accept({...ui.value(),accounts:[{id:'official',kind:'chatgpt',name:'Official',details:{usage:{status:'ready',limits:[],subscription}}}]});
+ const info=ui.all().find(n=>n.className==='account-subscription-info');
+ assert.equal(info.textContent,'구독 기간 종료'+expiry.toLocaleDateString('ko-KR',{year:'numeric',month:'short',day:'numeric'}));
 });
 
 test('official credits retain zero and unlimited balances and omit missing values',()=>{
