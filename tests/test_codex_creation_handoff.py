@@ -107,6 +107,39 @@ class CodexCreationHandoff(unittest.TestCase):
         settings = self.bridge.ipc.request.call_args.args[1]['threadSettings']
         self.assertEqual(settings, {'model': self.selected['model']})
 
+    def test_model_only_handoff_cannot_keep_unsupported_persistent_and_reuses_created_id(self):
+        self.selected.pop('effort')
+        self.catalog['models'][0].update(efforts=[], supportsEffort=False)
+        self.session.state['latestReasoningEffort'] = 'persistent'
+        with self.assertRaises(CreationError):
+            self.create()
+        self.bridge.ipc.request.assert_not_called()
+        self.assertEqual(self.bridge.creations[self.request_id]['modelSettingsPhase'], 'pending')
+        self.session.state['latestReasoningEffort'] = 'medium'
+        self.assertEqual(self.create()['id'], self.thread_id)
+        self.create_empty.assert_called_once()
+        self.assertEqual(self.session.view()['effort'], 'medium')
+        self.assertEqual(self.session.view()['model'], self.selected['model'])
+
+    def test_matching_owner_model_still_checks_inherited_persistent_without_writes(self):
+        self.selected.pop('effort')
+        self.catalog['models'][0].update(efforts=[])
+        self.session.state.update(latestModel=self.selected['model'], latestReasoningEffort='minimal',
+                                  latestThreadSettings={'effort': 'persistent'})
+        with self.assertRaises(CreationError):
+            self.create()
+        entry = self.bridge.creations[self.request_id]
+        self.assertEqual((entry['modelSettingsPhase'], entry['id']), ('pending', self.thread_id))
+        entry['modelSettingsPhase'] = 'unknown'
+        with self.assertRaises(CreationError):
+            self.create()
+        self.assertEqual(entry['modelSettingsPhase'], 'unknown')
+        self.catalog['models'][0]['efforts'] = ['persistent']
+        self.assertEqual(self.create()['id'], self.thread_id)
+        self.assertEqual(entry['modelSettingsPhase'], 'applied')
+        self.create_empty.assert_called_once()
+        self.bridge.ipc.request.assert_not_called()
+
     def test_creation_never_reenters_activation_while_holding_action_lock(self):
         def target(thread_id):
             self.assertFalse(self.session.action_lock._is_owned(),

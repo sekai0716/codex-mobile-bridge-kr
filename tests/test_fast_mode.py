@@ -194,6 +194,45 @@ class FastSettingsTests(unittest.TestCase):
     def calls(self):
         return [r for r in self.fixture.requests if r['method'] == 'thread-follower-update-thread-settings']
 
+    def test_live_effort_after_compaction_is_preserved_by_fast_and_side_chat(self):
+        self.prepare('default')
+        session = self.bridge.session(THREAD)
+        for levels, saved in ((['high', 'persistent'], {'effort': 'persistent'}),
+                              (['minimal', 'persistent'], {})):
+            with self.subTest(levels=levels):
+                self.catalog['models'][0]['efforts'] = levels
+                settings = dict(latestReasoningEffort='minimal', latestThreadSettings=saved,
+                                latestCollaborationMode={'mode': 'default', 'settings': {'reasoning_effort': 'persistent'}})
+                self.fixture.state.update(settings)
+                with session.condition:
+                    session.state.update(settings)
+                    session.changed()
+                view = self.bridge.view(THREAD)
+                self.assertEqual(view['effort'], 'persistent')
+                self.assertEqual(self.bridge.catalog(THREAD, kind='models')['currentEffort'], 'persistent')
+                self.assertEqual(self.bridge._fork_settings(session.state)['config']['model_reasoning_effort'], 'persistent')
+                result = self.bridge.settings(THREAD, view['model'], view['effort'], fast_mode=True)
+                self.assertTrue(result['confirmed'])
+                self.assertEqual(self.calls()[-1]['params']['threadSettings']['effort'], 'persistent')
+
+    def test_persistent_requires_the_selected_model_with_or_without_fast(self):
+        self.prepare('default')
+        self.catalog['models'].extend([
+            {**MODEL, 'id': 'supported', 'efforts': ['high', 'persistent']},
+            {**MODEL, 'id': 'unspecified', 'efforts': []},
+        ])
+        for model in ('official-model', 'unspecified', 'missing'):
+            for fast in (None, True):
+                with self.subTest(model=model, fast=fast), self.assertRaises(ValueError):
+                    self.bridge.settings(THREAD, model, 'persistent', fast_mode=fast)
+        self.assertEqual(self.calls(), [])
+        for fast, tier in ((None, {}), (True, {'serviceTier': 'priority'}), (False, {'serviceTier': 'default'})):
+            result = self.bridge.settings(THREAD, 'supported', 'persistent', fast_mode=fast)
+            self.assertTrue(result['confirmed'])
+            self.assertEqual(self.calls()[-1]['params']['threadSettings'],
+                             {'model': 'supported', 'effort': 'persistent', **tier})
+        self.assertEqual(self.bridge.view(THREAD)['effort'], 'persistent')
+
     def test_split_catalog_keeps_current_tier_and_provider_boundary(self):
         self.prepare('default')
         self.bridge.catalog_reader.get_kind = lambda *args, **kwargs: copy.deepcopy(self.catalog)

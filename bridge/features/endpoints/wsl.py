@@ -25,6 +25,7 @@ from bridge.clients.codex.configuration import magpie_managed
 from bridge.clients.codex.catalog import Catalog, normalize_native_skills
 from bridge.features.sessions import linux_permissions
 from bridge.features.accounts.draft_identity import draft_identity
+from bridge.features.accounts.models import CODEX_EFFORTS, supports_codex_effort
 from bridge.features.sessions.model import (
     computer_use_approval, context_usage, normalize_state, normalize_request, native_request_response, request_snapshot,
 )
@@ -1056,7 +1057,7 @@ class WslEntry(WslFeatures):
         value = self.model_catalog.get(None, metadata, thread, config, refresh,
             lambda: self._models(runtime, metadata, thread, config))
         return {**value, 'currentModel': config.get('model'), 'currentEffort': config.get('model_reasoning_effort'),
-                'capabilities': {'models': True, 'effort': True}}
+                'capabilities': {'models': True, 'effort': True, 'catalogOnlyEfforts': ['persistent']}}
 
     @_entry_write
     def create_chat(self, project_key, title, request_id, model_options=None):
@@ -1597,16 +1598,25 @@ class WslEntry(WslFeatures):
     @_entry_write
     def settings(self, identifier, model, effort, *, fast_mode=None):
         if (not isinstance(model, str) or not model or len(model) > 200 or any(c in model for c in '\r\n\0')
-                or effort not in (None, 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra')):
+                or (effort is not None and effort not in CODEX_EFFORTS)):
             raise ValueError('잘못된 모델 또는 추론 강도')
         if fast_mode is not None and not isinstance(fast_mode, bool):
             raise ValueError("잘못된 빠른 모드 설정")
-        with self.session(identifier, attach=False).action_lock:
+        session = self.session(identifier, attach=False)
+        with session.action_lock:
             runtime, thread = self._target(identifier)
             settings = {'model': model, 'effort': effort}
-            if fast_mode is not None:
-                catalog = self.catalog(identifier, refresh=True, kind='models')
+            with session.condition:
+                current = thread.get('reasoningEffort') or session.state.get('latestReasoningEffort')
+            inherits_persistent = effort is None and current == 'persistent'
+            if fast_mode is not None or effort == 'persistent' or inherits_persistent:
+                catalog = self.catalog(identifier, refresh=fast_mode is not None, kind='models')
                 known = next((m for m in catalog['models'] if m['id'] == model), None)
+                if inherits_persistent and not supports_codex_effort(known, 'persistent'):
+                    raise ValueError('请先选择思考强度')
+                if not supports_codex_effort(known, effort):
+                    raise ValueError("이 모델은 선택한 추론 강도를 지원하지 않습니다.")
+            if fast_mode is not None:
                 if not catalog.get('fastMode', {}).get('allowed') or not known or not known.get('fastTier'):
                     raise ValueError("이 계정, 모델 또는 작업 공간에서는 빠른 모드를 사용할 수 없습니다. 모델 설정을 새로 고칩니다.")
                 settings['serviceTier'] = known['fastTier'] if fast_mode else 'default'

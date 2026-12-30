@@ -584,6 +584,40 @@ class NativeSidebarRegistration(unittest.TestCase):
             launch.assert_called_once_with(str(cwd))
             create.assert_not_called()
 
+    def test_unstarted_project_retries_recheck_permitted_efforts_but_created_id_is_reused(self):
+        selected = {'model': 'chosen', 'effort': 'persistent', 'modelCatalogIdentity': 'scope'}
+        row = {'id': 'chosen', 'efforts': ['high', 'persistent']}
+        catalog = {'models': [row], 'cache': {'identity': 'scope'}}
+        def create_chat():
+            return self.bridge.create_chat(self.project['key'], 'Chat', self.rid, model_options=selected)
+        clock = Mock(wraps=time)
+        clock.monotonic.side_effect = [0, 13]
+        with patch.object(self.bridge.catalog_reader, 'get_kind', return_value=catalog) as read, \
+             patch('bridge.app.service.open_project_in_desktop') as launch, \
+             patch('bridge.app.service.open_in_desktop'), patch.object(self.bridge, '_complete_creation_settings'), \
+             patch('bridge.app.service.create_empty', side_effect=[CreationUnavailable('offline'), self.tid]) as create:
+            with patch('bridge.app.service.time', clock), self.assertRaises(CreationError):
+                create_chat()
+            self.register_sqlite_project(str(uuid.uuid4()), self.root)
+            for phase, attempts in [('registering-project', 0), ('project-ready', 1)]:
+                self.assertEqual(self.bridge.creations[self.rid]['phase'], phase)
+                row['efforts'] = ['high']
+                with self.assertRaises(ValueError):
+                    create_chat()
+                self.assertTrue(read.call_args.kwargs['refresh'])
+                self.assertEqual(create.call_count, attempts)
+                row['efforts'].append('persistent')
+                if phase == 'registering-project':
+                    with self.assertRaisesRegex(CreationUnavailable, 'offline'):
+                        create_chat()
+            self.assertEqual(create_chat()['id'], self.tid)
+            read.reset_mock()
+            row['efforts'] = ['high']
+            self.assertEqual(create_chat()['id'], self.tid)
+            read.assert_not_called()
+            launch.assert_called_once()
+            self.assertEqual(create.call_count, 2)
+
     def test_retry_rejects_replacement_for_previously_confirmed_sqlite_project(self):
         project_id = str(uuid.uuid4())
         self.register_sqlite_project(project_id, self.root)

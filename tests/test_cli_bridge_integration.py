@@ -752,6 +752,46 @@ class CliBridgeTests(CliBridgeFixture):
             self.assertFalse(session.connected)
             navigation.assert_not_called()
 
+    def test_cli_switch_cannot_inherit_unsupported_persistent_effort_in_plan_or_fast(self):
+        session = self.bridge.activate(self.thread_id)
+        adapter = CliSessions(self.home, self.bridge._cli_state, lambda: None)
+        adapter.client.process = object()
+        adapter.client.is_loaded = Mock(return_value=True)
+        adapter.joined[self.thread_id] = adapter.client.process
+        adapter.metadata[self.thread_id] = {'cwd': self.native_state['cwd'], 'modelProvider': 'openai'}
+        adapter.states[self.thread_id] = dict(self.native_state)
+        adapter.client.request = Mock(return_value={'thread': self.native_state})
+        adapter._queue_refresh = Mock()
+        self.cli.call.side_effect = adapter.call
+        self.cli.get_kind.return_value = {'models': [
+            {'id': 'supported', 'efforts': ['persistent']},
+            {'id': 'other', 'efforts': ['high'], 'fastTier': 'priority'},
+            {'id': 'manual', 'efforts': [], 'fastTier': 'priority'}],
+            'fastMode': {'allowed': True, 'provider': 'openai'}}
+        self.assertTrue(self.bridge.settings(self.thread_id, 'supported', 'persistent')['confirmed'])
+        adapter.client.request.reset_mock()
+        for model in ('other', 'manual'):
+            for fast in (None, True):
+                with self.subTest(model=model, fast=fast), self.assertRaises(ValueError):
+                    self.bridge.settings(self.thread_id, model, None, fast_mode=fast)
+        self.assertEqual((session.view()['model'], session.view()['effort']), ('supported', 'persistent'))
+        adapter.client.request.assert_not_called()
+        with session.condition:
+            session.state.update(latestReasoningEffort='minimal', latestThreadSettings={},
+                                 latestCollaborationMode={'settings': {'reasoning_effort': 'persistent'}})
+        with self.assertRaises(ValueError):
+            self.bridge.settings(self.thread_id, 'other', None)
+        adapter.client.request.assert_not_called()
+        self.assertTrue(self.bridge.settings(self.thread_id, 'other', 'high', fast_mode=True)['confirmed'])
+        self.assertEqual(adapter.client.request.call_args.args, ('thread/settings/update',
+                         {'threadId': self.thread_id, 'model': 'other', 'effort': 'high', 'serviceTier': 'priority'}))
+        self.assertTrue(self.bridge.settings(self.thread_id, 'manual', None)['confirmed'])
+        self.bridge.send(self.thread_id, 'plan', str(uuid.uuid4()), work_mode='plan')
+        method, params = adapter.client.request.call_args.args
+        self.assertEqual(method, 'turn/start')
+        self.assertEqual(params['collaborationMode']['settings'],
+                         {'model': 'manual', 'reasoning_effort': 'high', 'developer_instructions': None})
+
     def test_joined_native_cli_model_skill_and_plan_use_same_daemon(self):
         session = self.bridge.activate(self.thread_id)
         self.cli.get_kind.return_value = {'models': [{'id': 'test-model', 'efforts': ['high']}],

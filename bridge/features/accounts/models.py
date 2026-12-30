@@ -10,6 +10,15 @@ from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_ope
 from bridge.features.auth.tls import client_context
 
 
+CODEX_EFFORTS = ('none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent')
+
+
+def supports_codex_effort(model, effort):
+    # 수동 모델의 기존 강도는 유지하되 persistent는 모델이 명시적으로 제공해야 한다.
+    levels = (model or {}).get('efforts') or []
+    return effort is None or (effort in levels if levels else effort != 'persistent')
+
+
 class NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         # Never forward the selected provider's credentials to another endpoint.
@@ -62,7 +71,7 @@ def model_catalog(base_url, key, *, headers=None, query_params=None):
             efforts = []
             for level in levels if isinstance(levels, list) else []:
                 effort = level.get('reasoningEffort', level.get('effort')) if isinstance(level, dict) else level
-                if isinstance(effort, str) and effort in ('none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra') and effort not in efforts:
+                if isinstance(effort, str) and effort in CODEX_EFFORTS and effort not in efforts:
                     efforts.append(effort)
             if 'supportedReasoningEfforts' not in row and 'supported_reasoning_levels' not in row:
                 capabilities = row.get('capabilities')

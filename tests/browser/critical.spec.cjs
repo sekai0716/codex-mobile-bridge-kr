@@ -1612,6 +1612,68 @@ test('new-chat models use shared choices before the first input', async ({page},
   }
 });
 
+test('Codex cached new-chat models keep effort restrictions while refresh waits or fails',async({page})=>{
+  const catalog={models:[{id:'ordinary',efforts:['high']},{id:'supported',efforts:['persistent']},{id:'unlisted',efforts:[]}],
+    currentModel:'ordinary',currentEffort:'persistent',cache:{identity:'fixture-cache'},
+    capabilities:{models:true,effort:true,manualModels:true,manualEffort:true,catalogOnlyEfforts:['persistent']}};
+  let reads=0,release;
+  const pending=new Promise(resolve=>{release=resolve;});
+  await page.route('**/api/projects**',async route=>{
+    const path=new URL(route.request().url()).pathname;
+    if(path.endsWith('/models')){
+      if(++reads===1)return route.fulfill({json:catalog});
+      await pending;
+      return route.fulfill({status:403,json:{error:'fixture unavailable'}});
+    }
+    return route.fulfill({json:path.endsWith('/trust')?{required:false}:{createModels:true,
+      projects:[{key:'local|fixture',host:'local',cwd:'/fixture',name:'Project',type:'desktop'}],
+      environments:[{key:'desktop|local',type:'desktop',surface:'desktop',host:'local',name:'Local'}]}});
+  });
+  await ready(page,'session-menu');
+  await page.evaluate(async()=>{await BridgeFeatures.load('chat');BridgeI18n.setLanguage('ko');});
+  const dialog=page.locator('#new-chat-dialog'),model=dialog.locator('[aria-label="모델"]');
+  const effort=dialog.locator('[aria-label="추론 강도"]'),submit=dialog.locator('#new-chat-submit');
+  await page.locator('#new-chat').click();
+  await expect(model).toHaveValue('ordinary');
+  await dialog.getByRole('button',{name:'새 채팅 대화 상자 닫기',exact:true}).click();
+  await expect(dialog).toBeHidden();
+  await page.locator('#new-chat').click();
+  try{
+    await expect.poll(()=>reads).toBe(2);
+    await model.selectOption('unlisted');
+    await expect(submit).toBeDisabled();
+    await expect(dialog.getByText('이 모델은 선택한 추론 강도를 지원하지 않습니다.')).toBeVisible();
+    await model.selectOption('ordinary');await effort.selectOption('__manual__');
+    const manual=dialog.locator('[aria-label="추론 강도를 수동으로 입력하세요."]');
+    await manual.fill('high');await expect(submit).toBeEnabled();
+    await manual.fill('persistent');await expect(submit).toBeDisabled();
+  }finally{release();}
+  await expect(dialog.getByText(/fixture unavailable/)).toBeVisible();
+  await expect(submit).toBeDisabled();
+  await model.selectOption('unlisted');await expect(submit).toBeDisabled();
+  await model.selectOption('supported');await effort.selectOption('persistent');
+  await expect(submit).toBeEnabled();
+  await expect(dialog.getByText('이 모델은 선택한 추론 강도를 지원하지 않습니다.')).toBeHidden();
+});
+
+test('Codex cached new-chat restrictions follow the project and reset on refresh',async({page})=>{
+  await ready(page,'session-menu');
+  const result=await page.evaluate(async()=>{
+    await BridgeFeatures.load('chat');
+    const cache=new Map(),namespace=['gateway','local','codex'],catalog=window.BridgeModelCatalogCache;
+    const value={models:[{id:'other',efforts:[]}],cache:{identity:'shared'},
+      capabilities:{catalogOnlyEfforts:['persistent']},currentEffort:'persistent'};
+    catalog.bind(cache,'one',namespace,value);
+    catalog.bind(cache,'two',namespace,{...value,currentEffort:'high'});
+    const one=catalog.forScope(cache,'one'),two=catalog.forScope(cache,'two');
+    catalog.bind(cache,'one',namespace,{...value,currentEffort:'high'});
+    const refreshed=catalog.forScope(cache,'one');
+    catalog.forget(cache,namespace);
+    return [one.restrictedDefault,!!one.currentEffort,!!two.restrictedDefault,!!refreshed.restrictedDefault,cache.size];
+  });
+  expect(result).toEqual(['persistent',false,false,false,0]);
+});
+
 test('cached new-chat choices survive catalog verification', async ({page}) => {
   await ready(page,'session-menu');await page.evaluate(async()=>{await BridgeFeatures.load('chat');BridgeI18n.setLanguage('ko');});
   await page.evaluate(()=>{

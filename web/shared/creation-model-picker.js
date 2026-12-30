@@ -29,8 +29,22 @@ window.BridgeModelCatalogCache={
     const stable=Object.fromEntries(['models','groups','cache','modelSource','source','modelSourcesVersion'].filter(field=>field in value).map(field=>[field,value[field]]));
     cache.set(key,JSON.parse(JSON.stringify(stable)));return this.read(cache,namespace,identity);
   },
-  forScope(cache,scope){const alias=cache.get('create:'+scope);return alias?this.read(cache,alias.namespace,alias.identity):null;},
-  bind(cache,scope,namespace,value){const saved=this.write(cache,namespace,value);if(saved)cache.set('create:'+scope,{namespace:[...namespace],identity:value.cache.identity});return saved;},
+  forScope(cache,scope){
+    const alias=cache.get('create:'+scope),value=alias?this.read(cache,alias.namespace,alias.identity):null;
+    if(value&&alias.restrictedDefault)value.restrictedDefault=alias.restrictedDefault;
+    return value;
+  },
+  bind(cache,scope,namespace,value){
+    const saved=this.write(cache,namespace,value);
+    if(saved){
+      // A project can restrict the implicit effort even when another project
+      // shares its model list. Never restore it as a user's selection.
+      const alias={namespace:[...namespace],identity:value.cache.identity};
+      if(value.capabilities?.catalogOnlyEfforts?.includes(value.currentEffort))alias.restrictedDefault=value.currentEffort;
+      cache.set('create:'+scope,alias);
+    }
+    return saved;
+  },
   forget(cache,namespace){
     const scope=JSON.stringify(namespace);
     for(const [key,value] of cache){
@@ -53,7 +67,8 @@ class CreationModelPicker {
     this.manualEffort=node('input');this.manualEffort.maxLength=64;this.manualEffort.placeholder=BridgeI18n.t('추론 강도를 수동으로 입력하세요.');this.manualEffort.setAttribute('aria-label',BridgeI18n.t('추론 강도를 수동으로 입력하세요.'));this.manualEffort.hidden=true;
     this.feedback=node('p');this.feedback.className='muted';this.feedback.setAttribute('role','status');this.error=node('p');this.error.className='error';this.error.setAttribute('role','alert');
     const field=(title,input)=>{const wrap=node('label');wrap.append(node('span',title),input);root.append(wrap);return wrap;};
-    root.append(header);field('모델',this.model);root.append(this.manualModel);this.effortField=field('추론 강도',this.effort);root.append(this.manualEffort,this.feedback,this.error);
+    this.unsupported=node('p');this.unsupported.setAttribute('aria-live','polite');
+    root.append(header);field('모델',this.model);root.append(this.manualModel);this.effortField=field('추론 강도',this.effort);root.append(this.manualEffort,this.feedback,this.error,this.unsupported);
     this.model.onchange=()=>{this.selectionRevision++;this.effortValue='';this.renderEffort();this.changed();};this.effort.onchange=()=>{this.selectionRevision++;this.effortValue=this.effort.value;this.changed();};
     this.manualModel.oninput=this.manualEffort.oninput=()=>{this.selectionRevision++;this.changed();};this.show(null);
   }
@@ -61,6 +76,7 @@ class CreationModelPicker {
   show(catalog,preserve=false,allowDefault=true){
     const previousModel=this.model.value,previousEffort=this.effortValue;
     this.catalog=catalog;this.rows=Array.isArray(catalog?.models)?catalog.models.filter(row=>row&&typeof row.id==='string'):[];this.capabilities=catalog?.capabilities||{};
+    this.restrictedDefault=catalog?.restrictedDefault||(this.isRestricted(catalog?.currentEffort)?catalog.currentEffort:'');
     this.model.replaceChildren(this.option('모델을 선택하세요',''),...this.rows.map(row=>this.option(row.name||row.id,row.id)),...(this.capabilities.manualModels?[this.option('수동으로 모델 입력','__manual__')]:[]));
     const defaults=this.rows.filter(row=>row.isDefault===true),proposed=preserve?previousModel:allowDefault?(catalog?.currentModel||(defaults.length===1?defaults[0].id:'')):'';
     this.model.value=this.rows.some(row=>row.id===proposed)||proposed==='__manual__'&&this.capabilities.manualModels?proposed:'';
@@ -73,20 +89,29 @@ class CreationModelPicker {
     const proposed=this.effortValue||selected?.defaultEffort;
     this.effort.replaceChildren(this.option(levels.length?'추론 강도를 선택하세요.':'네이티브 기본값 사용',''),...levels.map(value=>this.option(value,value)),...(manual?[this.option('추론 강도를 수동으로 입력하세요.','__manual__')]:[]));
     this.effort.value=levels.includes(proposed)||proposed==='__manual__'&&manual?proposed:'';
-    if(!this.effort.value&&manual&&proposed&&proposed===this.catalog?.currentEffort){this.effort.value='__manual__';this.manualEffort.value=proposed;}
+    if(!this.effort.value&&manual&&proposed&&proposed===this.catalog?.currentEffort&&!this.capabilities.catalogOnlyEfforts?.includes(proposed)){this.effort.value='__manual__';this.manualEffort.value=proposed;}
     this.effortValue=this.effort.value;this.effortField.hidden=!levels.length&&!manual;
   }
   changed(){
     this.manualModel.hidden=this.model.value!=='__manual__';this.manualEffort.hidden=this.effort.value!=='__manual__';
+    const manual=this.manualEffort.value.trim();
+    const restricted=!this.effort.value?this.restrictedDefault:
+      this.effort.value==='__manual__'&&this.isRestricted(manual)?manual:'';
+    this.unsupported.hidden=!this.model.value||!restricted||!!this.selectedModel()?.efforts?.includes(restricted);
+    this.unsupported.textContent=this.unsupported.hidden?'':BridgeI18n.t('이 모델은 선택한 추론 강도를 지원하지 않습니다.');
     this.refresh.disabled=this.busy||this.loading||!this.read;for(const control of [this.model,this.effort,this.manualModel,this.manualEffort])control.disabled=this.busy||!this.catalog;
     this.onChange();
   }
+  isRestricted(value){return this.capabilities.catalogOnlyEfforts?.includes(value)===true;}
+  selectedModel(){return this.rows.find(row=>row.id===this.model.value);}
   valid(){
     if(!this.catalog?.cache?.identity||this.capabilities.models===false||!this.model.value)return false;
     if(this.model.value==='__manual__'&&!this.manualModel.value.trim())return false;
-    const selected=this.rows.find(row=>row.id===this.model.value);
-    if(selected?.efforts?.length&&!this.effort.value)return false;
-    return this.effort.value!=='__manual__'||!!this.manualEffort.value.trim();
+    const selected=this.selectedModel();
+    if(!this.effort.value&&(selected?.efforts?.length||this.restrictedDefault))return false;
+    if(this.effort.value!=='__manual__')return true;
+    const value=this.manualEffort.value.trim();
+    return !!value&&(!this.isRestricted(value)||!!selected?.efforts?.includes(value));
   }
   selection(){
     if(!this.valid())throw Error(BridgeI18n.t('먼저 새 채팅에 사용할 모델과 추론 강도를 선택하세요.'));

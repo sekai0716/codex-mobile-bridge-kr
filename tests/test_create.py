@@ -17,6 +17,22 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class CreationTests(unittest.TestCase):
+    def test_persistent_creation_checks_model_support_even_for_manual_effort(self):
+        from bridge.features.sessions.create import model_overrides
+        catalog = {'models': [{'id': 'selected', 'efforts': ['high']}], 'cache': {'identity': 'scope'}}
+        selected = {'model': 'selected', 'effort': 'persistent', 'modelCatalogIdentity': 'scope'}
+        with patch.object(self.bridge.catalog_reader, 'get_kind', return_value=catalog), \
+             patch.object(self.bridge, '_complete_creation_settings'), \
+             patch('bridge.app.service.create_empty', return_value=self.tid) as create, patch('bridge.app.service.open_in_desktop'):
+            with self.assertRaises(ValueError):
+                self.bridge.create_chat('local|p', 'Unsupported', str(uuid.uuid4()), model_options={**selected, 'manualEffort': True})
+            create.assert_not_called()
+            catalog['models'][0]['efforts'].append('persistent')
+            self.bridge.create_chat('local|p', 'Supported', str(uuid.uuid4()), model_options=selected)
+            self.assertEqual(create.call_args.kwargs['effort'], 'persistent')
+        self.assertEqual(model_overrides('selected', 'persistent'),
+                         {'model': 'selected', 'config': {'model_reasoning_effort': 'persistent'}})
+
     def test_local_creation_never_reads_unrelated_ssh_projects(self):
         self.bridge.hosts.hosts = lambda: {'ssh:offline': {'alias': 'fixture-offline'}}
         original = self.bridge.for_host

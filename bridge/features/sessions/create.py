@@ -339,7 +339,8 @@ def model_overrides(model=None, effort=None):
         return {}
     if not isinstance(model, str) or not model or len(model) > 300 or any(c.isspace() or ord(c) < 32 for c in model):
         raise CreationUnavailable('새 세션 모델이 유효하지 않습니다.')
-    if effort is not None and effort not in ('none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'):
+    # SSH에서도 이 파일만 전송해 실행하므로 CODEX_EFFORTS와 같은 목록을 유지한다.
+    if effort is not None and effort not in ('none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'):
         raise CreationUnavailable('새 세션의 생각 강도가 잘못되었습니다.')
     return {'model': model, **({'config': {'model_reasoning_effort': effort}} if effort is not None else {})}
 

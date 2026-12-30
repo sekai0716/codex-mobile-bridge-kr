@@ -21,7 +21,7 @@ from bridge.features.sessions.model import attachment_prompt, normalize_state, n
 from bridge.features.sessions.tool_images import TOOL_IMAGE_CACHE, public_turns
 from bridge.features.workspace.uploads import Uploads
 from bridge.features.workspace.workspace import Workspace
-from bridge.features.accounts.models import valid_model_id
+from bridge.features.accounts.models import CODEX_EFFORTS, supports_codex_effort, valid_model_id
 from bridge.features.sessions.timeline import Timeline
 
 
@@ -312,10 +312,10 @@ class SideChat:
     def settings(self, model, effort, catalog):
         if not valid_model_id(model):
             raise ValueError("잘못된 모델 ID")
-        if effort not in ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"):
+        if effort not in CODEX_EFFORTS:
             raise ValueError("유효한 추론 강도를 선택하세요.")
         known = next((m for m in catalog.get('models', []) if m['id'] == model), None)
-        if known and known.get('efforts') and effort not in known['efforts']:
+        if not supports_codex_effort(known, effort):
             raise ValueError("이 모델은 선택한 추론 강도를 지원하지 않습니다.")
         with self.actions, self.lock:
             if not self.view()['connected']:

@@ -37,8 +37,9 @@ def validate(value, catalog):
         if not isinstance(effort, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,64}', effort):
             raise ValueError('请选择有效的思考强度')
         allowed = (selected or {}).get('efforts') or []
-        if effort not in allowed and not (selection.get('manualEffort') is True and capabilities.get('manualEffort') is True):
+        manual = selection.get('manualEffort') is True and capabilities.get('manualEffort') is True
+        if effort not in allowed and (not manual or effort in capabilities.get('catalogOnlyEfforts', [])):
             raise ValueError('所选模型不支持此思考强度，请重新选择')
-    elif selected and selected.get('efforts'):
+    elif (selected and selected.get('efforts')) or catalog.get('currentEffort') in capabilities.get('catalogOnlyEfforts', []):
         raise ValueError('请先选择新会话的思考强度')
     return {key: val for key, val in selection.items() if key != 'modelCatalogIdentity'}

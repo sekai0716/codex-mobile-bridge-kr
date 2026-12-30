@@ -13,6 +13,18 @@ from bridge.app.service import Bridge
 
 
 class CreationChoices(unittest.TestCase):
+    def test_new_codex_model_cannot_silently_inherit_a_restricted_default(self):
+        catalog = {'models': [{'id': 'other', 'efforts': []}], 'cache': {'identity': 'scope'},
+                   'currentModel': 'source', 'currentEffort': 'persistent',
+                   'capabilities': {'manualEffort': True, 'catalogOnlyEfforts': ['persistent']}}
+        choice = {'model': 'other', 'modelCatalogIdentity': 'scope'}
+        with self.assertRaises(ValueError):
+            validate(choice, catalog)
+        self.assertEqual(validate({**choice, 'effort': 'high', 'manualEffort': True}, catalog)['effort'], 'high')
+        self.assertEqual(validate({}, catalog), {})
+        for changed in ({'currentEffort': 'high'}, {'capabilities': {}}):
+            self.assertEqual(validate(choice, {**catalog, **changed}), {'model': 'other'})
+
     def test_official_directory_failure_keeps_manual_creation_and_verified_identity(self):
         with tempfile.TemporaryDirectory() as folder:
             reader = Catalog(Path(folder), 'fixture', allow_background_refresh=False)

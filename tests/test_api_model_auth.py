@@ -37,6 +37,17 @@ class ApiModelAuthTests(unittest.TestCase):
             result = self.reader.read_models(self.request, str(self.home), environment=environment)
             return result, factory.return_value.open
 
+    def test_persistent_is_preserved_only_on_models_that_advertise_it(self):
+        result, _ = self.read({'models': [
+            {'slug': 'first', 'supported_reasoning_levels': [{'effort': 'ultra'}, {'effort': 'persistent'}],
+             'default_reasoning_level': 'persistent'},
+            {'slug': 'second', 'supportedReasoningEfforts': [{'reasoningEffort': 'high'}]},
+        ]})
+        first, second = Catalog.normalize_models(result['models'])
+        self.assertEqual(first['efforts'], ['ultra', 'persistent'])
+        self.assertEqual(first['defaultEffort'], 'persistent')
+        self.assertEqual(second['efforts'], ['high'])
+
     def test_actor_auth_is_sent_and_upstream_efforts_survive_public_catalog(self):
         result, opened = self.read({'models': [{'slug': 'routed-model', 'display_name': 'Routed model',
             'supported_reasoning_levels': [{'effort': 'low'}, {'effort': 'high'}],

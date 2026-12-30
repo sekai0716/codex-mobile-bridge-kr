@@ -314,6 +314,43 @@ class Runtime:
 
 
 class WslSessionTests(unittest.TestCase):
+    def test_persistent_settings_require_advertised_effort_before_wsl_write(self):
+        runtime = self.entry.server
+        request = runtime.request
+        writes = []
+        def update(method, params):
+            if method == 'thread/resume':
+                return {**request(method, params), 'collaborationMode': {'settings': {'reasoning_effort': 'high'}}}
+            if method == 'thread/settings/update':
+                writes.append(params)
+                runtime.thread.update(model=params['model'], reasoningEffort=params['effort'])
+                return {}
+            return request(method, params)
+        runtime.request = update
+        model = {'id': 'group/fixture', 'efforts': ['high'], 'fastTier': 'priority'}
+        self.entry.catalog = Mock(return_value={'models': [model], 'fastMode': {'allowed': True}})
+        for fast in (None, True):
+            with self.assertRaises(ValueError):
+                self.entry.settings(self.identifier, model['id'], 'persistent', fast_mode=fast)
+        self.assertEqual(writes, [])
+        model['efforts'].append('persistent')
+        for fast, extra in ((None, {}), (True, {'serviceTier': 'priority'})):
+            result = self.entry.settings(self.identifier, model['id'], 'persistent', fast_mode=fast)
+            if fast is None:
+                self.assertTrue(result['confirmed'])
+            self.assertEqual(writes[-1], {'threadId': self.identifier, 'model': model['id'], 'effort': 'persistent', **extra})
+        self.assertEqual(self.entry.view(self.identifier)['effort'], 'persistent')
+        self.entry.catalog.return_value['models'].append({'id': 'other', 'efforts': [], 'fastTier': 'priority'})
+        for fast in (None, True):
+            with self.assertRaises(ValueError):
+                self.entry.settings(self.identifier, 'other', None, fast_mode=fast)
+        self.assertEqual(len(writes), 2)
+        self.assertTrue(self.entry.settings(self.identifier, 'other', 'high')['confirmed'])
+        self.assertEqual(self.entry.view(self.identifier)['effort'], 'high')
+        self.entry.settings(self.identifier, model['id'], None)
+        self.assertIsNone(writes[-1]['effort'])
+        self.assertEqual(self.entry.view(self.identifier)['effort'], 'high')
+
     def test_original_search_and_queue_use_only_an_existing_subscription(self):
         session = self.entry.session(self.identifier, attach=False)
         with patch.object(self.entry, '_management_identity', return_value='fixture'), patch.object(self.entry, 'runtime') as activate:
@@ -792,6 +829,26 @@ class WslSessionTests(unittest.TestCase):
         self.assertEqual(sum(m=='thread/start' for m,_ in self.entry.server.calls),1)
         self.assertIn(('thread/section/move',{'threadId':created,'sectionId':None}),self.entry.server.calls)
         self.assertFalse(any(m in ('turn/start','thread/name/set') for m,_ in self.entry.server.calls))
+
+    def test_wsl_creation_checks_native_default_before_starting_an_unlisted_effort(self):
+        self.entry.read = Mock(return_value={'cwd': '/home/fixture/project'})
+        original = self.entry.server.request
+        def request(method, params):
+            value = original(method, params)
+            if method == 'config/read':
+                value['config']['model_reasoning_effort'] = 'persistent'
+            return value
+        self.entry.server.request = request
+        project = self.entry.host + '|independent'
+        self.entry.model_catalog.get = Mock(return_value={
+            'cache': {'identity': 'wsl-scope'}, 'models': [{'id': 'group/fixture', 'efforts': []}]})
+        catalog = self.entry.creation_models(project)
+        choice = {'model': 'group/fixture', 'modelCatalogIdentity': catalog['cache']['identity']}
+        with self.assertRaisesRegex(ValueError, '思考强度'):
+            try:
+                self.entry.create_chat(project, '', str(uuid.uuid4()), model_options=choice)
+            finally:
+                self.assertFalse(any(method == 'thread/start' for method, _ in self.entry.server.calls))
 
     def test_wsl_creation_includes_and_verifies_model_before_exposing_the_empty_chat(self):
         self.entry.store.list=lambda **kwargs:[{'cwd':'/home/fixture/project'}]

@@ -82,7 +82,7 @@ async function prepare(page,initialRows=[],sync=false){
         };
         return fixture.holdQueue?new Promise(resolve=>fixture.finishQueue=()=>resolve(finish())):finish();
       }
-      if(path.pathname.endsWith('/catalog'))return response(path.searchParams.get('kind')==='models'?{models:[{id:'fixture',fastTier:'priority',efforts:['high']}],fastMode:{allowed:true,provider:'openai',defaultServiceTier:'default'}}:{skills:[],selectedSkills:[],total:0});
+      if(path.pathname.endsWith('/catalog'))return response(path.searchParams.get('kind')==='models'?{models:fixture.models||[{id:'fixture',fastTier:'priority',efforts:['high']}],fastMode:{allowed:true,provider:'openai',defaultServiceTier:'default'}}:{skills:[],selectedSkills:[],total:0});
       if(path.pathname.endsWith('/settings')){
         const body=JSON.parse(options.body);fixture.settingsWrites.push(body);
         const finish=()=>{fixture.meta={...fixture.meta,serviceTier:body.fastMode?'priority':'default'};return response({applied:true,confirmed:true,serviceTier:fixture.meta.serviceTier});};
@@ -2478,6 +2478,75 @@ test('native connection controls follow all three languages without changing add
     await expect(picker.getByRole('button',{name:automatic,exact:true})).toHaveAttribute('aria-pressed','true');
     await expect(picker.locator('.channel-option')).toContainText('https://saved.example.test');
   }
+});
+
+test('Codex persistent effort cannot carry over to unsupported new chats as manual input',async({page})=>{
+  await prepare(page);
+  const result=await page.evaluate(()=>{
+    const picker=new BridgeCreationModelPicker({root:document.createElement('section')});
+    picker.show({cache:{identity:'scope'},capabilities:{manualEffort:true,catalogOnlyEfforts:['persistent']},
+      currentModel:'unsupported',currentEffort:'persistent',
+      models:[{id:'unsupported',efforts:['high']},{id:'supported',efforts:['persistent']},{id:'unlisted',efforts:[]}]});
+    const initial=picker.effort.value;
+    picker.effort.value='__manual__';picker.manualEffort.value='persistent';
+    const manual=picker.valid();
+    picker.model.value='unlisted';picker.model.onchange();
+    const omitted=picker.valid(),warning=picker.unsupported.hidden?'':picker.unsupported.textContent;
+    picker.effort.value='__manual__';picker.manualEffort.value='high';
+    picker.changed();
+    const explicit=picker.valid()&&picker.unsupported.hidden;
+    picker.model.value='supported';picker.model.onchange();picker.effort.value='persistent';
+    const selection=picker.selection();picker.dispose();
+    return {initial,manual,omitted,warning,explicit,selection};
+  });
+  expect(result).toEqual({initial:'',manual:false,omitted:false,warning:'이 모델은 선택한 추론 강도를 지원하지 않습니다.',explicit:true,selection:{model:'supported',effort:'persistent',modelCatalogIdentity:'scope'}});
+});
+
+test('Codex persistent effort must not leak when switching to a model with no effort list',async({page})=>{
+  await prepare(page);
+  await page.evaluate(()=>{
+    sendControlsFixture.models=[{id:'fixture',efforts:['high','persistent']},{id:'other',efforts:[]}];
+    sendControlsFixture.update('idle',{effort:'persistent'});
+  });
+  await page.locator('#model-button').click();
+  await expect(page.locator('#effort-select')).toHaveValue('persistent');
+  await page.locator('#model-options label:has(input[value="other"])').click();
+  const submit=page.locator('#model-save');
+  await expect(submit).toBeDisabled();
+  await expect(page.locator('#model-error')).toHaveText('먼저 추론 강도를 선택하세요.');
+  await expect(page.locator('#effort-options input[value="persistent"]')).toHaveCount(0);
+  await page.locator('#effort-options label:has(input[value="high"])').click();
+  await expect(submit).toBeEnabled();await expect(page.locator('#model-error')).toHaveText('');
+  await submit.click();await expect(page.locator('#model-dialog')).toBeHidden();
+  expect(await page.evaluate(()=>sendControlsFixture.settingsWrites)).toEqual([{model:'other',effort:'high'}]);
+});
+
+test('Codex persistent effort follows the selected model and is submitted with Fast',async({page})=>{
+  await prepare(page);
+  await page.evaluate(()=>{
+    sendControlsFixture.models=[
+      {id:'fixture',efforts:['high','ultra']},
+      {id:'supported',fastTier:'priority',efforts:['low','medium','high','xhigh','max','ultra','persistent']},
+      {id:'unspecified',efforts:[]},
+    ];
+  });
+  await page.locator('#model-button').click();
+  const persistent=page.locator('#effort-options label:has(input[value="persistent"])');
+  const choose=id=>page.locator(`#model-options label:has(input[value="${id}"])`).click();
+  await expect(page.locator('#model-options input[value="supported"]')).toHaveCount(1);
+  await expect(persistent).toHaveCount(0);
+  await choose('supported');
+  await expect(persistent).toHaveText('Persistent');
+  await persistent.click();
+  await expect(page.locator('#effort-select')).toHaveValue('persistent');
+  await choose('unspecified');
+  await expect(persistent).toHaveCount(0);
+  await choose('supported');
+  await persistent.click();
+  await page.locator('#fast-mode-enabled').check();
+  await page.locator('#model-save').click();
+  await expect(page.locator('#model-dialog')).toBeHidden();
+  expect(await page.evaluate(()=>sendControlsFixture.settingsWrites)).toEqual([{model:'supported',effort:'persistent',fastMode:true}]);
 });
 
 test('Fast lightning toggles next to context without changing model, effort or drafts',async({page},testInfo)=>{

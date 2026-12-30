@@ -80,7 +80,7 @@ from bridge.features.accounts.accounts import Accounts, operation
 from bridge.features.accounts.operation_gate import OperationGate
 from bridge.features.accounts.draft_identity import codex_account_identity, draft_identity
 from bridge.features.accounts.cli_access import CliAccess
-from bridge.features.accounts.models import valid_model_id
+from bridge.features.accounts.models import CODEX_EFFORTS, supports_codex_effort, valid_model_id
 from bridge.features.sessions.goal import GoalRPC, GoalError, GoalUnavailable, GoalUnsupported, goal_activation, goal_identity, normalize_goal_result, normalize_ui_locale, goal_command_fingerprint, goal_state_confirms_command, native_goal_absent, normalize_goal, plan_goal_command, read_native_goal
 from bridge.features.workspace.uploads import Uploads, image_type
 from bridge.clients.codex.remote import upload_file
@@ -113,6 +113,22 @@ def _same_rollout_history(previous, current):
     # 줄 추가만 허용한다. 편집으로 생성된 세그먼트나 잘린 파일은 다른 기록이다.
     return (len(previous) == len(current) == 5 and type(previous[0]) is type(current[0]) is int
             and previous[:2] == current[:2] and previous[2] < current[2])
+
+
+def _turn_effort(state):
+    # Compaction can set latestReasoningEffort to minimal. Match the settings
+    # sent by _dispatch, including an explicit native default (null). WSL and
+    # ephemeral side chats have their own next-turn settings and dispatchers.
+    settings = state.get('latestThreadSettings') or {}
+    if 'effort' in settings:
+        return settings['effort']
+    mode = (state.get('latestCollaborationMode') or {}).get('settings') or {}
+    return mode.get('reasoning_effort', state.get('latestReasoningEffort'))
+
+
+def _inherits_persistent(state):
+    # A model-only write can retain either the native value or the next turn's mode.
+    return 'persistent' in (state.get('latestReasoningEffort'), _turn_effort(state))
 
 
 def _remember_started_turn(session, receipt):
@@ -524,6 +540,8 @@ class LiveSession:
         result = normalize_state(source, self.connected,
                                  image_cache=self.tool_image_cache, item_limit=item_limit, process_bodies=process_bodies,
                                  saved_image_calls=self.saved_image_calls if source.get('id', source.get('sessionId')) == self.id else None)
+        if self.connected:
+            result['effort'] = _turn_effort(source)
         if result['titleIsDefault'] and self.saved_title:
             result.update(chat_title_fields(self.saved_title))
         if request_source is not None:
@@ -1332,7 +1350,8 @@ class Bridge:
             value = {**value, 'currentModel': config.get('model'), 'currentEffort': config.get('model_reasoning_effort')}
         else:
             value = target.catalog_reader.get_kind('models', project['cwd'], refresh=refresh)
-        return {**value, 'capabilities': {'models': True, 'effort': True, 'manualModels': True, 'manualEffort': True}}
+        return {**value, 'capabilities': {'models': True, 'effort': True, 'manualModels': True,
+                                         'manualEffort': True, 'catalogOnlyEfforts': ['persistent']}}
 
     @operation(project='project_key')
     def create_chat(self, project_key, title, request_id, kind='desktop', model_options=None, project_version=None):
@@ -1372,10 +1391,11 @@ class Bridge:
                 if (not entry.get('id') and kind == 'desktop' and entry.get('directoryIdentity') is not None and
                         entry['directoryIdentity'] != project.get('directoryIdentity')):
                     raise CreationUnavailable('선택한 프로젝트 폴더가 바뀌었습니다. 폴더를 다시 선택해 새 채팅을 만들어 주세요.')
-            else:
-                if model_options:
-                    from bridge.features.sessions.creation_models import validate
-                    validate(model_options, self.creation_models(project_key, kind))
+            # 프로젝트 등록을 기다리는 동안 모델 지원이 바뀔 수 있다. 이미 만든 채팅은 그대로 복구한다.
+            if model_options and not (entry and entry.get('id')):
+                from bridge.features.sessions.creation_models import validate
+                validate(model_options, self.creation_models(project_key, kind, refresh=bool(entry)))
+            if not entry:
                 if project.get('hostIdentity') and self.hosts.hosts().get(project['host'], {}).get('alias') != project['hostIdentity']:
                     raise ValueError('原 SSH 主机配置已变化，请重新选择项目')
                 if kind == 'cli':
@@ -1534,16 +1554,27 @@ class Bridge:
                         session.saved_provider and session.saved_provider != state['modelProvider']):
                     raise CreationError('聊天已创建，但原桌面会话身份尚未确认；请重新连接同一聊天，不要重复创建')
                 confirmed = state.get('latestModel') == choice['model'] and (effort is None or session.view().get('effort') == effort)
+                inherits_persistent = effort is None and _inherits_persistent(state)
                 if not confirmed and phase == 'unknown':
                     raise CreationError('聊天已创建，但此前模型设置结果仍待核对；请在该聊天确认模型，不会重复提交')
                 if not confirmed and (ordered_turns(state) or
                         state.get('threadRuntimeStatus', {}).get('type') != 'idle'):
                     raise CreationError('聊天已有内容或正在运行，未覆盖原生模型设置；请在该聊天确认模型')
+            # A matching owner model alone does not validate its inherited effort.
+            # Reading the catalog must not replay an uncertain settings write.
+            if confirmed and inherits_persistent:
+                try:
+                    catalog = bridge.catalog(session.id, refresh=True, kind='models')
+                except (IPCError, ValueError) as exc:
+                    raise CreationError('聊天已创建，但模型设置尚未确认；请在该聊天确认模型，不会重复提交') from exc
+                known = next((row for row in catalog['models'] if row['id'] == choice['model']), None)
+                if not supports_codex_effort(known, 'persistent'):
+                    raise CreationError('聊天已创建，所选模型尚未应用：请先选择思考强度')
             if not confirmed:
                 entry['modelSettingsPhase'] = 'unknown'
                 self._save_creations()
                 try:
-                    if effort is not None:
+                    if effort is not None or inherits_persistent:
                         result = bridge._apply_settings(session, choice['model'], effort)
                     else:
                         # API catalogs can explicitly omit reasoning controls.
@@ -1581,7 +1612,7 @@ class Bridge:
         result = {'modelProvider': state.get('modelProvider'), 'model': state.get('latestModel')}
         if not all(result.values()):
             raise ValueError("원래 모델 설정을 사용할 수 없습니다. 먼저 다시 연결하세요.")
-        effort = state.get('latestReasoningEffort') or (state.get('latestThreadSettings') or {}).get('effort')
+        effort = _turn_effort(state)
         if effort:
             result['config'] = {'model_reasoning_effort': effort}
         latest = state.get('latestThreadSettings') or {}
@@ -6862,7 +6893,8 @@ class Bridge:
                 raise ValueError('请先继续此会话，再读取模型或 Skill')
             cwd = state.get("cwd") or session.saved_cwd
             model = state.get("latestModel")
-            effort = state.get("latestReasoningEffort") or (state.get("latestThreadSettings") or {}).get("effort")
+            effort = (_turn_effort(state) if session.connected else
+                      state.get('latestReasoningEffort') or (state.get('latestThreadSettings') or {}).get('effort'))
             provider = state.get('modelProvider') or session.saved_provider
         if native:
             if kind in ('models', 'skills'):
@@ -7130,7 +7162,7 @@ class Bridge:
     def settings(self, thread_id, model, effort, *, fast_mode=None):
         if not valid_model_id(model):
             raise ValueError("模型 ID 格式不正确")
-        if effort is not None and effort not in ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"):
+        if effort is not None and effort not in CODEX_EFFORTS:
             raise ValueError("请选择有效的推理强度")
         if fast_mode is not None and not isinstance(fast_mode, bool):
             raise ValueError('Fast 模式开关无效')
@@ -7146,8 +7178,12 @@ class Bridge:
             # Recheck login/model/policy on the execution host before a speed change.
             catalog = self.catalog(session.id, refresh=fast_mode is not None, kind='models')
             known = next((m for m in catalog["models"] if m["id"] == model), None)
-            if effort is not None and known and known["efforts"] and effort not in known["efforts"]:
+            if not supports_codex_effort(known, effort):
                 raise ValueError("这个模型不支持所选推理强度")
+            if effort is None and not supports_codex_effort(known, 'persistent'):
+                with session.condition:
+                    if _inherits_persistent(session.state or {}):
+                        raise ValueError('请先选择思考强度')
             settings = {'model': model, **({'effort': effort} if effort is not None else {})}
             if fast_mode is not None:
                 if not catalog.get('fastMode', {}).get('allowed') or not known or not known.get('fastTier'):
@@ -7963,16 +7999,7 @@ class Bridge:
             with session.condition:
                 current = session.state
                 model = current.get("latestModel") or (current.get("latestCollaborationMode") or {}).get("settings", {}).get("model")
-                # 압축용 내부 turn은 latestReasoningEffort를 minimal로 바꿀 수 있다.
-                # 실제 실행 설정을 우선하며 명시적인 null(네이티브 기본값)도 보존한다.
-                settings = current.get("latestThreadSettings") or {}
-                mode_settings = (current.get("latestCollaborationMode") or {}).get("settings") or {}
-                if 'effort' in settings:
-                    effort = settings['effort']
-                elif 'reasoning_effort' in mode_settings:
-                    effort = mode_settings['reasoning_effort']
-                else:
-                    effort = current.get("latestReasoningEffort")
+                effort = _turn_effort(current)
             if not model:
                 raise ValueError("모델 설정을 사용할 수 없습니다. 모드 전환 전에 다시 연결")
             request["collaborationMode"] = {"mode": "plan" if entry["workMode"] == "plan" else "default",

@@ -396,6 +396,29 @@ class SideChatHttpTests(unittest.TestCase):
             self.assertFalse(any(method == 'turn/start' for method, _ in chat.runtime.calls))
 
 class SideSettingsTests(unittest.TestCase):
+    def test_persistent_requires_model_support_and_reaches_next_turn(self):
+        chat = SideChat('runtime', '/home', str(uuid.uuid4()), '/project',
+                        {'model': 'original', 'modelProvider': 'custom'}, RuntimeFixture)
+        self.addCleanup(chat.close)
+        catalog = {'models': [{'id': 'supported', 'efforts': ['high', 'persistent']},
+                              {'id': 'original', 'efforts': ['high']}]}
+        chat.settings('original', 'high', catalog)
+        chat.send('first', str(uuid.uuid4()))
+        chat.runtime.emit('turn/completed', turn={'id': 'turn', 'status': 'completed'})
+        self.assertEqual(chat.settings('supported', 'persistent', catalog)['effort'], 'persistent')
+        self.assertEqual(chat.view()['effort'], 'persistent')
+        for model in ('original', 'missing'):
+            with self.assertRaises(ValueError):
+                chat.settings(model, 'persistent', catalog)
+        chat.send('test', str(uuid.uuid4()))
+        method, params = chat.runtime.calls[-1]
+        self.assertEqual((method, params['model'], params['effort']), ('turn/start', 'supported', 'persistent'))
+        chat.stop()
+        self.assertEqual(chat.settings('original', 'high', catalog)['effort'], 'high')
+        self.assertEqual(chat.view()['effort'], 'high')
+        chat.send('back', str(uuid.uuid4()))
+        self.assertEqual(chat.runtime.calls[-1][1]['collaborationMode']['settings']['reasoning_effort'], 'high')
+
     def test_next_turn_settings_shared_without_parent_mutation(self):
         parent = str(uuid.uuid4())
         settings = {'model': 'original', 'modelProvider': 'custom', 'config': {'model_reasoning_effort': 'low'}}
@@ -414,7 +437,7 @@ class SideSettingsTests(unittest.TestCase):
         self.assertNotIn('modelProvider', params)
         self.assertEqual(chat.view()['provider'], 'custom')
         # Setting changes during a turn affect only the next request.
-        chat.settings('other', 'low', catalog)
+        self.assertEqual(chat.settings('other', 'low', catalog)['effort'], 'low')
         self.assertEqual(params['effort'], 'high')
         chat.stop();chat.send('next', str(uuid.uuid4()))
         self.assertEqual(chat.runtime.calls[-1][1]['effort'], 'low')

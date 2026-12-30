@@ -1009,7 +1009,12 @@ let newChatRequest=0,newChatModelsEnabled=false,newChatModelPicker=null;
 function updateNewChatSubmit(){const selected=$('new-chat-project').value;$('new-chat-submit').disabled=creatingChat||!selected||selected==='__directory__'&&!$('new-chat-directory-path').value||newChatModelsEnabled&&(!newChatModelPicker||!newChatModelPicker.valid());}
 function syncNewChatModels(){
   if(!newChatModelsEnabled){if(newChatModelPicker){newChatModelPicker.dispose();newChatModelPicker.root.remove();newChatModelPicker=null;}return;}
-  if(!newChatModelPicker){const root=el('section');$('new-chat-form').insertBefore(root,$('new-chat-title').parentElement);newChatModelPicker=new window.BridgeCreationModelPicker({root,cache:modelCatalogs,namespace:()=>[listIdentity,newChatEnvironment().host,'codex'],isCurrent:()=>$('new-chat-dialog').open,onChange:updateNewChatSubmit});}
+  if(!newChatModelPicker){
+    const root=el('section');$('new-chat-form').insertBefore(root,$('new-chat-title').parentElement);
+    newChatModelPicker=new window.BridgeCreationModelPicker({root,cache:modelCatalogs,
+      namespace:()=>[listIdentity,newChatEnvironment().host,'codex'],isCurrent:()=>$('new-chat-dialog').open,
+      fallbackCapabilities:{manualModels:true,manualEffort:true,catalogOnlyEfforts:['persistent']},onChange:updateNewChatSubmit});
+  }
   const project=$('new-chat-project').value,path=$('new-chat-directory-path').value,kind=$('new-chat-type').value==='wsl'?'cli':$('new-chat-type').value;
   if(!project||project==='__directory__'&&!path){newChatModelPicker.clear();return;}
   const query=new URLSearchParams({kind,...(project==='__directory__'?{path,host:$('new-chat-directory-host').value}:{project})});
@@ -1610,7 +1615,7 @@ function applyEntryCapabilities(view){
   $('work-mode').hidden=caps.plan===false;
 }
 function modelEffortName(value){
-  return t(({none:'无',minimal:'最低',low:'低',medium:'中',high:'高',xhigh:'极高',max:'Max',ultra:'Ultra'})[value]||value);
+  return t(({none:'无',minimal:'最低',low:'低',medium:'中',high:'高',xhigh:'极高',max:'Max',ultra:'Ultra',persistent:'Persistent'})[value]||value);
 }
 function renderComposerModel(view=state){
   const model=view?.model||'',rows=catalogData.models;
@@ -2452,9 +2457,19 @@ function renderEffortChoices(){
   for(const option of $('effort-select').children){
     const row=el('label','effort-choice'),input=el('input'),name=el('span','',modelEffortName(option.value));
     input.type='radio';input.name='effort-choice';input.value=option.value;input.checked=option.value===$('effort-select').value;input.disabled=modelSaving||$('effort-select').disabled;
-    input.onchange=()=>{if(input.checked){$('effort-select').value=input.value;modelSelectionRevision++;}};
+    input.onchange=()=>{if(input.checked){$('effort-select').value=input.value;modelSelectionRevision++;updateModelSave();}};
     row.append(input,name);list.append(row);
   }
+}
+function updateModelSave(){
+  const id=$('model-select').value,error=$('model-error');
+  const selected=id&&(id!=='__custom__'||$('custom-model').value.trim());
+  // Omitting effort retains the previous thread setting on some runtimes.
+  const needsEffort=selected&&state?.effort==='persistent'&&!$('effort-select').value;
+  const notice=t('请先选择思考强度');
+  if(needsEffort&&!error.textContent)error.textContent=notice;
+  else if(!needsEffort&&error.textContent===notice)error.textContent='';
+  $('model-save').disabled=modelSaving||modelIdentityInvalid||modelScope!==modelScopeKey()||!state?.connected||!selected||!!needsEffort;
 }
 function renderEfforts({effort=state?.effort,keepFast=false}={}){
   const id=$('model-select').value,models=Array.isArray(catalogData?.models)?catalogData.models:[];
@@ -2462,11 +2477,13 @@ function renderEfforts({effort=state?.effort,keepFast=false}={}){
   for(const input of $('model-options').querySelectorAll('input'))input.checked=input.value===id;
   $('custom-model-label').hidden=id!=='__custom__';$('custom-model').required=id==='__custom__';
   const options=model?.efforts?.length?model.efforts:['none','minimal','low','medium','high','xhigh','max','ultra'];
-  $('effort-select').replaceChildren(...(!model?.efforts?.length?[new Option(t('네이티브 기본값 사용'),'')]:[]),...options.map(value=>new Option(value,value)));
+  const allowDefault=!model?.efforts?.length&&state?.effort!=='persistent';
+  $('effort-select').replaceChildren(...(allowDefault?[new Option(t('네이티브 기본값 사용'),'')]:[]),...options.map(value=>new Option(value,value)));
   $('effort-select').value=options.includes(effort)?effort:options.includes(model?.defaultEffort)?model.defaultEffort:model?.efforts?.length?options[0]:'';
   $('effort-select').disabled=!options.length;
   renderEffortChoices();
-  if(!keepFast)fastModeControl.select(id);$('model-save').disabled=modelIdentityInvalid||modelScope!==modelScopeKey()||!state?.connected||!id||(id==='__custom__'&&!$('custom-model').value.trim());
+  if(!keepFast)fastModeControl.select(id);
+  updateModelSave();
 }
 async function openModelDialog(forceRefresh=false){
   if(window.BridgeOfflineReads?.active()){if(!forceRefresh)return openCodexOfflineRead('models');return;}
@@ -2510,7 +2527,7 @@ $('model-button').onclick=()=>openModelDialog();
 $('model-refresh').onclick=()=>openModelDialog(true);
 $('model-select').onchange=()=>{modelSelectionRevision++;renderEfforts();};
 $('custom-model').oninput=()=>{modelSelectionRevision++;renderEfforts();};
-$('effort-select').onchange=()=>{modelSelectionRevision++;};
+$('effort-select').onchange=()=>{modelSelectionRevision++;updateModelSave();};
 $('model-form').onsubmit=async event=>{
   event.preventDefault();if(window.BridgeOfflineReads?.active()||modelSaving||modelIdentityInvalid||modelScope!==modelScopeKey()||modelTarget!==chatKey()||$('model-save').disabled)return;
   const request=modelRequest,target=currentId,host=currentHost;
