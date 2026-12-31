@@ -280,7 +280,7 @@ class ChatTimelineSync {
     this.needsRefill=true;this.hasMore=false;this.before=null;
     this.paint({history:true});this.host.syncNotice?.();this.wake?.();
   }
-  async read(mode,params={},source='manual',signal,canStore,onProgress){
+  async read(mode,params={},source='manual',signal,canStore,onProgress,verify){
     signal??=mode==='body'?(this.bodyReads??=new AbortController()).signal:this.abort?.signal;
     if(mode==='recent'){
       const allowed=canStore;
@@ -291,7 +291,6 @@ class ChatTimelineSync {
     const startedOnline=(mode==='process'||mode==='body')&&!offline();
     const fellBack=()=>startedOnline&&offline()&&!signal?.aborted&&revision===this.clearRevision&&this.active();
     let page;
-    const verify=mode==='range'&&this.ranges.get(params.start)?.probe?(this.deferred?.index||this.recent):null;
     try{page=await window.BridgeChatSync.read(this.target,mode,params,source,()=>this.active()&&!signal?.aborted&&revision===this.clearRevision,signal,canStore,onProgress,verify);}
     catch(error){
       if(mode==='body'&&source==='manual'&&error.code==='sync_cursor_changed'&&!signal?.aborted&&
@@ -473,8 +472,10 @@ class ChatTimelineSync {
       // 다른 클라이언트가 실제로 되돌렸는지는 정확한 범위의 삭제 확인으로 판정한다.
       const last=(this.deferred?.index||recent).at(-1).key;
       const probe=JSON.stringify([last,page.sourceVersion,index.at(-1)?.key]);
-      if(!(page.meta||page.session)?.loadingHistory&&!keys.has(last)&&!this.reconnecting&&probe!==this.checkedTail&&!this.ranges.has(last)){
-        this.keepRange({start:last,end:last,probe});
+      if(!(page.meta||page.session)?.loadingHistory&&!keys.has(last)&&!this.reconnecting&&probe!==this.checkedTail){
+        // An ordinary history interval can start at this very key.
+        const key='probe:'+last;
+        if(this.ranges.get(key)?.probe!==probe)this.ranges.set(key,{start:last,end:last,probe});
       }
       return false;
     }
@@ -499,9 +500,14 @@ class ChatTimelineSync {
     }else{
       this.deferred=null;
       if(disjoint||this.host.cached&&index.length)this.clearWindow();
-      if(this.recentRange&&recent.some(row=>!contains(row)))this.keepRange(this.recentRange);
+      const previous=this.recentRange;
       this.recent=index;this.recentRange=page.range;
       this.accept(page,{aliases,keepEditCursor:!!edit&&!!this.before});
+      if(previous&&recent.some(row=>!contains(row))){
+        const visible=new Set(this.rows.map(row=>row.key));
+        const retained=recent.filter(row=>visible.has(row.key));
+        if(retained.some(row=>!contains(row)))this.keepRange(previous,retained);
+      }
       this.liveInput=page.liveInput;
     }
     // 화면에 적용하거나 보류한 페이지의 버전만 감시에 넘긴다.
@@ -609,7 +615,11 @@ class ChatTimelineSync {
     if(replaced.has(this.before)){this.before=null;this.hasMore=false;}
     const stale=range=>range&&(replaced.has(range.start)||replaced.has(range.end));
     if(stale(this.recentRange))this.recentRange=null;
-    for(const [key,range] of this.ranges)if(stale(range))this.ranges.delete(key);
+    for(const [key,range] of [...this.ranges]){
+      if(!stale(range)&&!range.members?.some(row=>replaced.has(row.key)))continue;
+      this.ranges.delete(key);
+      if(range.members)this.keepRange(range,range.members);
+    }
   }
   filterReplacedEdit(page,preserveCursor=false){
     if(!this.retiredEditTurns?.size&&!this.retiredEditRows?.size)return page;
@@ -631,7 +641,31 @@ class ChatTimelineSync {
     this.recent=[];this.recentRange=null;this.before=null;this.hasMore=false;this.liveInput=null;
     this.removedTail=null;this.checkedTail=null;
   }
-  keepRange(range){if(range?.start&&range?.end)this.ranges.set(range.start,range);}
+  keepRange(range,index,completed){
+    if(!range?.start||!range.end)return;
+    if(!index){this.ranges.set(range.start,range);return;}
+    // 이전 창과 공통 행이 있는 구간만 합친다. 본문은 저장하지 않고 삭제 확인용
+    // 키와 버전만 남긴다. 서로 떨어진 과거 페이지를 한 구간으로 추측하지 않는다.
+    const positions=new Map(this.rows.map((row,i)=>[row.key,i]));
+    const members=new Map();
+    for(const {key,version} of index)if(positions.has(key))members.set(key,{key,version});
+    if(!members.size)return;
+    for(const [key,prior] of this.ranges){
+      if(!prior.members?.some(row=>members.has(row.key)))continue;
+      for(const row of prior.members)if(!members.has(row.key)&&positions.has(row.key))members.set(row.key,row);
+      this.ranges.delete(key);
+    }
+    const ordered=[...members.values()].sort((a,b)=>positions.get(a.key)-positions.get(b.key));
+    // Keep the run intact. Split only the wire requests so the common
+    // anchor can move after an insertion, edit or deletion at a page edge.
+    const interval=this.storeRange(ordered);
+    completed?.add(interval);
+  }
+  storeRange(members){
+    const range={start:members[0].key,end:members.at(-1).key,members};
+    this.ranges.set(range.start,range);
+    return range;
+  }
   observeRecent(page){
     // 최신 창을 벗어난 행도 이미 시작한 과거 조회보다 앞선 상태로 유지한다.
     for(const read of [this.olderRead,this.historyRead]){
@@ -645,8 +679,9 @@ class ChatTimelineSync {
     }
   }
   async readOlder(before,limit){
+    const pending=this.olderRead?.refresh??(this.historyRead||this.rangeRetry?'range':null);
     this.cancelHistory();
-    const read=this.olderRead={controller:new AbortController(),observed:new Map()};
+    const read=this.olderRead={controller:new AbortController(),observed:new Map(),refresh:pending};
     const {signal}=read.controller;
     const current=()=>!signal.aborted&&this.active()&&this.olderRead===read;
     const older=async cursor=>{
@@ -687,50 +722,140 @@ class ChatTimelineSync {
       }
       if(!current())return;
       if(!page||page.reset)throw Error(timelineText('读取失败，点击重试'));
-      this.accept(page,{history:true,observed:read.observed,olderBefore:cursor});this.keepRange(page.range);
+      this.accept(page,{history:true,observed:read.observed,olderBefore:cursor});
+      // before is exclusive. Retain its visible row so a later insertion
+      // between two manual pages also belongs to a verified interval.
+      const boundary=this.rows.find(row=>row.key===cursor);
+      const index=page.index||page.rows;
+      this.keepRange(page.range,boundary&&index?.length?[...index,boundary]:index);
     }catch(error){if(!signal.aborted)throw error;}
-    finally{if(this.olderRead===read)this.olderRead=null;}
+    finally{
+      if(this.olderRead===read){
+        this.olderRead=null;
+        if(read.refresh)this.refreshHistory(0,new Set(),read.refresh==='probe');
+      }
+    }
   }
-  refreshHistory(attempt=0){
-    if(this.historyRead||this.olderRead||!this.ranges.size||!this.active())return;
+  refreshHistory(attempt=0,completed=new Set(),probeOnly=false){
+    if(!this.active())return;
+    if(this.olderRead){
+      // A manual page can outlive several watch revisions. Reconcile their
+      // union once the page settles, retaining the stronger request.
+      if(!probeOnly||!this.olderRead.refresh)this.olderRead.refresh=probeOnly?'probe':'range';
+      return;
+    }
+    if(!this.ranges.size)return;
+    if(this.historyRead){
+      this.historyRead.requested=true;
+      if(!probeOnly&&(this.historyRead.probeOnly||this.version!==this.historyRead.version))
+        this.historyRead.newSource=true;
+      return;
+    }
     this.cancelRangeRetry();
-    const read=this.historyRead={controller:new AbortController(),observed:new Map()};
+    const read=this.historyRead={controller:new AbortController(),observed:new Map(),completed,probeOnly,version:this.version};
     void this.reconcile(read).catch(error=>{
+      read.failed=true;
       read.retry=error.status===undefined||error.status===408||error.status===429||error.status>=500||
         error.status===409&&error.code==='sync_cursor_changed';
     }).finally(()=>{
       if(this.historyRead!==read)return;
       this.historyRead=null;
-      if(read.refreshAgain)this.refreshHistory();
-      else if(read.retry&&attempt<2&&this.active()){
+      if(!read.failed&&(read.refreshAgain||read.newSource))this.refreshHistory();
+      else if(read.retry&&(attempt<2||read.newSource)&&this.active()){
         // 최신 버전이 그대로여도 읽던 범위의 일시적인 실패는 제한적으로 다시 읽는다.
-        this.rangeRetry=setTimeout(()=>{this.rangeRetry=null;this.refreshHistory(attempt+1);},1000*(attempt+1));
+        this.rangeRetry=setTimeout(()=>{
+          this.rangeRetry=null;
+          if(read.newSource)this.refreshHistory();
+          else this.refreshHistory(attempt+1,completed,probeOnly);
+        },1000*(attempt+1));
       }
     });
   }
   async reconcile(read){
-    const {controller:{signal},observed}=read;
+    const {controller:{signal},observed,completed=new Set()}=read;
     for(const [key,range] of [...this.ranges]){
       if(signal.aborted||!this.active())return;
+      if(completed.has(range)||read.probeOnly&&!range.probe||this.ranges.get(key)!==range)continue;
       observed.clear();
-      const page=await this.read('range',{start:range.start,end:range.end,limit:100},'live',signal);
+      const verify=range.probe?(this.deferred?.index||this.recent):range.members?.slice(0,80);
+      const end=range.members?verify.at(-1).key:range.end;
+      const page=await this.read('range',{start:range.start,end,limit:100},'live',signal,undefined,undefined,verify);
       if(signal.aborted||!this.active())return;
       if(!page){read.retry=true;return;}
       const current=this.ranges.get(key);
       if(range.probe){
         // 최신 행의 삭제 여부만 확인한다. 정상 응답을 상시 조회 범위로 남기지 않는다.
-        if(current!==range)continue;
+        if(current!==range){read.refreshAgain||=!!current;continue;}
+        if(range.start!==(this.deferred?.index||this.recent)?.at(-1)?.key||observed.has(range.start)){
+          this.ranges.delete(key);continue;
+        }
+        if(page.reset&&!page.deleted?.includes(range.start)){read.retry=true;continue;}
         this.ranges.delete(key);
-        if(key!==(this.deferred?.index||this.recent)?.at(-1)?.key||observed.has(key))continue;
-        if(!page.deleted?.includes(key)){this.checkedTail=range.probe;continue;}
+        if(!page.deleted?.includes(range.start)){this.checkedTail=range.probe;continue;}
       }
-      if(current!==range){
-        // 초기화 응답은 요청한 범위에만 유효하다. 같은 시작점의 새 범위는 다시 확인한다.
-        read.refreshAgain||=!!current;
-        if(page.reset)continue;
+      if(current!==range&&page.reset){read.refreshAgain||=!!current;continue;}
+      if(range.members&&current===range){
+        await this.reconcileInterval(range,page,read,completed);
+        continue;
       }
+      completed.add(range);
       this.accept(page,{history:true,range:true,observed});
+      if(range.members&&current!==range){
+        // A newer sliding window may already own the anchors. Carry forward
+        // any missing rows that accept() was still able to backfill.
+        this.keepRange(range,[...range.members,...(page.index||page.rows||[])]);
+        read.refreshAgain||=!!read.requested||page.range?.complete===false;
+      }
       if(page.reset&&this.ranges.get(key)===range)this.ranges.delete(key);
+    }
+  }
+  async reconcileInterval(range,page,read,completed){
+    const {controller:{signal},observed}=read;
+    const seen=new Set(),returned=new Map();
+    let start=range.start,anchor,done=false,offset=0;
+    let members=range.members.slice(0,80);
+    try{
+      while(page&&this.active()&&!signal.aborted&&this.ranges.get(range.start)===range){
+        if(page.reset&&!page.deleted?.length)break;
+        const index=page.index||page.rows||[];
+        for(const {key,version} of index)returned.set(key,{key,version});
+        // A continuation can consist entirely of newly discovered rows. Keep
+        // the confirmed boundary when inserting it into the displayed window.
+        const previous=anchor&&this.rows.find(row=>row.key===anchor);
+        if(previous&&anchor!==start)page={...page,rows:[previous,...(page.rows||[])]};
+        this.accept(page,{history:true,range:true,observed,interval:range});
+        const coverage=page.range;
+        // A reset can prove a deletion, but not the remaining interval.
+        // A moving source can return both endpoints without certifying gaps.
+        if(page.reset||coverage?.complete===false&&(!coverage.end||coverage.end===members.at(-1).key))break;
+        if(coverage?.complete!==false){
+          if(offset+members.length===range.members.length){done=true;break;}
+          // One common key covers entries inserted between the two pages.
+          offset+=members.length-1;
+          members=range.members.slice(offset,offset+80);
+          start=members[0].key;
+          anchor=null;seen.clear();
+        }else{
+          seen.add(start);
+          anchor=coverage.end;
+          start=coverage.next||anchor;
+          if(seen.has(start)||seen.size>=chatSyncHistoryOverlapLimit)break;
+        }
+        const verify=members.filter(row=>!returned.has(row.key));
+        const end=members.at(-1).key;
+        page=await this.read('range',{start,end,limit:100},'live',signal,undefined,undefined,verify);
+      }
+    }finally{
+      if(this.active()&&!signal.aborted&&this.ranges.get(range.start)===range){
+        if(!done)read.retry=true;
+        // Retain missing members until an explicit deletion, and include the
+        // newly visible keys in the very next authorized deletion check.
+        this.ranges.delete(range.start);
+        this.keepRange(range,[...range.members,...returned.values()],done?completed:null);
+      }else if(this.active()&&!signal.aborted&&returned.size){
+        this.keepRange(range,[...range.members,...returned.values()]);
+        read.refreshAgain=true;
+      }
     }
   }
   acceptMetadata(page){
@@ -741,7 +866,7 @@ class ChatTimelineSync {
     const account=page.draftAccountIdentity,previousAccount=this.value?.draftAccountIdentity;
     this.value={...page,[field]:carryChatSyncContext(meta,account&&previousAccount&&account!==previousAccount?null:context)};
   }
-  accept(page,{cached=false,history=false,range=false,observed,aliases,keepEditCursor=false,olderBefore}={}){
+  accept(page,{cached=false,history=false,range=false,observed,aliases,keepEditCursor=false,olderBefore,interval}={}){
     if(history||cached)page=this.filterReplacedEdit(page,history);
     if(cached&&!history){
       const current=this.value?.session||this.value?.meta;
@@ -823,6 +948,14 @@ class ChatTimelineSync {
     for(const [index,row] of this.rows.entries()){
       positions.set(row.key,index);
       if(row.role==='assistant'&&chatFinalAnswer(row))answers.set(row.turnId,index);
+    }
+    if(deleted.size||aliases?.size){
+      for(const [key,range] of [...this.ranges]){
+        if(range===interval)continue; // Rebuilt together with its newly returned members.
+        if(!range.members?.some(row=>deleted.has(row.key)||aliases?.has(row.key)))continue;
+        this.ranges.delete(key);
+        this.keepRange(range,range.members.map(row=>aliases?.get(row.key)||row));
+      }
     }
     const openReplacements=new Set(),expandedAliases=new Set();
     for(const [key,group] of this.processes)if(!positions.has(key)){
@@ -1446,10 +1579,10 @@ class ChatTimelineSync {
               const revisionAtRead=this.host.submissionRevision;
               const page=await this.readRecent('live');
               if(page&&watchActive()){
-                await this.mergeRecent(page,revisionAtRead);
+                const accepted=await this.mergeRecent(page,revisionAtRead);
                 // 좁은 실행 화면을 받을 때마다 과거 범위를 다시 읽지 않는다.
                 // 재연결과 실행 종료 시에는 보관한 범위를 다시 대조한다.
-                if(!page.liveTail)this.refreshHistory();
+                if(!page.liveTail)this.refreshHistory(0,new Set(),!accepted);
               }
             }
             if(update&&watchActive())this.retryVisibleReads();

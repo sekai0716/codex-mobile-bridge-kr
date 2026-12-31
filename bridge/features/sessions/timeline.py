@@ -20,6 +20,10 @@ def encoded(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode()
 
 
+def item_key(turn_id, item_id, kind, ordinal=0):
+    return hashlib.sha256(encoded((turn_id, item_id, kind))).hexdigest()[:24] + '-' + str(ordinal)
+
+
 def _text_size(value):
     return value.chars if isinstance(value, StoredString) else len(value)
 
@@ -94,9 +98,61 @@ def _process_preview(row, text, sources):
     return preview, bool(preview != text or sources and not complete_summary)
 
 
+def _error_key(turn_id):
+    return hashlib.sha256(encoded([turn_id, 'error'])).hexdigest()[:24] + '-error'
+
+
+class _RangeDirectory:
+    """Request-local membership and turn boundaries, without expanding tool bodies."""
+    def __init__(self, entries):
+        self.entries = entries
+        self._hidden = None
+        self.positions = {}
+        turn_id = None
+        boundary = 'start'
+        group = None
+        for position, (identity, turn, message, _) in enumerate(entries):
+            if turn['id'] != turn_id:
+                turn_id, boundary, group = turn['id'], 'start', None
+            if message is not None and process_row(message):
+                if group is None:
+                    group = process_key({'turnId': turn_id}, boundary)
+                    self.positions[group] = position
+            else:
+                key = item_key(*identity) if message is not None else _error_key(turn_id)
+                self.positions[key] = position
+                boundary, group = key, None
+
+    def contains(self, key):
+        if key in self.positions:
+            return True
+        if key.startswith('process-'):
+            return False
+        # Only a missing flat key could refer to a hidden process child. A
+        # normal range of visible rows needs no per-command hash directory.
+        if self._hidden is None:
+            self._hidden = {item_key(*identity) for identity, _, message, _ in self.entries
+                            if message is not None and process_row(message)}
+        return key in self._hidden
+
+    def window(self, start, end):
+        first, last = self.positions.get(start), self.positions.get(end)
+        if first is None or last is None or first > last:
+            return [], 0
+        # The preceding visible row gives a process its key. Keep both edge
+        # turns intact, including any steps which follow the final anchor.
+        entries = self.entries
+        while first and entries[first-1][1] is entries[first][1]:
+            first -= 1
+        while last+1 < len(entries) and entries[last+1][1] is entries[last][1]:
+            last += 1
+        return entries[first:last+1], first
+
+
 class Timeline:
-    def __init__(self, image_cache=None):
+    def __init__(self, image_cache=None, *, track_changes=True):
         self.image_cache = image_cache
+        self.track_changes = track_changes
         self.epoch = uuid.uuid4().hex
         self.sequence = -1
         self.rows = []
@@ -121,11 +177,10 @@ class Timeline:
         self.window_anchor = None
         self.source_anchor = None
         self.window_more = False
+        self.interval = self.directory = None
 
-    def update(self, view, limit=None, conversation=False, *, retain_attachments=False):
-        if self.sequence == view['sequence'] and self.limit == limit and self.conversation == conversation:
-            return
-        activation_ids = set(view.get('goalActivationIds') or ())
+    @staticmethod
+    def _entries(view, activation_ids):
         entries = []
         created_agents = {}
         for turn in view['turns']:
@@ -171,6 +226,21 @@ class Timeline:
                 entries.append(((turn['id'], summary['id'], summary['kind'], 0), turn, summary, False))
             if turn.get('error'):
                 entries.append(((turn['id'], 'error'), turn, None, False))
+        return entries
+
+    def update(self, view, limit=None, conversation=False, *, retain_attachments=False, interval=None):
+        same = self.sequence == view['sequence'] and self.limit == limit and self.conversation == conversation
+        if same and self.interval == interval:
+            return
+        activation_ids = set(view.get('goalActivationIds') or ())
+        self.interval = interval
+        if interval is None:
+            self.directory = None
+            entries = self._entries(view, activation_ids)
+        else:
+            if not same or self.directory is None:
+                self.directory = _RangeDirectory(self._entries(view, activation_ids))
+            entries, first_position = self.directory.window(*interval)
         visible = [i for i, entry in enumerate(entries) if entry[2] is None or not process_row(entry[2])]
         start = (visible[-limit] if len(visible) > limit else 0) if conversation and limit else max(0, len(entries) - limit) if limit is not None else 0
         # Keep the loaded prefix while new replies arrive. Expanding history
@@ -192,9 +262,7 @@ class Timeline:
         self.source_attachments = {}
         for identity, turn, message, first_user in entries[start:]:
             if message is not None:
-                base = hashlib.sha256(encoded(identity[:3])).hexdigest()[:24]
-                ordinal = identity[3]
-                key = base + '-' + str(ordinal)
+                key = item_key(*identity)
                 text = _message_text(message)
                 parts = text if isinstance(text, tuple) else (text,)
                 activity = message['role'] in ('activity', 'fileChanges') and not assistant_output(message)
@@ -271,7 +339,7 @@ class Timeline:
                     detail_sources[key] = message['_detailSource']
                     row['truncated'] = True
             else:
-                key = hashlib.sha256(encoded([turn['id'], 'error'])).hexdigest()[:24] + '-error'
+                key = _error_key(turn['id'])
                 error = turn['error']
                 text = error if isinstance(error, str) else json.dumps(error, ensure_ascii=False)
                 if isinstance(error, dict) and isinstance(error.get('message'), str) and error['message'].strip():
@@ -308,6 +376,8 @@ class Timeline:
             self.order_origin = 0
         elif old_keys:
             self.order_origin -= first
+        if interval is not None:
+            self.order_origin = first_position
         for index, row in enumerate(rows):
             row['order'] = self.order_origin + index
         self.sequence = view['sequence']
@@ -356,9 +426,11 @@ class Timeline:
                                               if any(m['role'] == 'user'
                                                      and (not m.get('requestId') or m['requestId'] not in activation_ids)
                                                      for m in t['messages'])), None)
-        self.versions[self.sequence] = {row['key']: hashlib.sha256(encoded(row)).digest() for row in rows + self.conversation_rows}
-        while len(self.versions) > 16:
-            self.versions.popitem(last=False)
+        # Only the legacy changes endpoint compares complete sequence snapshots.
+        if self.track_changes:
+            self.versions[self.sequence] = {row['key']: hashlib.sha256(encoded(row)).digest() for row in rows + self.conversation_rows}
+            while len(self.versions) > 16:
+                self.versions.popitem(last=False)
 
     def cursor(self, key):
         return self.epoch + '.' + key

@@ -12,6 +12,14 @@ from unittest.mock import patch
 
 from bridge.features.sessions.store import SessionStore
 
+try:
+    from compression import zstd
+except ImportError:
+    try:
+        from backports import zstd
+    except ImportError:
+        zstd = None
+
 
 class EditedHistoryTests(unittest.TestCase):
     def setUp(self):
@@ -257,3 +265,79 @@ class EditedHistoryTests(unittest.TestCase):
         result = self.store.history(self.thread, turn_limit=2, item_limit=2)
         self.assertNotIn('historyReadSource', result)
         self.assertEqual([t['turnId'] for t in result['turns']], ['keep', 'edited'])
+
+    @unittest.skipUnless(zstd, 'Optional desktop Zstandard support')
+    def test_compressed_history_does_not_rewind_on_missing_turn_context(self):
+        db = self._create_index()
+        records = self.root.read_bytes().splitlines(keepends=True)
+        records[2] = b'{"type":"large","text":"' + b'x' * (3 * 1024 * 1024) + b'"}\n'
+        records[4] = b'{"type":"turn_context","payload":{"turn_id":"keep","model":"kept"}}\n'
+        cut = len(b''.join(records[:5]))
+        self.root.with_suffix('.jsonl.zst').write_bytes(zstd.compress(b''.join(records)))
+        self.root.unlink()
+        child = self.path.read_bytes().splitlines(keepends=True)
+        header = json.loads(child[0])
+        header['payload']['history_base']['end_byte_offset'] = cut
+        self.path.write_bytes(json.dumps(header).encode() + b'\n' + b''.join(child[1:]))
+        with db:
+            db.execute("UPDATE thread_turns SET rollout_byte_offset=? WHERE turn_id='keep'",
+                       (len(b''.join(records[:3])),))
+            db.execute("UPDATE thread_turns SET rollout_byte_offset=? WHERE turn_id='replaced'", (cut,))
+            db.execute('UPDATE thread_history_projection_state SET next_rollout_byte_offset=? WHERE thread_id=?',
+                       (self.path.stat().st_size, self.child))
+        seek, readline = zstd.ZstdFile.seek, zstd.ZstdFile.readline
+        rewinds, lengths = [], []
+        def checked_seek(stream, offset, *args):
+            if offset < stream.tell():
+                rewinds.append((stream.tell(), offset))
+            return seek(stream, offset, *args)
+        def checked_readline(stream, *args):
+            line = readline(stream, *args)
+            lengths.append(len(line))
+            return line
+        with patch.object(zstd.ZstdFile, 'seek', checked_seek), patch.object(zstd.ZstdFile, 'readline', checked_readline):
+            result = self.store.history(self.thread, item_limit=50)
+        self.assertEqual(result['turns'][1]['_recordedReplyLabel']['model'], 'kept')
+        self.assertEqual(rewinds, [])
+        self.assertLessEqual(max(lengths), 1024 * 1024)
+
+    @unittest.skipUnless(zstd, 'Optional desktop Zstandard support')
+    def test_compressed_intermediate_segment_respects_both_edit_boundaries(self):
+        db = self._create_index()
+        original = self.root.read_bytes()
+        self.root.with_suffix('.jsonl.zst').write_bytes(zstd.compress(original))
+        self.root.unlink()
+        prefix = self.path.read_bytes()
+        parent = self.path.with_suffix('.jsonl.zst')
+        parent.write_bytes(zstd.compress(prefix+b'{"type":"event_msg","payload":{"type":"task_started"}}\n'))
+        self.path.unlink()
+        leaf = str(uuid.uuid4())
+        self.path = self.path.with_name(f'rollout-date-{self.thread}_{leaf}.jsonl')
+        self.path.write_text(json.dumps({'type': 'session_meta', 'payload': {'id': self.thread, 'history_base': {
+            'thread_id': self.child, 'end_byte_offset': len(prefix), 'end_ordinal_exclusive': 8}}})+'\n')
+        self.meta['rollout_path'] = str(self.path)
+        with db:
+            db.execute('INSERT INTO thread_history_projection_state VALUES(?,?)',(leaf, self.path.stat().st_size))
+            for key, turn, order, offset in [(self.child, 'discard', 8, len(prefix)), (leaf, 'latest', 10, 0)]:
+                item = {'id': turn, 'type': 'agentMessage', 'text': turn}
+                db.execute('INSERT INTO thread_items VALUES(?,?,?,?,?)', (key, turn, order, order, json.dumps(item)))
+                db.execute('INSERT INTO thread_turns VALUES(?,?,?,?,?,?,?,?)',
+                           (key, turn, 'completed', None, 1, turn, order, offset))
+        def read():
+            return self.store.history(self.thread, turn_limit=5, item_limit=50)
+        result = read()
+        self.assertEqual(result.get('historyReadSource'), 'native-index')
+        self.assertEqual([t['turnId'] for t in result['turns']], ['earlier','keep','edited','latest'])
+        self.assertTrue(result['turnsPagination']['hasLoadedOldest'])
+        from bridge.features.sessions.store import _segment_labels
+        with patch('bridge.features.sessions.store._segment_labels', wraps=_segment_labels) as labels:
+            self.assertEqual(read()['turns'], result['turns'])
+            self.assertFalse(any(call.kwargs['compressed'] for call in labels.call_args_list))
+        # A compressed filename alone does not authorize a different chat or a truncated prefix.
+        for invalid in (b'broken', zstd.compress(prefix[:-5]), zstd.compress(prefix.replace(
+                self.thread.encode(), str(uuid.uuid4()).encode()))):
+            with self.subTest(size=len(invalid)):
+                parent.write_bytes(invalid)
+                partial = read()
+                self.assertFalse(partial['turnsPagination']['hasLoadedOldest'])
+                self.assertNotIn('edited', [t['turnId'] for t in partial['turns']])

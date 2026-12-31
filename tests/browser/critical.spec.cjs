@@ -66,6 +66,68 @@ test('a live chat preserves its transcript and clears the failed process pager o
   })).toEqual(['q','first','second','a']);
 });
 
+test('a moving recent window preserves ordered messages across partial history, removal and repeated refresh',async({page})=>{
+  await ready(page);
+  await page.evaluate(async()=>{
+    await BridgeFeatures.load('chat');
+    const viewport=document.createElement('section'),container=document.createElement('div');
+    viewport.style.cssText='position:fixed;inset:0;z-index:100;overflow:auto;background:var(--bg)';
+    viewport.id='range-order';viewport.append(container);document.body.append(viewport);
+    const messages={q1:'첫 번째 질문',p1:'이전 진행 상황',a1:'첫 번째 답변',
+      q2:'두 번째 질문',a2:'두 번째 답변',q3:'세 번째 질문',a3:'세 번째 답변'};
+    const snapshot=keys=>{
+      const rows=keys.map(key=>({turnId:key[1],turnStatus:'completed',key,version:'a'.repeat(24),
+        role:key.startsWith('q')?'user':'assistant',phase:key.startsWith('a')?'final_answer':'commentary',
+        text:messages[key],kind:key.startsWith('q')?'userMessage':'agentMessage'}));
+      return {rows,index:rows,turns:[...new Set(rows.map(r=>r.turnId))].map(id=>({id,status:'completed'})),
+        hasMore:true,before:keys[0],range:{start:keys[0],end:keys.at(-1),complete:true},
+        sourceVersion:keys.join('-'),meta:{status:'idle',requests:[]}};
+    };
+    const state=window.__rangeOrder={calls:[],source:['q1','p1','a1','q2','a2']};
+    const url=action=>'/synthetic/'+action;
+    const request=async(raw,body)=>{
+      if(body!==undefined)throw Error('unexpected write');
+      const query=new URL(raw,location.href).searchParams,mode=query.get('mode');
+      if(mode==='recent')return snapshot(['q1','a1','q2','a2']);
+      if(mode==='watch')return new Promise(()=>{});
+      if(mode!=='range')throw Error('unexpected request '+mode);
+      const keys=state.source.slice(state.source.indexOf(query.get('start')),state.source.indexOf(query.get('end'))+1);
+      const result=snapshot(keys.slice(0,2));
+      state.calls.push(keys[0]);
+      if(keys.length>2)result.range={...result.range,next:keys[2],complete:false};
+      else result.deleted=query.getAll('known').map(v=>v.split(':')[0]).filter(key=>!state.source.includes(key));
+      return result;
+    };
+    const timeline=new ChatTimeline({url,request,syncTarget:{url:url('sync'),request},
+      elements:{viewport,container,older:document.createElement('button'),newer:document.createElement('button')},
+      renderMeta(){},renderText:(node,text)=>{node.textContent=text;},status(){}});
+    await timeline.start();
+    state.timeline=timeline;
+    state.move=()=>timeline.sync.mergeRecent(snapshot(['q2','a2','q3','a3']));
+    state.refresh=()=>timeline.sync.reconcile({controller:new AbortController(),observed:new Map()});
+  });
+  const panel=page.locator('#range-order');
+  const check=async keys=>{
+    const messages=panel.locator('[data-key]').filter({hasText:/질문|답변|진행 상황/});
+    await expect.poll(()=>messages.evaluateAll(nodes=>nodes.map(node=>node.dataset.key))).toEqual(keys);
+    await expect(panel.locator('.chat-process-page:visible')).toHaveCount(0);
+    await expect(panel.getByText(/로드할 수 없습니다|중간 작업 기록 불러오는 중/)).toHaveCount(0);
+    await expect(panel.locator('[data-key="'+keys.at(-1)+'"]')).toBeVisible();
+  };
+  await check(['q1','a1','q2','a2']);
+  await page.evaluate(async()=>{const state=window.__rangeOrder;state.move();await state.refresh();});
+  await check(['q1','p1','a1','q2','a2','q3','a3']);
+  await page.evaluate(async()=>{
+    const state=window.__rangeOrder;
+    state.source.splice(1,1);
+    await state.refresh();
+    await state.refresh();
+  });
+  await check(['q1','a1','q2','a2','q3','a3']);
+  expect(await page.evaluate(()=>{const state=window.__rangeOrder;state.timeline.dispose();return state.calls;}))
+    .toEqual(['q1','a1','a2','q1','q2','q1','q2']);
+});
+
 test('expanded recorded diff retries an interrupted chunk once without duplicate lines',async({page})=>{
   await ready(page);
   await page.evaluate(async()=>{

@@ -82,7 +82,7 @@ async function readChatSyncPage(target,mode,params,source,isActive,signal,cache,
     const page=independent?cache.onlinePage(target.scope,mode,params,cached,known):cached;
     return page?.discarded?null:page;
   }
-  const fetchPage=async known=>{
+  const fetchPage=async (known,full=false)=>{
     let scan='',restarted=false;
     const seen=new Set();
     while(active()&&(!target.authorized||target.authorized())){
@@ -92,8 +92,16 @@ async function readChatSyncPage(target,mode,params,source,isActive,signal,cache,
       if(mode==='range'&&storage.verify?.length){
         query.delete('known');
         for(const row of storage.verify.slice(-80)){
-          if(row.version&&row.key!==params.end)query.append('known',row.key+':'+row.version);
+          if(!row.version||row.key===params.end)continue;
+          // A visible key still matters for deletion checks after its body
+          // leaves the cache. Only advertise a reusable version we still hold.
+          const version=(!full&&known?.resident?.get(row.key)?.version)||'0'.repeat(24);
+          query.append('known',row.key+':'+version);
         }
+        // The online cache filters cleared turns on receipt and again before
+        // writing. Keep the deletion check when both hint sets cannot fit.
+        if(query.toString().length>6500&&independent&&target.scope)query.delete('omitTurn');
+        if(query.toString().length>6500)query.delete('known');
       }
       if(scan)query.set('scan',scan);
       const value=await target.request(target.url+(target.url.includes('?')?'&':'?')+query,undefined,signal,target.authorized);
@@ -149,10 +157,11 @@ async function readChatSyncPage(target,mode,params,source,isActive,signal,cache,
       if(page?.discarded)return null;
     }
     if(!page){
-      wire=await fetchPage();
+      wire=await fetchPage(undefined,true);
       if(!wire||!active()||target.authorized?.()===false)return null;
       page=cache.onlinePage(target.scope,mode,params,wire,known,storage);
       if(page?.discarded)return null;
+      if(!page&&source!=='manual'&&known.bans?.size)return null;
     }
     // Persistence is a separate lane. It cannot delay an authenticated response.
     if(storage.canStore?.(wire)!==false){
@@ -169,7 +178,7 @@ async function readChatSyncPage(target,mode,params,source,isActive,signal,cache,
   if(!wire.notModified&&!wire.unchanged?.length)return wire;
   if(source!=='manual'||!active())return null;
   // A cache record may have been evicted between conditional request and commit.
-  const full=await fetchPage();
+  const full=await fetchPage(undefined,true);
   if(!full)return null;
   if(target.authorized&&!target.authorized())return null;
   const written=await cache.write(target.scope,mode,params,full,{source,title:target.title,legacyScope:target.legacyScope,validation:known});

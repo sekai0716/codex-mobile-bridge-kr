@@ -18,6 +18,7 @@ from types import SimpleNamespace
 
 from bridge.features.endpoints.registry import codex_list_hosts
 from bridge.app.lifecycle import private_json
+from bridge.app.history_memory import history_memory
 from bridge.resources import source_text
 from bridge.diagnostics import gateway_metrics
 from bridge.features.sessions.offline_delivery import (
@@ -45,8 +46,10 @@ from bridge.features.sessions.model import (apply_patches, async_requests, attac
                                            items_array, merge_saved_message_times, merge_saved_turn_messages, native_request_response, normalize_request,
                                            normalize_state, ordered_turns, pending_requests, prepend_saved_process, question_replies, request_id, request_snapshot,
                                            user_display_text)
-from bridge.features.sessions.store import SessionStore, StoreMissing, StoreUnavailable, chat_title_fields, persisted_submission_ids
-from bridge.features.workspace.files import artifact_paths, referenced_model_images, host_file_links, visualization_files, visualization_paths
+from bridge.features.sessions.store import (INDEXED_RESOURCE_STATUSES, HistoryIndexPending, SessionStore, StoreMissing, StoreUnavailable,
+                                            chat_title_fields, persisted_submission_ids)
+from bridge.features.workspace.files import (artifact_paths, referenced_model_images, host_file_links,
+                                             message_file_references, visualization_files, visualization_paths)
 from bridge.features.workspace.visualize import identifier as visualization_id, read_source as read_visualization
 from bridge.features.workspace.visualize_payload import read_request as visualization_read_request
 from bridge.features.workspace.workspace import operate as workspace_operation
@@ -182,6 +185,11 @@ class LiveSession:
         self.history_limit = 2
         self.sync_history_lock = threading.Lock()
         self.history_reads = {}
+        self.pending_ranges = {}
+        self.active_range = None
+        self.short_range_lock = threading.Lock()
+        self.history_locations = {}
+        self.history_links = {}
         self.sync_recent_history_lock = threading.Lock()
         self.sync_live_process_lock = threading.Lock()
         self.timeline_lock = threading.Lock()
@@ -246,20 +254,37 @@ class LiveSession:
         self.timeline = Timeline()
         self.tool_image_cache = image_cache if image_cache is not None else TOOL_IMAGE_CACHE
         self.timeline.image_cache = self.tool_image_cache
-        self.sync_timeline = Timeline(self.tool_image_cache)
-        self.history_timeline = Timeline(self.tool_image_cache)
+        self.sync_timeline = Timeline(self.tool_image_cache, track_changes=False)
+        self.history_timeline = Timeline(self.tool_image_cache, track_changes=False)
         self.last_timeline_sync = False
         self.tool_images = {}
         self.tool_images_sequence = -1
 
     def changed(self, *, watch=False):
         self.sequence += 1
+        self.history_locations = {}
+        if self.history_links and next(iter(self.history_links.values()))[0] != self.history_owner():
+            self.history_links = {}
         if watch or self.state is not self._watched_state:
             self._watched_state = self.state
             self.watch_revision += 1
         self.timeline_source = None
         self.recent_source = None
         self.condition.notify_all()
+
+    def history_owner(self):
+        return self.connected, self.owner, self.connection_epoch, self.runtime
+
+    def range_progress(self):
+        with self.condition:
+            scan = self.active_range
+            if scan and scan.owner == self.history_owner():
+                return scan.ticket, scan.blocks
+
+    def range_advanced(self):
+        with self.condition:
+            if self.active_range:
+                self.active_range.blocks += 1
 
     def queue_idle(self):
         """호출자는 condition을 보유한다. 직전 시작 응답보다 오래된 idle은 무시한다."""
@@ -506,10 +531,10 @@ class LiveSession:
                 if self.last_timeline_sync:
                     self.timeline = Timeline(self.tool_image_cache)
                 else:
-                    self.sync_timeline = Timeline(self.tool_image_cache)
+                    self.sync_timeline = Timeline(self.tool_image_cache, track_changes=False)
                     self.recent_source = None
             if self.history_timeline.sequence != -1:
-                self.history_timeline = Timeline(self.tool_image_cache)
+                self.history_timeline = Timeline(self.tool_image_cache, track_changes=False)
             # An old incremental client receives the usual reset page.
             # Current cursors, rows, details and epoch remain valid.
             while len(current.versions) > 1:
@@ -696,7 +721,7 @@ class Bridge:
         self.notification_event = threading.Event()
         self.notification_slots = threading.BoundedSemaphore(4)
         self.store = RemoteStore(alias) if alias else SessionStore(codex_home, compact_history=True,
-                                                                  read_stats=gateway_metrics.note)
+                                                                  read_stats=history_memory.record)
         self.catalog_reader = RemoteCatalog(alias) if alias else Catalog(codex_home, codex_bin,
             observation_enabled=lambda: self.observation_enabled())
         self.terminals = TerminalManager()
@@ -4995,6 +5020,8 @@ class Bridge:
                         logging.getLogger(__name__).exception("后台维护会话 %s 失败", session.id)
                 recovering = any(not session.connected and time.monotonic() < session.desktop_recovery_until
                                  for session in sessions)
+                if self.local:
+                    history_memory.idle()
                 delay = 3 if self.ipc.client_id or recovering else min(30, delay * 2)
             except Exception:
                 # 远程主机探测等外层瞬时异常同样不应终止后台维护循环。
@@ -5406,6 +5433,8 @@ class Bridge:
         with session.condition:
             source = session.state if session.connected else session.history_state or session.state
             files = artifact_paths(source or {}, self.store.home) if self.local else {}
+        if self.local and artifact_id not in files and ('file', artifact_id) in session.history_links:
+            return self._history_resource(session, 'file', artifact_id)
         if artifact_id not in files:
             raise KeyError("파일이 이 채팅의 작업 디렉터리에 속하지 않습니다.")
         return files[artifact_id]
@@ -5421,6 +5450,11 @@ class Bridge:
             )
             cwd = view.get('cwd')
         path = next((path for path in paths if visualization_id(path) == identifier), None)
+        if path is None and self.local and ('visualization', identifier) in session.history_links:
+            try:
+                return self._history_resource(session, 'visualization', identifier)
+            except KeyError:
+                pass
         if path is None:
             raise PermissionError("이 시각화는 이 채팅에서 참조되지 않습니다.")
         if self.local:
@@ -5500,6 +5534,8 @@ class Bridge:
             if raw is not None and session.tool_image(image_id) == attachment:
                 return {'previewBytes': raw, 'previewMime': attachment['mime'],
                         'previewSha256': image_id, 'name': attachment['name']}, 'tool'
+        if self.local and ('tool', image_id) in session.history_links:
+            return self._history_resource(session, 'tool', image_id), 'tool'
         paths = []
         with session.condition:
             source = (session.state if session.connected else session.history_state or session.state) or {}
@@ -5521,6 +5557,8 @@ class Bridge:
                     'name': resolved.name}, 'desktop'
         if self.local:
             preview = self._saved_desktop_image_preview(session, image_id)
+            if preview is None and ('image', image_id) in session.history_links:
+                preview = self._history_resource(session, 'image', image_id)
             if preview is not None:
                 return preview, 'desktop'
         raise KeyError('데스크톱 이미지가 존재하지 않거나 더 이상 사용할 수 없습니다.')
@@ -5563,6 +5601,15 @@ class Bridge:
         if user_paths:
             paths.update(path for path in self._native_user_image_paths(saved_turns) if path in user_paths)
 
+        preview = self._read_saved_image(session, image_id, paths, revision)
+        with session.condition:
+            if (session.connected and session.sequence == sequence and session.owner == owner
+                    and session.connection_epoch == epoch and (not tail or session.desktop_saved_image_evidence == tail)
+                    and session.state is native and session.history_state is saved and session.sync_history_revision == revision):
+                return preview
+        return None
+
+    def _read_saved_image(self, session, image_id, paths, revision):
         for path in paths:
             try:
                 resolved = path.resolve()
@@ -5578,13 +5625,9 @@ class Bridge:
             except (KeyError, ValueError, OSError, StoreUnavailable):
                 return None
             mime = image_type(data)
-            with session.condition:
-                if (mime and session.connected and session.sequence == sequence and session.owner == owner
-                        and session.connection_epoch == epoch and (not tail or session.desktop_saved_image_evidence == tail)
-                        and session.state is native and session.history_state is saved
-                        and session.sync_history_revision == revision):
-                    return {'previewBytes': data, 'previewMime': mime,
-                            'previewSha256': hashlib.sha256(data).hexdigest(), 'name': resolved.name}
+            if mime:
+                return {'previewBytes': data, 'previewMime': mime,
+                        'previewSha256': hashlib.sha256(data).hexdigest(), 'name': resolved.name}
         return None
 
     def _merge_submission_attachments(self, session, rows):
@@ -5912,7 +5955,7 @@ class Bridge:
             return {**view, 'turns': added, 'historyComplete': False, 'historyWindowMore': True}
         return {**view, 'turns': turns + added}
 
-    def _detached_history_view(self, session, saved, *, recent):
+    def _detached_history_view(self, session, saved, *, recent, located_turn=None):
         # 게시에서 밀린 조회도 현재 롤아웃의 확인된 접두 구간이면 사용할 수
         # 있다. 독립 투영은 이 요청에만 쓰고 세션의 원본과 주소 인덱스는 건드리지 않는다.
         revision = saved.get('_historyRevision')
@@ -5928,9 +5971,15 @@ class Bridge:
             snapshot = copy.copy(session)
             if recent:
                 snapshot.access = self._access(snapshot.origin, snapshot)
-        sequence = snapshot.sequence
+        scope = self._range_scope(snapshot)
+        # The displayed interval already proved that this completed turn
+        # preceded the loaded native tail. A one-turn lookup cannot include
+        # that tail's first turn. Never substitute for an existing native turn.
+        if located_turn and self._outside_loaded_tail(snapshot, located_turn):
+            snapshot.connected = False
         snapshot.condition = threading.Condition()
         snapshot.recent_source = None
+        snapshot.history_links = {}
         snapshot.tool_images = {}
         snapshot.tool_images_sequence = -1
         snapshot.set_history(saved)
@@ -5941,7 +5990,21 @@ class Bridge:
             view = snapshot._project_view(item_limit=None, process_bodies=False, include_file_diffs=True,
                                           sync_history=True)
             observation = None
-        return view, snapshot.saved_view['historyComplete'], observation, (sequence, snapshot.tool_images)
+        evidence = SimpleNamespace(scope=scope, images=snapshot.tool_images,
+                                   indexed=saved.get('historyReadSource') == 'native-index')
+        return view, snapshot.saved_view['historyComplete'], observation, evidence
+
+    @staticmethod
+    def _outside_loaded_tail(session, turn_id):
+        if not session.connected:
+            return True
+        native = session.state or {}
+        if native.get('id', native.get('sessionId')) != session.id:
+            return False
+        history = native.get('turnHistory', {}).get('history', {})
+        if history.get('isComplete', native.get('turnsPagination', {}).get('hasLoadedOldest', True)):
+            return False
+        return all(turn.get('turnId', turn.get('id')) != turn_id for turn in ordered_turns(native))
 
     @staticmethod
     def _recent_process_owner(session):
@@ -6047,6 +6110,9 @@ class Bridge:
             if mode in ('watch', 'recent'):
                 self._check_desktop_snapshot(session, revision)
             with session.condition:
+                pending_index = ((session.history_state or {}).get('_pendingIndex')
+                                 if self.local and mode in ('watch', 'recent') and revision
+                                 and revision == session.sync_history_revision else None)
                 refresh = refresh and (session.history_state is None or session.sync_history_revision != revision)
                 check_live = mode != 'watch' and session.connected and session.sync_history_revision != revision
                 window = session.sync_recent_process_window
@@ -6061,6 +6127,11 @@ class Bridge:
                     elif (mode == 'process' and options['key'] == window.key and revision == window.revision
                           and session.revision == window.native_revision):
                         raise history_sync.SyncCursorChanged('The process group has moved')
+            if pending_index and self.store.history_index_ready(pending_index, revision):
+                if mode == 'watch':
+                    # Signal the transition without claiming to have read it.
+                    return ['index-ready', revision], None, None, None
+                refresh = True
             if mode == 'process' and local_desktop:
                 process_candidate = self._recent_process_evidence(session, options['key'], revision)
             if check_live and mode != 'recent':
@@ -6071,6 +6142,8 @@ class Bridge:
             return revision, None, None, None
         expanding = False
         detached_floor = None
+        seek = None
+        locate_interval = False
         races = 0
         while True:
             with session.condition:
@@ -6088,8 +6161,34 @@ class Bridge:
             adopted = True
             unchanged = False
             if refresh and not unavailable:
+                if locate_interval:
+                    locate_interval = False
+                    located = self._located_interval(session, options)
+                    if located is not None:
+                        return located
+                if (local_recent and not expanding and not incremental and process_window is None
+                        and item_limit > 140 and (expected or {}).get('historyReadSource') == 'native-index'):
+                    # An older tool-heavy turn may no longer be on the screen.
+                    # Start a fresh bounded cursor, without carrying its size forward.
+                    item_limit = RECENT_INITIAL_ITEMS
+                    seek = history_sync.RecentAnchor()
+                elif (local_recent and not expanding and (expected or {}).get('historyReadSource') == 'native-index'
+                      and saved_revision != revision and _same_rollout_history(saved_revision, revision)):
+                    # Keep the current small/live bound but apply the same
+                    # append and delayed-commit rules as on a long timeline.
+                    seek = history_sync.RecentAnchor(max_rows=item_limit)
+                elif local_recent and seek and item_limit > seek.max_rows:
+                    seek = history_sync.RecentAnchor(max_rows=item_limit)
                 try:
-                    saved = self.store.history(session.id, turn_limit=saved_limit, item_limit=item_limit)
+                    saved = self.store.history(session.id, turn_limit=saved_limit, item_limit=item_limit,
+                                               **({'seek': seek} if seek else {}))
+                except HistoryIndexPending as pending:
+                    if (not local_recent or not expected or saved_revision == pending.revision
+                            or not _same_rollout_history(saved_revision, pending.revision)):
+                        raise history_sync.HistoryReadBusy() from pending
+                    # Keep the last positive projection and its version. Watch
+                    # still sees the append and requests the next snapshot.
+                    unavailable, activity = True, {}
                 except (FileNotFoundError, RemoteUnavailable, StoreUnavailable):
                     if not session.connected:
                         raise
@@ -6099,6 +6198,8 @@ class Bridge:
                     candidate = saved
                     saved_revision = saved.get('_historyRevision', revision)
                     unchanged = expected == saved
+                    if seek and local_recent and saved.get('historyReadSource') == 'native-index':
+                        item_limit = max(item_limit, sum(len(items_array(t.get('items'))) for t in ordered_turns(saved)))
 
                     def adopt_limits(_):
                         if session.history_state is not expected:
@@ -6123,7 +6224,11 @@ class Bridge:
                             session.sync_history_item_limit = item_limit
                         return True
 
-                    if unchanged:
+                    if isinstance(seek, history_sync.RangeAnchor) and saved.get('historyReadSource') == 'native-index':
+                        # 긴 대조용 창은 요청 안에서만 사용한다. 최신 화면과 전송 상태가
+                        # 읽는 저장본을 교체하거나 조회 종료 후 전체 명령 원본을 붙들지 않는다.
+                        adopted = False
+                    elif unchanged:
                         with session.condition:
                             adopted = adopt_limits(None)
                             if adopted:
@@ -6132,7 +6237,8 @@ class Bridge:
                         adopted = session.set_history(saved, accept=adopt_limits, revision=saved_revision)
                         if adopted:
                             expected = saved
-                    if adopted and mode == 'recent' and local_desktop and connected and saved_revision != revision:
+                    if (local_desktop and connected and saved_revision != revision
+                            and ((adopted and mode == 'recent') or (activity and isinstance(seek, history_sync.RangeAnchor)))):
                         # 파일이 자라는 동안 읽은 경우 실제로 읽은 개정판의 근거를 확인한다.
                         revision = saved_revision
                         activity = self._saved_tail_activity(session, native, revision, probe=True)
@@ -6170,8 +6276,18 @@ class Bridge:
                         adopted = still_connected and (current_native is native
                                                        or self._native_history_complete(current_native or {}))
                 detached = evidence = None
-                if not adopted and self.local and candidate and not activity:
+                if not adopted and self.local and candidate and (not activity or isinstance(seek, history_sync.RangeAnchor)):
                     detached = self._detached_history_view(session, candidate, recent=mode == 'recent')
+                    if detached is not None and activity:
+                        projected, complete, observed, proof = detached
+                        with session.condition:
+                            same_native = (session.state is native and session.connected and session.runtime == 'desktop'
+                                           and self._range_scope(session) == proof.scope)
+                        if not same_native or candidate['_historyRevision'] != revision:
+                            detached = None
+                        else:
+                            projected = self._project_saved_tail(session, projected, native or {}, candidate, set())
+                            detached = projected, complete, observed, proof
                     if detached is not None:
                         view, saved_complete, observation, evidence = detached
                         saved_revision = candidate['_historyRevision']
@@ -6220,12 +6336,14 @@ class Bridge:
                             or unavailable or unchanged and expanding
                             or (mode == 'recent' and (expected or {}).get('savedHistoryPartial') and not expand_recent_process)):
                         break
-                    if detached is not None:
-                        projection = Timeline(session.tool_image_cache)
+                    interval = (options['start'], options['end']) if self.local and mode == 'range' else None
+                    if detached is not None or interval or (self.local and mode == 'older'):
+                        projection = Timeline(session.tool_image_cache, track_changes=False)
                     else:
                         projection = session.sync_timeline if mode == 'recent' else session.history_timeline
-                    projection.update(view, conversation=True)
+                    projection.update(view, conversation=True, interval=interval)
                     projection.meta['syncPartialHead'] = partial_head
+                    projection.meta['syncPartialTurns'] = partial_turns
                     group = projection.process_groups.get(options['key']) if seek_process else None
                     partial_process = bool(group and group[0]['turnId'] in partial_turns)
                     if adopted and local_desktop and partial_process and process_candidate is None:
@@ -6266,6 +6384,26 @@ class Bridge:
                             expanding = refresh = True
                             continue
                         item_limit = held
+                    if self.local and mode == 'range' and (expected or {}).get('historyReadSource') == 'native-index':
+                        missing = next((options[k] for k in ('start', 'end')
+                                        if options[k] not in projection.directory.positions), None)
+                        locate_interval = (seek is None and missing == options['start']
+                                           and options['end'] not in projection.directory.positions)
+                        seek = history_sync.RangeAnchor(missing or options['start'], progress=session.range_advanced)
+                        item_limit = max(item_limit, sum(len(items_array(turn.get('items'))) for turn in ordered_turns(expected)))
+                    elif (self.local and mode == 'older' and item_limit >= 140
+                          and (expected or {}).get('historyReadSource') == 'native-index'):
+                        seek = history_sync.RangeAnchor(options['before'], earlier=options.get('limit', 20))
+                        item_limit = max(item_limit, sum(len(items_array(turn.get('items'))) for turn in ordered_turns(expected)))
+                    elif (self.local and mode in ('process', 'body') and item_limit >= 140
+                          and not process_candidate and not partial_process
+                          and (expected or {}).get('historyReadSource') == 'native-index'):
+                        # A reconnect drops all location hints. Reconstruct a
+                        # deep cursor without turning it into the new live tail.
+                        seek = history_sync.RangeAnchor(options['key'], detail=mode=='body')
+                    elif (local_recent and not incremental and process_window is None and item_limit >= 140
+                          and (expected or {}).get('historyReadSource') == 'native-index'):
+                        seek = history_sync.RecentAnchor()
                     if expand_recent_process and process_window.tail:
                         items = items_array(ordered_turns(expected)[-1].get('items'))
                         tail_positions = [i for i, row in enumerate(items) if row.get('id') == process_window.tail]
@@ -6283,7 +6421,7 @@ class Bridge:
             races += 1
             if races == 3:
                 raise history_sync.SyncCursorChanged('The saved history changed while reading this page')
-            if mode == 'recent':
+            if mode == 'recent' or isinstance(seek, history_sync.RangeAnchor):
                 try:
                     revision = self.store.history_revision(session.id)
                 except (OSError, RemoteUnavailable, StoreUnavailable):
@@ -6339,7 +6477,8 @@ class Bridge:
         return counts
 
     def timeline_read(self, thread_id, mode='page', **options):
-        with gateway_metrics.measure(options.get('sync_mode') or mode):
+        kind = options.get('sync_mode') or mode
+        with gateway_metrics.measure(kind), history_memory.reading() if kind != 'watch' else nullcontext():
             return self._measured_timeline_read(thread_id, mode, **options)
 
     def _measured_timeline_read(self, thread_id, mode='page', **options):
@@ -6391,9 +6530,12 @@ class Bridge:
             with session.condition:
                 if session.sequence != sequence or self._recent_process_owner(session) != source[0]:
                     return None
+                scope = self._range_scope(session)
+                indexed = (session.history_state or {}).get('historyReadSource') == 'native-index'
             result = history_sync.body(index, **options)
             evidence = index.detail_image_evidence.get(result['key'], ())
-            media = [{'type': 'ImageView', 'path': path} for path in index.image_views.get(result['key'], ())]
+            views = {result['key']: index.image_views.get(result['key'], ())}
+            media = [{'type': 'ImageView', 'path': path} for path in views[result['key']]]
             cwd = index.meta.get('cwd')
         def same_revision():
             try:
@@ -6413,16 +6555,31 @@ class Bridge:
         with session.condition:
             if session.sequence != sequence or self._recent_process_owner(session) != source[0]:
                 return None
-            if session.tool_images_sequence == sequence:
+            if not indexed and session.tool_images_sequence == sequence:
                 session.tool_images.update({a['desktopId']: a for a in evidence})
+        if indexed and 'fileIndex' not in result and not result.get('notModified'):
+            self._remember_history_links(session, scope, source[1], result, [row], views, True, cwd, indexed=True,
+                                         images={a['desktopId']: a for a in evidence})
         return result
 
     @staticmethod
     @contextmanager
-    def _history_slot(lock, trace, timeout=6):
+    def _history_slot(lock, trace, timeout=6, *, progress=None):
         # 클라이언트가 재시도한 뒤에도 수십 초 전 조회가 대기열에 누적되지 않게 한다.
         started = time.monotonic()
-        acquired = lock.acquire(timeout=timeout)
+        observed = progress() if progress else None
+        for attempt in range(3):
+            acquired = lock.acquire(timeout=timeout)
+            if acquired or not progress or attempt == 2:
+                break
+            # Multiple ranges can use the same verified scan. Allow another
+            # wait only while that very scan advances, within the client's
+            # 30-second deadline. Never extend a stalled or unrelated read.
+            current = progress()
+            if (not current or not current[1] or
+                    observed and (observed[0] != current[0] or observed[1] >= current[1])):
+                break
+            observed = current
         elapsed = (time.monotonic() - started) * 1000
         gateway_metrics.note(wait_ms=round(elapsed))
         if trace is not None:
@@ -6489,6 +6646,255 @@ class Bridge:
         finally:
             with session.condition:
                 del session.history_reads[key]
+
+    @contextmanager
+    def _range_waiter(self, session, options=None):
+        # Only readers already queued for this chat may share a deep scan.
+        # Neither the session nor a completed request keeps a history cache.
+        ticket = object()
+        with session.condition:
+            session.pending_ranges[ticket] = SimpleNamespace(
+                owner=session.history_owner(), interval=(options['start'], options['end']) if options else None,
+                changed=False, window=None)
+        try:
+            yield ticket
+        finally:
+            with session.condition:
+                session.pending_ranges.pop(ticket, None)
+                if session.active_range and session.active_range.ticket is ticket:
+                    session.active_range = None
+
+    @staticmethod
+    def _range_scope(session):
+        return session.sequence, session.watch_revision, *session.history_owner()
+
+    def _waiting_range(self, session, ticket, options):
+        with session.condition:
+            session.active_range = SimpleNamespace(ticket=ticket, owner=session.history_owner(), blocks=0,
+                                                   interval=(options['start'], options['end']))
+            pending = session.pending_ranges.pop(ticket)
+            if pending.changed:
+                # All callers already waiting on the same invalidated bounds
+                # must refresh, not repeat the invalid scan one after another.
+                raise history_sync.SyncCursorChanged('The saved history changed while waiting for this page')
+            shared = pending.window
+            if not shared or shared.scope != self._range_scope(session):
+                return None
+        try:
+            revision = self.store.history_revision(session.id)
+            if not _same_rollout_history(shared.source[0], revision):
+                return None
+        except (OSError, RemoteUnavailable, StoreUnavailable):
+            return None
+        # 추가 쓰기 중 공유한 구간은 확인된 행만 반환할 수 있다.
+        # 새로 들어온 항목의 부재나 삭제를 이 구간에서 판단하지 않는다.
+        if ((revision != shared.source[0] or not shared.index.meta.get('syncSourceComplete'))
+                and history_sync.needs_older(shared.index, 'range', options)):
+            return None
+        if getattr(shared.source[3], 'interval', False) and any(
+                not shared.index.directory.contains(key) for key in options.get('known') or ()):
+            return None
+        gateway_metrics.note(joined=1)
+        return shared
+
+    @contextmanager
+    def _concurrent_interval(self, session, options):
+        # One small, independently verified interval can finish while a
+        # different request proves an absent key. Identical queries still join.
+        with session.condition:
+            active = session.active_range
+            key = options.get('key')
+            eligible = (active and active.owner == session.history_owner()
+                        and (session.history_state or {}).get('historyReadSource') == 'native-index')
+            if eligible and key is None:
+                # A previous web screen can include saved turns older than
+                # the native tail. _located_interval checks that tail directly.
+                eligible = active.interval != (options['start'], options['end'])
+        if not eligible or not session.short_range_lock.acquire(blocking=False):
+            yield None
+            return
+        try:
+            if key is None:
+                yield self._located_interval(session, options, concurrent=True)
+            else:
+                yield self._located_turn(session, options, concurrent=True)
+        finally:
+            session.short_range_lock.release()
+
+    def _located_interval(self, session, options, *, concurrent=False):
+        # A past interval must be strictly before the first native turn. A
+        # paged snapshot cannot arbitrate an overlapping or missing cursor.
+        with session.condition:
+            scope = self._range_scope(session)
+            before = None
+            if session.connected:
+                native = session.state or {}
+                if session.runtime != 'desktop' or self._native_history_complete(native):
+                    return None
+                before = next(iter(ordered_turns(native)), {}).get('turnId')
+                if not before:
+                    return None
+        key = options.get('key')
+        interval = (key, key) if key else (options['start'], options['end'])
+        locate = history_sync.interval_locator(*interval, before=before, detail=bool(key))
+        try:
+            saved = self.store.indexed_turns(session.id, locate=locate, concurrent=concurrent)
+        except (OSError, StoreUnavailable, StoreMissing):
+            return None
+        if not saved:
+            return None
+        turns = ordered_turns(saved)
+        with session.condition:
+            # Loading another saved page advances only the view sequence.
+            # The native revision and connection must still match, and this
+            # independent interval can only supply positively verified keys.
+            current = self._range_scope(session)
+            if (not turns or scope[1:] != current[1:] or any(
+                    not self._outside_loaded_tail(session, turn['turnId']) for turn in turns)):
+                return None
+            scope = current
+        snapshot = self._detached_history_view(session, saved, recent=False, located_turn=turns[0]['turnId'])
+        if not snapshot:
+            return None
+        view, _, _, evidence = snapshot
+        if evidence.scope != scope:
+            return None
+        if key:
+            # The single-turn projection below must still locate the exact
+            # command, validate its version and resolve any page cursor.
+            if len(turns) != 1 or not self._native_turn_items_complete(turns[0]):
+                return None
+            return saved['_historyRevision'], {**view, 'historyComplete': False}, None, evidence
+        projection = Timeline(session.tool_image_cache, track_changes=False)
+        projection.update(view, conversation=True, interval=interval)
+        # A key hint is never sufficient for a reset or deletion.
+        if (not projection.conversation_rows or history_sync.needs_older(projection, 'range', options)
+                or any(not projection.directory.contains(key) for key in options.get('known') or ())):
+            return None
+        evidence.interval = True
+        return saved['_historyRevision'], {**view, 'historyComplete': False}, None, evidence
+
+    def _history_location(self, session, key, *, concurrent=False):
+        # A hint is an address, never a cached reply. After a pure append
+        # reload the completed turn from the current index under the same owner.
+        resource = isinstance(key, tuple)
+        with session.condition:
+            scope = self._range_scope(session)
+            hint = (session.history_links if resource else session.history_locations).get(key)
+            if not hint or hint[0] != (scope[2:] if resource else scope):
+                return None
+            revision, turn_id = hint[1:3]
+        try:
+            current = self.store.history_revision(session.id)
+            if not _same_rollout_history(revision, current):
+                return None
+            revision = current
+            saved = self.store.indexed_turns(session.id, turn_id=turn_id, resource=resource, concurrent=concurrent)
+        except (OSError, StoreUnavailable, StoreMissing):
+            return None
+        if not saved or saved.get('id') != session.id or saved.get('_historyRevision') != revision:
+            return None
+        if resource and history_sync.digest(saved.get('cwd')) != hint[3]:
+            return None
+        turns = ordered_turns(saved)
+        allowed = INDEXED_RESOURCE_STATUSES if resource else ('completed',)
+        if (len(turns) != 1 or turns[0].get('turnId') != turn_id or turns[0].get('status') not in allowed
+                or not self._native_turn_items_complete(turns[0])):
+            return None
+        return scope, revision, turn_id, saved, hint
+
+    @staticmethod
+    def _saved_tool_preview(session, saved, key, identifier):
+        # Reconstruct only the recorded call within its revalidated turn.
+        # A cache hit or the same image under another call is not sufficient.
+        view = normalize_state(saved, False, image_cache=session.tool_image_cache, process_bodies=False)
+        projection = Timeline(session.tool_image_cache, track_changes=False)
+        projection.update({**view, 'sequence': 0}, conversation=True, retain_attachments=True)
+        if key not in projection.positions:
+            return None
+        if key in projection.detail_sources:
+            projection.detail(projection.cursor(key))
+        attachments = projection.detail_image_evidence.get(key) or projection.source_attachments.get(key, ())
+        for attachment in attachments:
+            if attachment.get('type') == 'toolImage' and attachment.get('desktopId') == identifier:
+                raw = session.tool_image_cache.preview(attachment)
+                if raw is not None:
+                    return {'previewBytes': raw, 'previewMime': attachment['mime'],
+                            'previewSha256': identifier, 'name': attachment['name']}
+        return None
+
+    def _history_resource(self, session, kind, identifier):
+        missing = KeyError('이 채팅의 이전 기록에서 파일을 찾을 수 없습니다.')
+        location = self._history_location(session, (kind, identifier))
+        if not location:
+            raise missing
+        scope, revision, turn_id, saved, hint = location
+
+        def check_reference():
+            # A live status update does not invalidate an independently
+            # verified older file. Recheck the exact grant on both sides of I/O.
+            with session.condition:
+                cwd = (session.state or {}).get('cwd') if session.connected else None
+                if (session.history_owner() != scope[2:] or session.history_links.get((kind, identifier)) != hint
+                        or (cwd and cwd != saved.get('cwd')) or not self._outside_loaded_tail(session, turn_id)):
+                    raise missing
+
+        check_reference()
+        if kind == 'tool':
+            result = self._saved_tool_preview(session, saved, hint[4], identifier)
+        elif kind == 'image':
+            paths = referenced_model_images(saved, image_views_only=True)
+            paths.update(path for path in self._native_user_image_paths(ordered_turns(saved))
+                         if path.is_absolute() and not str(path).startswith(('//', '\\\\')))
+            result = self._read_saved_image(session, identifier, paths, revision)
+        elif kind == 'visualization':
+            paths = visualization_paths(item.get('text', '') for turn in ordered_turns(saved)
+                                        for item in items_array(turn.get('items'))
+                                        if item.get('type') in ('agentMessage', 'assistantMessage'))
+            path = next((p for p in paths if visualization_id(p) == identifier), None)
+            result = read_visualization(path, saved.get('cwd'), self.store.home) if path else None
+        else:
+            result = artifact_paths(saved, self.store.home).get(identifier)
+        try:
+            if result is None or self.store.history_revision(session.id) != revision:
+                raise missing
+        except (OSError, StoreUnavailable, StoreMissing):
+            raise missing from None
+        check_reference()
+        return result
+
+    def _located_turn(self, session, options, *, concurrent=False):
+        key = options['key']
+        with session.condition:
+            missing = key not in session.history_locations
+            indexed = (session.history_state or {}).get('historyReadSource') == 'native-index'
+        if missing:
+            # Reconnection drops the address map. Look for the old turn by
+            # metadata before expanding everything from the tail to that turn.
+            if not indexed or (not concurrent and (key in session.sync_timeline.positions
+                                                   or key in session.sync_timeline.conversation_positions)):
+                return None
+            return self._located_interval(session, options, concurrent=concurrent)
+        location = self._history_location(session, key, concurrent=concurrent)
+        if not location:
+            return None
+        scope, revision, turn_id, saved, _ = location
+        with session.condition:
+            if not self._outside_loaded_tail(session, turn_id):
+                return None
+        snapshot = self._detached_history_view(session, saved, recent=False, located_turn=turn_id)
+        if snapshot is None:
+            return None
+        view, _, observation, evidence = snapshot
+        with session.condition:
+            if self._range_scope(session) != scope or not self._outside_loaded_tail(session, turn_id):
+                return None
+        # A partial or replaced desktop turn needs the ordinary reconciliation.
+        turns = [t for t in view['turns'] if t['id'] == turn_id and t.get('itemsComplete', True)
+                 and t.get('status') == 'completed']
+        if len(turns) != 1:
+            return None
+        return revision, {**view, 'turns': turns, 'historyComplete': False}, observation, evidence
 
     def _read_timeline(self, thread_id, mode, sync_mode, options, trace=None):
         recent_started = time.monotonic() if sync_mode == 'recent' and self.local else None
@@ -6571,14 +6977,65 @@ class Bridge:
 
         def read():
             nonlocal source_ready
-            slot = self._history_slot(source_lock, trace) if self.local and sync_mode else source_lock
-            with slot:
-                sync_revision, sync_view, observation, history_evidence = (self._sync_history_source(session, sync_mode, options)
-                                                                            if sync_mode else (None, None, None, None))
+            if self.local and sync_mode in ('range', 'process', 'body') and not recover_live_process:
+                with self._concurrent_interval(session, options) as located:
+                    if located:
+                        revision, view, _, evidence = located
+                        try:
+                            return self._timeline_projection(
+                                session, thread_id, mode, sync_mode, revision, goal_available, options,
+                                sync_view=view, history_evidence=evidence, process_trace=trace,
+                                range_index=Timeline(session.tool_image_cache, track_changes=False)
+                                if sync_mode == 'range' else None)
+                        except history_sync.SyncCursorChanged:
+                            if sync_mode == 'range':
+                                raise
+            if self.local and sync_mode == 'range':
+                slot = self._history_slot(source_lock, trace, progress=session.range_progress)
+                waiter = self._range_waiter(session, options)
+            else:
+                slot = self._history_slot(source_lock, trace) if self.local and sync_mode else source_lock
+                waiter = nullcontext()
+            with waiter as ticket, slot:
+                if self.local and sync_mode in ('process', 'body'):
+                    located = self._located_turn(session, options)
+                    if located:
+                        revision, view, _, evidence = located
+                        try:
+                            return self._timeline_projection(session, thread_id, mode, sync_mode, revision,
+                                                             goal_available, options, sync_view=view,
+                                                             history_evidence=evidence, process_trace=trace)
+                        except history_sync.SyncCursorChanged:
+                            pass  # A hint never proves a cursor is gone.
+                shared = self._waiting_range(session, ticket, options) if ticket else None
+                source = shared.source if shared else (self._sync_history_source(session, sync_mode, options)
+                                                       if sync_mode else (None, None, None, None))
+                sync_revision, sync_view, observation, history_evidence = source
                 source_ready = time.monotonic() if recent_started is not None else None
-                return self._timeline_projection(session, thread_id, mode, sync_mode, sync_revision, goal_available, options,
-                                                 sync_view=sync_view, observation=observation,
-                                                 history_evidence=history_evidence, process_trace=trace)
+                index = shared.index if shared else None
+                if ticket and history_evidence is not None and not shared:
+                    index = Timeline(session.tool_image_cache, track_changes=False)
+                try:
+                    result = self._timeline_projection(session, thread_id, mode, sync_mode, sync_revision, goal_available,
+                                                       options, sync_view=sync_view, observation=observation,
+                                                       range_index=index, history_evidence=history_evidence,
+                                                       process_trace=trace)
+                except history_sync.SyncCursorChanged:
+                    if ticket and not shared:
+                        with session.condition:
+                            active = session.active_range
+                            for pending in session.pending_ranges.values():
+                                if pending.owner == active.owner and pending.interval == active.interval:
+                                    pending.changed = True
+                    raise
+                if index is not None and not shared:
+                    with session.condition:
+                        if session.pending_ranges and self._range_scope(session) == history_evidence.scope:
+                            window = SimpleNamespace(index=index, source=source, scope=self._range_scope(session))
+                            for pending in session.pending_ranges.values():
+                                if not pending.changed:
+                                    pending.window = window
+                return result
 
         if self.local and sync_mode in ('process', 'body'):
             return self._shared_history_read(session, sync_mode, options, read, trace)
@@ -6593,7 +7050,7 @@ class Bridge:
 
     def _timeline_projection(self, session, thread_id, mode, sync_mode, sync_revision, goal_available, options,
                              *, recent_process=False, recent_sequence=None, sync_view=None, observation=None,
-                             history_evidence=None, process_trace=None):
+                             history_evidence=None, process_trace=None, range_index=None):
         conversation = options.get('projection') == 'conversation' or mode == 'process' or bool(sync_mode)
         use_recent = sync_mode == 'recent' or recent_process
         if mode == 'detail':
@@ -6626,12 +7083,24 @@ class Bridge:
                     raise history_sync.SyncCursorChanged('The saved history changed while reading this page')
                 stale_source = sync_revision != current_revision
             with session.condition:
+                if self.local and sync_mode:
+                    resident_scope = self._range_scope(session)
+                    # Only the native index can reopen a specific turn. A
+                    # raw saved prefix stays on its original revision guard.
+                    resident_revision = (session.sync_history_revision
+                                         if (session.history_state or {}).get('historyReadSource') == 'native-index'
+                                         else None)
+                if history_evidence is not None:
+                    scope = self._range_scope(session)
+                    if scope[2:] != history_evidence.scope[2:]:
+                        raise history_sync.SyncCursorChanged('The desktop connection changed during a history read')
+                    stale_source |= scope != history_evidence.scope
                 session.access = self._access(session.origin, session)
                 connected = session.connected
                 permission_mode = linux_permissions.current_mode(session.state) if connected else None
             session.last_timeline_sync = bool(sync_mode)
             if history_evidence is not None:
-                projection = Timeline(session.tool_image_cache)
+                projection = range_index or Timeline(session.tool_image_cache, track_changes=False)
             else:
                 projection = session.sync_timeline if use_recent else session.history_timeline if sync_mode else session.timeline
             if recent_process and (projection.sequence != recent_sequence or options['key'] not in projection.process_groups):
@@ -6649,8 +7118,10 @@ class Bridge:
                 if not any(turn['id'] == turn_id and turn.get('itemsComplete', True)
                            for turn in authoritative_view['turns']):
                     raise history_sync.SyncCursorChanged('The latest process needs its full history')
-                projection = Timeline(session.tool_image_cache)
-            projection.update(authoritative_view, limit=None if sync_mode else session.timeline_limit, conversation=conversation)
+                projection = Timeline(session.tool_image_cache, track_changes=False)
+            interval = (options['start'], options['end']) if range_index is not None else None
+            projection.update(authoritative_view, limit=None if sync_mode else session.timeline_limit,
+                              conversation=conversation, interval=interval)
             if sync_mode:
                 projection.meta['syncPartialHead'] = bool(authoritative_view.get('turns') and
                     authoritative_view['turns'][0].get('itemsComplete') is False)
@@ -6664,7 +7135,7 @@ class Bridge:
                     projection.meta['syncSourceRevision'] = history_sync.digest(sync_revision)
                 if sync_mode == 'recent':
                     projection.meta['syncLiveTail'] = bool(display.get('syncLiveTail'))
-                    observed_sequence = history_evidence[0] if history_evidence is not None else authoritative_view['sequence']
+                    observed_sequence = history_evidence.scope[0] if history_evidence is not None else authoritative_view['sequence']
                     with session.condition:
                         owner = self._recent_process_owner(session) if session.sequence == observed_sequence else None
                     projection.meta['syncProcessSource'] = (owner, sync_revision) if owner else None
@@ -6716,7 +7187,7 @@ class Bridge:
                 if observation:
                     result['sourceVersion'] = self._sync_source_version(thread_id, observation, sync_revision, queue_meta)
                 if history_evidence is not None:
-                    sequence, images = history_evidence
+                    sequence, images = history_evidence.scope[0], history_evidence.images
                     if sync_mode == 'body' and result.get('attachments'):
                         # 뒤늦게 해석한 상세 원본도 실제로 반환한 사진의 증거가 된다.
                         images = {**images, **{attachment['desktopId']: attachment
@@ -6728,11 +7199,18 @@ class Bridge:
                     # 임시 원본 전체를 사진 접근 목록으로 게시하지 않는다. 응답에서
                     # 참조한 증거만 그대로인 세션의 현재 확인 범위에 넣는다.
                     with session.condition:
-                        if visible_images and session.sequence == sequence:
-                            if session.tool_images_sequence != sequence:
-                                session.tool_images = {}
-                            session.tool_images.update(visible_images)
-                            session.tool_images_sequence = sequence
+                        scope = self._range_scope(session)
+                        if (scope[2:] != history_evidence.scope[2:] or (scope != history_evidence.scope
+                                and (result.get('reset') or result.get('deleted')))):
+                            raise history_sync.SyncCursorChanged('The desktop history changed during projection')
+                        if (sync_mode in ('range', 'older', 'process') and history_evidence.indexed
+                                and scope == history_evidence.scope and sync_revision is not None):
+                            for row in result.get('index', ()):
+                                if (row.get('turnStatus') == 'completed' and row.get('turnId')
+                                        and self._outside_loaded_tail(session, row['turnId'])):
+                                    session.history_locations[row['key']] = (scope, sync_revision, row['turnId'])
+                            while len(session.history_locations) > 512:
+                                session.history_locations.pop(next(iter(session.history_locations)))
                 if sync_mode == 'body' and result.get('notModified'):
                     return result
             detail = mode == 'detail' or sync_mode == 'body'
@@ -6743,7 +7221,8 @@ class Bridge:
                     return {**result, 'files': []}
                 evidence = projection.detail_image_evidence.get(result['key'], ())
                 with session.condition:
-                    if session.sequence == session.tool_images_sequence == authoritative_view['sequence']:
+                    if (history_evidence is None and
+                            session.sequence == session.tool_images_sequence == authoritative_view['sequence']):
                         session.tool_images.update({attachment['desktopId']: attachment for attachment in evidence})
                 self._annotate_upload_attachments(session, [result])
                 file_items = [{'type': 'agentMessage', 'text': result['text']}]
@@ -6765,8 +7244,10 @@ class Bridge:
             cwd = authoritative_view.get('cwd')
             # Resolve only evidence in the displayed window, not the entire
             # native snapshot on every poll.
+            if detail:
+                file_rows = [projection.rows[projection.positions[result['key']]]]
             media_items = [{'type': 'ImageView', 'path': path}
-                           for row in (projection.rows[projection.positions[result['key']]:projection.positions[result['key']] + 1] if detail else file_rows)
+                           for row in file_rows
                            for path in projection.image_views.get(row['key'], [])]
         # Resolve links in the delivered page, plus runtime ImageView evidence
         # retained separately from the paged message text.
@@ -6776,7 +7257,85 @@ class Bridge:
         if not detail and sync_mode != 'process':
             self._submission_meta(session, result['meta'])
             result['meta']['forkedFrom'] = self._fork_origin(thread_id)
+        # Resident pages can also return deletions, even when the native
+        # tail already contains both endpoints. Guard those negative proofs.
+        negative = result.get('reset') or result.get('deleted')
+        if history_evidence is not None or self.local and sync_mode in ('range', 'older') and negative:
+            # Attachment, file and submission lookups above can outlive the
+            # connection that proved a deletion. Check again before delivery.
+            try:
+                current = self.store.history_revision(thread_id)
+            except (OSError, RemoteUnavailable, StoreUnavailable):
+                current = None
+            with session.condition:
+                scope = self._range_scope(session)
+            origin = history_evidence.scope if history_evidence is not None else resident_scope
+            stale_source |= scope != origin or sync_revision is not None and current != sync_revision
+            if (scope[2:] != origin[2:] or stale_source and negative
+                    or history_evidence is not None and not _same_rollout_history(sync_revision, current)
+                    or history_evidence is None and display.get('sequence', origin[0]) != origin[0]):
+                raise history_sync.SyncCursorChanged('The desktop history changed during file resolution')
+            # A positive link can survive an append. It is only a hint, and
+            # opening it revalidates the original turn in a fresh snapshot.
+            if history_evidence is not None:
+                self._remember_history_links(session, scope, sync_revision, result, file_rows,
+                                             projection.image_views, detail, cwd, indexed=history_evidence.indexed,
+                                             images=visible_images if sequence == scope[0] else None)
+        if (self.local and sync_mode and history_evidence is None and resident_revision is not None
+                and display.get('sequence') == resident_scope[0]):
+            self._remember_history_links(session, resident_scope, resident_revision, result, file_rows,
+                                         projection.image_views, detail, cwd)
         return result
+
+    def _remember_history_links(self, session, scope, revision, result, rows, views, detail, cwd,
+                                *, indexed=False, images=None):
+        # Store identifiers and turn locations, never file paths, text or bytes.
+        # Runtime photos and assistant-authored file links remain separate.
+        links = {}
+        references, diagrams = {}, {}
+        for file in result.get('files', ()):
+            if file.get('scope') != 'host':
+                target = diagrams if file.get('visualization') else references
+                for ref in file.get('references', ()):
+                    target[ref] = file['id']
+        root = history_sync.digest(cwd)
+        for row in rows:
+            if row.get('turnStatus') not in INDEXED_RESOURCE_STATUSES:
+                continue
+            entry = result if detail else row
+            location = scope[2:], revision, row['turnId'], root
+            for attachment in entry.get('attachments', ()):
+                if attachment.get('desktopId') and attachment.get('type') in ('localImage', 'image'):
+                    links['image', attachment['desktopId']] = location
+                elif attachment.get('desktopId') and attachment.get('type') == 'toolImage':
+                    links['tool', attachment['desktopId']] = (*location, row['key'])
+            text = entry.get('text', '')
+            if references:
+                item = {'type': 'userMessage' if row['role'] == 'user' else 'agentMessage',
+                        'text': text, 'content': entry.get('attachments', [])}
+                for ref in message_file_references(item) | set(views.get(row['key'], ())):
+                    if ref in references:
+                        links['file', references[ref]] = location
+            if diagrams and row['role'] == 'assistant':
+                for ref in visualization_paths([text]):
+                    if ref in diagrams:
+                        links['visualization', diagrams[ref]] = location
+        if not links and not images:
+            return
+        with session.condition:
+            if session.history_owner() == scope[2:]:
+                links = {key: value for key, value in links.items() if self._outside_loaded_tail(session, value[2])}
+                session.history_links.update(links)
+                while len(session.history_links) > 512:
+                    session.history_links.pop(next(iter(session.history_links)))
+                # Only terminal, independently retrievable turns can replace
+                # the current view's image evidence with a location.
+                if images and session.sequence == scope[0]:
+                    if session.tool_images_sequence != session.sequence:
+                        session.tool_images = {}
+                    session.tool_images.update({key: image for key, image in images.items()
+                                                if not indexed or ('tool', key) not in links})
+                    session.tool_images_sequence = session.sequence
 
     def _timeline_files(self, result, cwd, file_items, media_items):
         file_state = {'cwd': cwd, 'turns': [

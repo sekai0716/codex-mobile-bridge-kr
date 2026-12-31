@@ -52,7 +52,8 @@ def _processes():
 class GatewayMetrics:
     modes = frozenset(('page', 'recent', 'watch', 'range', 'process', 'body', 'older', 'scan', 'detail'))
     fields = frozenset(('index_rows', 'index_bytes', 'rollout_bytes', 'spill_bytes', 'spill_errors',
-                        'reads', 'cache_hits', 'wait_ms', 'source_ms', 'missing_base', 'joined'))
+                        'reads', 'cache_hits', 'wait_ms', 'source_ms', 'missing_base', 'joined',
+                        'trim_attempts', 'trim_released', 'trim_ms'))
 
     def __init__(self):
         self.lock = threading.Lock()

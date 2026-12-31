@@ -1,9 +1,11 @@
 import json
 import hashlib
 import copy
+import sqlite3
 import threading
 import time
 from collections import OrderedDict
+from contextlib import closing
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
 import unittest
 import uuid
@@ -113,6 +115,33 @@ class DesktopSnapshotEvidenceTests(unittest.TestCase):
 
 
 class TimelineSyncTests(unittest.TestCase):
+    def test_range_directory_matches_full_pages_without_projecting_unrelated_bodies(self):
+        turns = example_turns()
+        turns[3]['messages'].insert(2, {'role': 'assistant', 'kind': 'agentMessage',
+                                       'phase': 'commentary', 'id': 'progress', 'text': 'progress'})
+        turns[3]['messages'].append({'role': 'activity', 'kind': 'commandExecution', 'id': 'extra', 'text': 'more'})
+        turns[5]['error'] = {'message': 'failed'}
+        turns[6]['fileChanges'] = [{'path': 'p', 'added': 1, 'removed': 0, 'diff': '+x'}]
+        view = {'turns': turns, 'sequence': 42, 'historyComplete': True}
+        full = projection(turns, sequence=42, historyComplete=True)
+        full.meta['syncSourceComplete'] = True
+        directory = Timeline(track_changes=False)
+        known = {r['key']: r['version'] for r in full.rows[::4]}
+        known[full.conversation_rows[-2]['key']] = 'a'*24
+        missing = 'process-'+'a'*24
+        known[missing] = 'a'*24
+        rows = full.conversation_rows
+        for start, end in [(rows[10]['key'], rows[21]['key']), (rows[2]['key'], missing),
+                           (rows[-2]['key'], rows[-2]['key']), (rows[2]['key'], rows[1]['key'])]:
+            with self.subTest(start=start, end=end):
+                directory.update(view, conversation=True, interval=(start, end))
+                directory.meta['syncSourceComplete'] = True
+                args = dict(start=start, end=end, known=known, omitTurn={'turn-5'})
+                self.assertEqual(sync.read(directory, 'range', **args), sync.read(full, 'range', **args))
+                self.assertEqual(sync.needs_older(directory, 'range', args), sync.needs_older(full, 'range', args))
+                self.assertLess(len(directory.rows), 30)
+                self.assertLess(len(directory.details), 30)
+
     def test_process_prefix_survives_tail_updates_but_detects_earlier_edits(self):
         def pages(steps, edited=False):
             turn = {'id': 'run', 'status': 'inProgress', 'messages': [
@@ -256,6 +285,21 @@ class TimelineSyncTests(unittest.TestCase):
                 sync.process(timeline, **options)
             self.assertEqual(error.exception.code, 'sync_cursor_changed')
         self.assertTrue(sync.process(timeline, key=key)['rows'])
+
+    def test_single_row_range_pages_advance_without_guessing_the_next_key(self):
+        timeline = projection(example_turns()[:3], syncSourceComplete=True)
+        rows = timeline.conversation_rows
+        with patch.object(sync, 'PAGE_BYTES', 1):
+            start = rows[0]['key']
+            for i, row in enumerate(rows):
+                page = sync.read(timeline, 'range', start=start, end=rows[-1]['key'])
+                self.assertEqual([entry['key'] for entry in page['rows']], [row['key']])
+                if i < len(rows)-1:
+                    self.assertFalse(page['range']['complete'])
+                    start = page['range']['next']
+                else:
+                    self.assertTrue(page['range']['complete'])
+                    self.assertNotIn('next', page['range'])
 
     def test_exact_range_does_not_delete_cached_children_hidden_by_process_groups(self):
         timeline = projection(example_turns()[:2], syncSourceComplete=True)
@@ -718,6 +762,909 @@ class CodexProviderSyncTests(unittest.TestCase):
     setUp = test_bridge.IntegrationTests.setUp
     tearDown = test_bridge.IntegrationTests.tearDown
 
+    def indexed_turns(self, turns=80, steps=20):
+        import sqlite3
+        from contextlib import closing
+        thread = test_bridge.THREAD
+        with closing(sqlite3.connect(self.root / 'thread_history_1.sqlite')) as db, db:
+            db.executescript("""
+                CREATE TABLE thread_items(thread_id,turn_id,rollout_ordinal,item_json);
+                CREATE INDEX item_order ON thread_items(thread_id, rollout_ordinal);
+                CREATE TABLE thread_turns(thread_id,turn_id,status,error_json,started_at,first_user_item_id);
+                CREATE TABLE thread_history_projection_state(thread_id,next_rollout_byte_offset);
+            """)
+            db.execute('INSERT INTO thread_history_projection_state VALUES(?,?)', (thread, 0))
+            for i in range(turns):
+                tid = f'turn-{i}'
+                db.execute('INSERT INTO thread_turns VALUES(?,?,?,?,?,?)',
+                           (thread, tid, 'completed', None, i+1, f'question-{i}'))
+                items = [{'id': f'question-{i}', 'type': 'userMessage',
+                          'content': [{'type': 'text', 'text': f'question-{i}'}]},
+                         *({'id': f'cmd-{j}', 'type': 'commandExecution', 'command': 'pwd',
+                            'aggregatedOutput': f'result-{i}-{j}'} for j in range(steps)),
+                         {'id': f'answer-{i}', 'type': 'agentMessage', 'text': f'answer-{i}'}]
+                db.executemany('INSERT INTO thread_items VALUES(?,?,?,?)',
+                               ((thread, tid, i*(steps+2)+j, json.dumps(item)) for j,item in enumerate(items)))
+        session = self.bridge.session(thread, attach=False, background=True)
+        session.retry_at = time.monotonic() + 60
+        return session, lambda mode, **options: self.bridge.timeline_read(thread, 'sync', sync_mode=mode, **options)
+
+    def test_cold_recent_locates_twenty_messages_without_rescanning_every_tool_page(self):
+        session, read = self.indexed_turns(turns=48, steps=130)
+        with patch.object(self.bridge.store, 'history', wraps=self.bridge.store.history) as history:
+            page = read('recent')
+        self.assertEqual([row['text'] for row in page['rows'] if sync.primary(row)],
+                         [f'{kind}-{i}' for i in range(38, 48) for kind in ('question', 'answer')])
+        self.assertEqual([t['id'] for t in page['turns'] if t['processes']], [f'turn-{i}' for i in range(38, 48)])
+        self.assertLessEqual(history.call_count, 3)
+        self.assertLessEqual(sum(len(t['items']) for t in session.history_state['turns']), 11*132)
+        self.assertTrue(page['hasMore'])
+        self.assertEqual(read('recent')['index'], page['index'])
+
+    def test_recent_after_long_work_shrinks_when_new_short_turns_fill_the_screen(self):
+        import sqlite3
+        from contextlib import closing
+        session, read = self.indexed_turns(turns=40, steps=180)
+        read('recent')
+        self.assertGreater(session.sync_recent_item_limit, 1600)
+        rollout = self.root / 'sessions/fixture.jsonl'
+        with rollout.open('ab') as stream:
+            stream.write(b'{}\n')
+        with closing(sqlite3.connect(self.root / 'thread_history_1.sqlite')) as db, db:
+            db.execute('UPDATE thread_history_projection_state SET next_rollout_byte_offset=?',
+                       (rollout.stat().st_size,))
+            for i in range(40, 65):
+                tid = f'turn-{i}'
+                db.execute('INSERT INTO thread_turns VALUES(?,?,?,?,?,?)',
+                           (session.id, tid, 'completed', None, i+1, f'q-{i}'))
+                for j, item in enumerate([{'type':'userMessage','id':f'q-{i}','content':[{'type':'text','text':f'q{i}'}]},
+                                          {'type':'agentMessage','id':f'a-{i}','text':f'a{i}'}]):
+                    db.execute('INSERT INTO thread_items VALUES(?,?,?,?)',
+                               (session.id, tid, i*182+j, json.dumps(item)))
+        stats = []
+        with patch.object(self.bridge.store, 'read_stats', side_effect=lambda **values: stats.append(values)):
+            page = read('recent')
+        self.assertEqual([row['text'] for row in page['rows']], [f'{p}{i}' for i in range(55,65) for p in 'qa'])
+        self.assertLessEqual(sum(sample.get('index_rows',0) for sample in stats), 50)
+        self.assertLessEqual(session.sync_recent_item_limit, 50)
+
+    def test_missing_process_seek_does_not_hash_every_unrelated_tool_body_key(self):
+        from bridge.features.sessions import timeline
+        _, read = self.indexed_turns(turns=46, steps=40)
+        recent = read('recent')
+        missing = 'process-' + '7' * 24
+        with patch.object(timeline, 'item_key', wraps=timeline.item_key) as keys:
+            page = read('range', start=recent['index'][0]['key'], end=missing)
+        self.assertEqual(page['deleted'], [missing])
+        self.assertFalse(any(c.args[2] == 'commandExecution' for c in keys.call_args_list))
+
+    def test_deep_range_does_not_replace_the_recent_session_or_hold_all_detail_sources(self):
+        session, read = self.indexed_turns()
+        recent = read('recent')
+        held = session.history_state
+        saved = self.bridge.store.history
+        expected = projection(example_turns()[:4])
+        start, end = expected.conversation_rows[0]['key'], expected.conversation_rows[-1]['key']
+        with patch.object(self.bridge.store, 'history', wraps=saved) as history:
+            page = read('range', start=start, end=end)
+        self.assertEqual([r['text'] for r in page['rows'] if sync.primary(r)],
+                         [f'{kind}-{i}' for i in range(4) for kind in ('question', 'answer')])
+        self.assertTrue(page['range']['complete'])
+        self.assertEqual([r['key'] for r in page['rows'][::3]], [r['key'] for r in expected.conversation_rows[::3]])
+        self.assertLessEqual(history.call_count, 1)
+        self.assertIs(session.history_state, held)
+        self.assertLessEqual(len(session.history_timeline.rows), 280)
+        self.assertEqual(read('recent')['index'], recent['index'])
+        group = page['turns'][0]['processes'][0]['key']
+        step = read('process', key=group)['rows'][0]
+        self.assertIn('result-0-0', read('body', key=step['key'], version=step['version'])['text'])
+
+    def test_expand_old_group_and_body_do_not_scan_all_newer_turns_or_displace_recent(self):
+        session, read = self.indexed_turns(turns=100, steps=60)
+        latest = read('recent')
+        held = session.history_state
+        old = projection(example_turns()[:2]).conversation_rows
+        page = read('range', start=old[0]['key'], end=old[-1]['key'])
+        group = page['turns'][0]['processes'][0]['key']
+        samples = []
+        with patch.object(self.bridge.store, 'read_stats', side_effect=lambda **k: samples.append(k)):
+            process = read('process', key=group, limit=15)
+            rest = read('process', key=group, after=process['next'], limit=60)
+            self.assertEqual([r['order'] for r in process['rows']+rest['rows']], list(range(60)))
+            for row in (process['rows'][0], rest['rows'][-1]):
+                detail = read('body', key=row['key'], version=row['version'])
+                self.assertIn('result-0-'+str(row['order']), detail['text'])
+        self.assertLessEqual(sum(s.get('index_rows',0) for s in samples), 4*63)
+        self.assertIs(session.history_state, held)
+        self.assertLess(len(session.history_timeline.rows), 600)
+        self.assertEqual(read('recent')['index'], latest['index'])
+
+    def test_scroll_back_two_long_pages_and_reopen_a_job_without_replacing_the_live_tail(self):
+        session, read = self.indexed_turns(turns=110, steps=40)
+        page = read('recent')
+        head = page
+        held = session.history_state
+        for end in (100, 80):
+            with patch.object(self.bridge.store, 'history', wraps=self.bridge.store.history) as history:
+                page = read('older', before=page['before'], limit=40)
+            self.assertEqual([r['text'] for r in page['rows'] if sync.primary(r)],
+                             [f'{kind}-{i}' for i in range(end-20,end) for kind in ('question','answer')])
+            self.assertLessEqual(history.call_count, 1)
+            with patch.object(self.bridge.store, 'history', side_effect=AssertionError('unexpected full scan')):
+                group = page['turns'][0]['processes'][0]['key']
+                step = read('process', key=group)['rows'][0]
+                self.assertIn(f'result-{end-20}-0', read('body', key=step['key'], version=step['version'])['text'])
+            self.assertIs(session.history_state, held)
+            self.assertEqual(read('recent')['index'], head['index'])
+
+    def connect_paginated_desktop(self, session):
+        with session.condition:
+            session.owner, session.connected = 'desktop', True
+            session.state = {'id': session.id, 'cwd': session.history_state['cwd'],
+                             'turns': session.history_state['turns'][-3:],
+                             'turnsPagination': {'hasLoadedOldest': False}, 'threadRuntimeStatus': {'type': 'idle'}}
+            session.changed()
+
+    def with_index_keys(self):
+        with closing(sqlite3.connect(self.root / 'thread_history_1.sqlite')) as db, db:
+            db.execute('ALTER TABLE thread_items ADD COLUMN item_id')
+            db.execute('ALTER TABLE thread_items ADD COLUMN item_type')
+            db.execute("UPDATE thread_items SET item_id=json_extract(item_json,'$.id'), "
+                       "item_type=json_extract(item_json,'$.type')")
+
+    def test_old_anchors_fetch_only_intervening_turn_bodies_in_a_busy_chat(self):
+        session, read = self.indexed_turns(turns=70, steps=50)
+        self.with_index_keys()
+        read('recent')
+        held = session.history_state
+        old = projection(example_turns()[1:4]).conversation_rows
+        for connected in (False, True):
+            if connected:
+                with closing(sqlite3.connect(self.root / 'thread_history_1.sqlite')) as db, db:
+                    db.execute("UPDATE thread_items SET item_type=upper(substr(item_type,1,1)) || substr(item_type,2)")
+                self.connect_paginated_desktop(session)
+            for left, right in ((0, -1), (1, -2), (0, 0)):
+                rows = []
+                with self.subTest(connected=connected, left=left, right=right), \
+                        patch.object(self.bridge.store, 'read_stats', side_effect=lambda **kw: rows.append(kw)):
+                    page = read('range', start=old[left]['key'], end=old[right]['key'])
+                    expected = old[left:old.index(old[right]) + 1]
+                    self.assertTrue(page['range']['complete'])
+                    self.assertEqual([r['key'] for r in page['index']], [r['key'] for r in expected])
+                    self.assertIs(session.history_state, held)
+                    self.assertGreater(sum(s.get('index_rows', 0) for s in rows), 0)
+                    self.assertLessEqual(sum(s.get('index_rows', 0) for s in rows), 3 * 52)
+
+    def test_unrelated_interleaved_commands_do_not_force_a_full_scan(self):
+        session, read = self.indexed_turns(turns=72, steps=20)
+        self.with_index_keys()
+        with closing(sqlite3.connect(self.root / 'thread_history_1.sqlite')) as db, db:
+            # A command from an earlier turn landed after another turn started.
+            db.execute("UPDATE thread_items SET rollout_ordinal=? WHERE turn_id=? AND item_id=?",
+                       (21 * 22 + 1, 'turn-20', 'cmd-3'))
+            db.execute("UPDATE thread_items SET rollout_ordinal=? WHERE turn_id=? AND item_id=?",
+                       (20 * 22 + 4, 'turn-21', 'cmd-0'))
+        read('recent')
+        initial = session.history_state
+        for start in (2, 27):
+            old = projection(example_turns()[start:start+3]).conversation_rows
+            rows = []
+            with self.subTest(start=start), patch.object(self.bridge.store, 'read_stats',
+                                                         side_effect=lambda **kw: rows.append(kw)):
+                page = read('range', start=old[0]['key'], end=old[-1]['key'])
+                self.assertEqual([r['key'] for r in page['index']], [r['key'] for r in old])
+                self.assertIs(session.history_state, initial)
+                self.assertLessEqual(sum(s.get('index_rows', 0) for s in rows), 3 * 22)
+
+    def test_shortcut_refuses_interleaving_on_either_boundary_and_ambiguous_order(self):
+        rows = [(t, f'q-{i}', 'userMessage', 8-i) for i, t in enumerate('gfedcdba')]
+        def locate(a, b, source=rows):
+            lo, hi = (sync.item_key(*rows[i][:3]) for i in (a,b))
+            return sync.interval_locator(lo, hi)(source, False, 100)
+        for i,j in ((5, 2), (6, 3), (4, 4), (6, 2)):
+            self.assertIsNone(locate(i,j))
+        self.assertIsNone(locate(2,1, [rows[0], (*rows[1][:3], 8), *rows[2:]]))
+        self.assertIsNone(locate(2,1, [rows[0], (*rows[1][:3], 9), *rows[2:]]))
+        self.assertEqual(locate(2,1), (6,7))
+        self.assertEqual(locate(7,6), (1,2))
+
+    def test_index_key_hints_cannot_certify_unrelated_or_deleted_rows(self):
+        session, read = self.indexed_turns()
+        self.with_index_keys()
+        read('recent')
+        old = projection(example_turns()[2:6]).conversation_rows
+        with closing(sqlite3.connect(self.root / 'thread_history_1.sqlite')) as db, db:
+            db.execute("UPDATE thread_items SET item_id='wrong' WHERE item_id='question-2'")
+        page = read('range', start=old[0]['key'], end=old[-1]['key'])
+        self.assertTrue(page['range']['complete'])
+        self.assertEqual([r['key'] for r in page['index']], [r['key'] for r in old])
+        missing = 'process-' + 'f' * 24
+        stale = read('range', start=old[0]['key'], end=missing)
+        self.assertTrue(stale['reset'])
+        self.assertEqual(stale['deleted'], [missing])
+
+    def test_range_crossing_late_commands_matches_the_full_turn_order(self):
+        session, read = self.indexed_turns(turns=4, steps=0)
+        self.with_index_keys()
+        with closing(sqlite3.connect(self.root / 'thread_history_1.sqlite')) as db, db:
+            db.execute('UPDATE thread_items SET rollout_ordinal=rollout_ordinal*200')
+            for ordinal in (601, 1401):
+                item = dict(type='commandExecution', id=f'late-{ordinal}', command='old command')
+                db.execute('INSERT INTO thread_items VALUES(?,?,?,?,?,?)', (session.id, 'turn-0', ordinal,
+                           json.dumps(item), item['id'], item['type']))
+            for i in range(170):
+                item = dict(type='commandExecution', id=f'c{i}', command='working')
+                db.execute('INSERT INTO thread_items VALUES(?,?,?,?,?,?)', (session.id, 'turn-3', 1201+i,
+                           json.dumps(item), item['id'], item['type']))
+        session.set_history(self.bridge.store.history(session.id, turn_limit=2, item_limit=40))
+        rows = projection(example_turns()[1:3]).conversation_rows
+        expected = [r['key'] for r in rows if r['role'] in ('user', 'assistant')]
+        query = dict(start=expected[0], end=expected[-1])
+        page = read('range', **query)
+        session.set_history(self.bridge.store.history(session.id, turn_limit=10, item_limit=500))
+        complete = read('range', **query)
+        self.assertEqual([r['key'] for r in complete['index']], expected)
+        self.assertEqual([r['key'] for r in page['index']], expected)
+        self.assertTrue(page['range']['complete'])
+
+    def test_partial_native_tail_orders_late_commands_like_the_complete_history(self):
+        session, read = self.indexed_turns(turns=20, steps=0)
+        self.with_index_keys()
+        keys = lambda i: sync.item_key(f'turn-{i}', f'question-{i}', 'userMessage')
+        with closing(sqlite3.connect(self.root / 'thread_history_1.sqlite')) as db:
+            db.execute('UPDATE thread_items SET rollout_ordinal=rollout_ordinal*10')
+            for turn, count in ((1, 1), (18, 1), (18, 2)):
+                with db:
+                    db.execute('DELETE FROM thread_items WHERE item_type=?', ('commandExecution',))
+                    for index, ordinal in enumerate([20*turn+1, *range(61,61+count)]):
+                        item = dict(type='commandExecution', id=f'late-{index}', command='test')
+                        db.execute('INSERT INTO thread_items VALUES(?,?,?,?,?,?)', (session.id,
+                                   'turn-3' if index else 'turn-0', ordinal, json.dumps(item), item['id'], item['type']))
+                for mode, options in [('range', dict(start=keys(1), end=sync.item_key('turn-2','answer-2','agentMessage'))),
+                                      ('recent', {}), ('older', dict(before=keys(19), limit=2))]:
+                    with self.subTest(turn=turn, count=count, mode=mode):
+                        def fetch(limit):
+                            session.set_history(self.bridge.store.history(session.id, turn_limit=2, item_limit=limit))
+                            return [row['key'] for row in read(mode, **options)['index']]
+                        partial = fetch(40)
+                        complete = fetch(500)
+                        self.assertTrue(complete)
+                        self.assertEqual(partial, complete)
+
+    def test_range_never_proves_deletion_from_interleaved_partial_turns(self):
+        session, read = self.indexed_turns(turns=20, steps=0)
+        self.with_index_keys()
+        start = sync.item_key('turn-0','answer-0','agentMessage')
+        end = sync.item_key('turn-2','answer-2','agentMessage')
+        question = sync.item_key('turn-1','question-1','userMessage')
+        with closing(sqlite3.connect(self.root / 'thread_history_1.sqlite')) as db, db:
+            db.execute('UPDATE thread_items SET rollout_ordinal=rollout_ordinal*10')
+            db.execute("UPDATE thread_items SET rollout_ordinal=21 WHERE item_id='answer-0'")
+            for i in (1,2):
+                item = dict(type='commandExecution', id=f'c-{i}', command='working')
+                db.execute('INSERT INTO thread_items VALUES(?,?,?,?,?,?)', (session.id, 'turn-3', 60+i,
+                           json.dumps(item), item['id'], item['type']))
+        query = dict(start=start, end=end, known={question: 'a'*24})
+        session.set_history(self.bridge.store.history(session.id, turn_limit=20, item_limit=500))
+        expected = read('range', **query)
+        self.assertIn(question, [r['key'] for r in expected['index']])
+        for limit in (40,39):
+            with self.subTest(limit=limit):
+                session.set_history(self.bridge.store.history(session.id, turn_limit=2, item_limit=limit))
+                actual = read('range', **query)
+                self.assertFalse(actual['deleted'])
+                self.assertEqual([r['key'] for r in actual['index']], [r['key'] for r in expected['index']])
+                self.assertTrue(actual['range']['complete'])
+
+    def test_process_in_a_second_partial_turn_recovers_commands_during_reconnect(self):
+        session, read = self.indexed_turns(turns=20, steps=0)
+        with closing(sqlite3.connect(self.root / 'thread_history_1.sqlite')) as db, db:
+            db.execute("UPDATE thread_turns SET first_user_item_id=NULL WHERE turn_id='turn-1'")
+            db.execute("UPDATE thread_items SET rollout_ordinal=2 WHERE turn_id='turn-0' AND rollout_ordinal=1")
+            db.execute("UPDATE thread_items SET rollout_ordinal=rollout_ordinal+2 WHERE rollout_ordinal>=7")
+            for i in (1, 3, 7, 8):
+                item = dict(type='commandExecution', id=f'cmd-{i}', command=f'echo {i}')
+                if i < 7:
+                    db.execute("UPDATE thread_items SET item_json=?, rollout_ordinal=? "
+                               "WHERE turn_id='turn-1' AND rollout_ordinal=?",
+                               (json.dumps(item), i, 2 if i == 1 else 3))
+                else:
+                    db.execute('INSERT INTO thread_items VALUES(?,?,?,?)', (session.id, 'turn-3', i, json.dumps(item)))
+        self.with_index_keys()
+        self.assertFalse(session.connected)
+        key = sync.process_key({'turnId': 'turn-1'}, 'start')
+        for limit in (500, 40, 39):
+            for options in ({}, {'after': 'latest'}):
+                with self.subTest(limit=limit, options=options):
+                    session.set_history(self.bridge.store.history(session.id, turn_limit=20, item_limit=limit))
+                    page = read('process', key=key, **options)
+                    self.assertEqual([row['key'] for row in page['rows']],
+                                     [sync.item_key('turn-1', f'cmd-{i}', 'commandExecution') for i in (1, 3)])
+
+    def test_recent_lag_neither_erases_the_display_nor_publishes_an_unread_revision(self):
+        self.assert_recent_catches_up(38)
+
+    def test_small_recent_lag_waits_for_the_index_without_claiming_a_complete_history(self):
+        self.assert_recent_catches_up(2)
+
+    def test_medium_recent_lag_waits_for_the_index_without_claiming_a_complete_history(self):
+        self.assert_recent_catches_up(12)
+
+    def test_recent_reopens_an_index_that_catches_up_after_raw_fallback(self):
+        session, read = self.indexed_turns(turns=45, steps=2)
+        self.with_index_keys()
+        read('recent')
+        path = self.root / 'sessions/fixture.jsonl'
+        with path.open('a') as stream:
+            for record in [
+                dict(type='event_msg', payload=dict(type='task_started', turn_id='turn-44')),
+                dict(type='response_item', payload=dict(type='message', role='assistant', id='answer-44',
+                     content=[dict(type='output_text', text='fallback')]))]:
+                stream.write(json.dumps(record)+'\n')
+        late = path.stat().st_mtime_ns + 3_000_000_000
+        with patch('bridge.features.sessions.store.time.time_ns', return_value=late), \
+                patch('bridge.features.sessions.store.time.sleep'):
+            interim = read('recent')
+        self.assertIn('fallback', [r['text'] for r in interim['rows']])
+        with patch.object(self.bridge.store, 'history', wraps=self.bridge.store.history) as reads:
+            self.assertTrue(read('watch', ifVersion=interim['sourceVersion'])['notModified'])
+            read('recent')
+            reads.assert_not_called()
+            with closing(sqlite3.connect(self.root/'thread_history_1.sqlite')) as db, db:
+                db.execute('UPDATE thread_history_projection_state SET next_rollout_byte_offset=?', (path.stat().st_size,))
+                db.execute('UPDATE thread_items SET item_json=? WHERE item_id=?',
+                           (json.dumps({'type': 'agentMessage', 'id': 'answer-44', 'text': 'indexed'}), 'answer-44'))
+            self.assertFalse(read('watch', ifVersion=interim['sourceVersion'])['notModified'])
+            final = read('recent')
+            self.assertEqual([r['text'] for r in final['rows'] if sync.primary(r)][-1], 'indexed')
+            self.assertEqual(len([r for r in final['rows'] if sync.primary(r)]), 20)
+            reads.reset_mock()
+            self.assertTrue(read('watch', ifVersion=final['sourceVersion'])['notModified'])
+            self.assertEqual(read('recent')['index'], final['index'])
+            reads.assert_not_called()
+
+    def assert_recent_catches_up(self, steps):
+        session, read = self.indexed_turns(turns=45, steps=steps)
+        self.with_index_keys()
+        recent = read('recent')
+        held, stamp = session.history_state, session.sync_history_revision
+        path = self.root / 'sessions/fixture.jsonl'
+        with path.open('ab') as stream:
+            stream.write(b'{}\n')
+        with patch('bridge.features.sessions.store.time.sleep'), \
+                patch.object(self.bridge.store, '_history', side_effect=AssertionError('raw projection is behind')):
+            interim = read('recent')
+        self.assertEqual(interim['index'], recent['index'])
+        self.assertIs(session.history_state, held)
+        self.assertEqual(session.sync_history_revision, stamp)
+        with closing(sqlite3.connect(self.root / 'thread_history_1.sqlite')) as db, db:
+            db.execute('UPDATE thread_history_projection_state SET next_rollout_byte_offset=?', (path.stat().st_size,))
+            db.execute('UPDATE thread_items SET item_json=? WHERE item_id=?',
+                       (json.dumps({'type': 'agentMessage', 'id': 'answer-44', 'text': 'caught up'}), 'answer-44'))
+        latest = read('recent')
+        self.assertIn('caught up', [row.get('text') for row in latest['rows']])
+        self.assertEqual(session.sync_history_revision, self.bridge.store.history_revision(session.id))
+
+    def test_deep_process_and_body_with_a_paginated_desktop_keep_the_recent_tail(self):
+        session, read = self.indexed_turns()
+        read('recent')
+        held = session.history_state
+        self.connect_paginated_desktop(session)
+        old = projection(example_turns()[:2]).conversation_rows
+        page = read('range', start=old[0]['key'], end=old[-1]['key'])
+        group = page['turns'][0]['processes'][0]['key']
+        with patch.object(self.bridge.store, 'history', side_effect=AssertionError('unexpected full scan')):
+            step = read('process', key=group)['rows'][0]
+            self.assertIn('result-0-0', read('body', key=step['key'], version=step['version'])['text'])
+        self.assertIs(session.history_state, held)
+        self.assertEqual(len(session.state['turns']), 3)
+
+    def test_unhinted_deep_detail_after_reconnect_does_not_promote_an_entire_archive(self):
+        session, read = self.indexed_turns(turns=75, steps=55)
+        head = read('recent')
+        old = projection(example_turns()[:2]).conversation_rows
+        page = read('range', start=old[0]['key'], end=old[-1]['key'])
+        group = page['turns'][0]['processes'][0]['key']
+        step = read('process', key=group)['rows'][0]
+        for mode in ('body', 'process'):
+            with self.subTest(mode=mode):
+                self.connect_paginated_desktop(session)
+                self.assertFalse(session.history_locations)
+                with patch.object(self.bridge.store, 'history', wraps=self.bridge.store.history) as history:
+                    if mode == 'body':
+                        self.assertIn('result-0-0', read('body', key=step['key'], version=step['version'])['text'])
+                    else:
+                        self.assertEqual(read('process', key=group)['rows'][0]['key'], step['key'])
+                self.assertLessEqual(history.call_count, 2)
+                self.assertLessEqual(len(session.history_state['turns']), 10)
+                self.assertLessEqual(len(session.history_timeline.rows), 600)
+                self.assertEqual([r['key'] for r in read('recent')['index']], [r['key'] for r in head['index']])
+
+    def test_deep_range_rechecks_tail_activity_if_the_source_grows_during_a_scan(self):
+        session, read = self.indexed_turns()
+        read('recent')
+        self.connect_paginated_desktop(session)
+        revision = session.sync_history_revision
+        session.desktop_saved_tail_probe = ((session.owner, session.connection_epoch, tuple(revision)),
+                                            {'turn-79': {'message': 'new-reply'}})
+        original = self.bridge.store.history
+        def growing(*args, **options):
+            nonlocal revision
+            saved = original(*args, **options)
+            revision = [*revision[:2], 99, 100, 100]
+            return {**saved, '_historyRevision': revision}
+        old = projection(example_turns()[:2]).conversation_rows
+        with (patch.object(self.bridge.store, 'history', side_effect=growing) as scan,
+              patch.object(self.bridge.store, 'history_revision', side_effect=lambda _:revision),
+              patch.object(self.bridge.store, 'live_rollout_activity', return_value={}) as probe):
+            page = read('range', start=old[0]['key'], end=old[-1]['key'])
+        self.assertEqual([r['text'] for r in page['rows'] if sync.primary(r)],
+                         ['question-0','answer-0','question-1','answer-1'])
+        self.assertLessEqual(scan.call_count, 2)
+        probe.assert_called_with(session.id, revision)
+
+    def test_deep_range_cannot_prove_deletion_for_a_reconnected_session(self):
+        session, read = self.indexed_turns()
+        read('recent')
+        self.connect_paginated_desktop(session)
+        old = projection(example_turns()[:2]).conversation_rows
+        missing = 'f'*24+'-0'
+        project = self.bridge._timeline_projection
+        def reconnect(*args, **kwargs):
+            self.assertIsNotNone(kwargs['history_evidence'])
+            with session.condition:
+                session.owner = 'new-owner'
+                session.connection_epoch += 1
+                session.changed(watch=True)
+            return project(*args, **kwargs)
+        with (patch.object(self.bridge, '_timeline_projection', side_effect=reconnect),
+              self.assertRaises(sync.SyncCursorChanged)):
+            read('range', start=old[0]['key'], end=missing, known={missing:'c'*24})
+        self.assertFalse(session.history_locations)
+
+    def test_recheck_deletion_after_file_resolution_and_attachment_annotation(self):
+        session, read = self.indexed_turns()
+        read('recent')
+        self.connect_paginated_desktop(session)
+        key = projection(example_turns()[:1]).conversation_rows[0]['key']
+        missing = 'f'*24+'-0'
+        for name in ('_timeline_files', '_annotate_upload_attachments'):
+            original = getattr(self.bridge, name)
+
+            def change(*args, **kwargs):
+                original(*args, **kwargs)
+                if name == '_timeline_files':
+                    with session.condition:
+                        session.connection_epoch += 1
+                        session.changed(watch=True)
+                else:
+                    with (self.root / 'sessions/fixture.jsonl').open('ab') as stream:
+                        stream.write(b'{}\n')
+
+            with self.subTest(name=name), patch.object(self.bridge, name, side_effect=change), \
+                    self.assertRaises(sync.SyncCursorChanged):
+                read('range', start=key, end=missing, known={missing:'c'*24})
+
+    def test_deletions_in_resident_range_recheck_both_owner_and_file_after_projection(self):
+        session, read = self.indexed_turns(turns=20)
+        read('recent')
+        self.connect_paginated_desktop(session)
+        rows = projection(example_turns()[17:19]).conversation_rows
+        gone = sync.item_key('turn-17', 'gone', 'agentMessage')
+        query = dict(start=rows[0]['key'], end=rows[-1]['key'], known={gone:'c'*24})
+        original = self.bridge._timeline_files
+        self.assertEqual(read('range', **query)['deleted'], [gone])
+        for reason in ('owner', 'revision'):
+            def change(*args, **kwargs):
+                original(*args, **kwargs)
+                if reason == 'owner':
+                    with session.condition:
+                        session.connection_epoch += 1
+                        session.changed(watch=True)
+                else:
+                    self.advance_index()
+            with self.subTest(reason=reason), patch.object(self.bridge, '_timeline_files', side_effect=change), \
+                    self.assertRaises(sync.SyncCursorChanged):
+                read('range', **query)
+
+    def test_precise_file_and_visualization_links_survive_refresh_but_not_replacement(self):
+        from bridge.features.workspace.visualize import identifier, MARKER, END
+        session, read = self.indexed_turns()
+        workspace = self.root/'project'
+        workspace.mkdir()
+        file, diagram = workspace/'map.png', workspace/'diagram.html'
+        file.write_bytes(b'image')
+        diagram.write_text('<p>diagram</p>')
+        file_id = hashlib.sha256(str(file.resolve()).encode()).hexdigest()
+        diagram_id = identifier(str(diagram))
+        with closing(sqlite3.connect(self.root/'state_5.sqlite')) as db, db:
+            db.execute('UPDATE threads SET cwd=?', (str(workspace),))
+        index = self.root/'thread_history_1.sqlite'
+        with closing(sqlite3.connect(index)) as db, db:
+            for i, text in enumerate([f'[map]({file}) ' + MARKER + json.dumps({'path': str(diagram)}) + END,
+                                      f'backup {file}.bak and {diagram}.bak']):
+                item = dict(type='agentMessage', id=f'answer-{i}', text=text)
+                db.execute('UPDATE thread_items SET item_json=? WHERE rollout_ordinal=?', (json.dumps(item), 22*i+21))
+        read('recent')
+        self.connect_paginated_desktop(session)
+        old = projection(example_turns()[:2]).conversation_rows
+        page = read('range', start=old[0]['key'], end=old[-1]['key'])
+        self.assertEqual({f['id'] for f in page['files']}, {file_id, diagram_id})
+        with patch.object(self.bridge, 'session', return_value=session):
+            for step in ('shown', 'watch', 'append'):
+                if step == 'watch':
+                    with session.condition:
+                        session.changed(watch=True)
+                if step == 'append':
+                    self.advance_index()
+                with self.subTest(step=step, kind='file'):
+                    self.assertEqual(self.bridge.artifact(session.id, file_id)['path'], file)
+                with self.subTest(step=step, kind='visualization'):
+                    self.assertEqual(self.bridge.visualization(session.id, diagram_id)['text'], '<p>diagram</p>')
+            original = self.bridge._timeline_files
+            for event in ('watch', 'append'):
+                def update(*args, **kwargs):
+                    original(*args, **kwargs)
+                    if event == 'watch':
+                        with session.condition:
+                            session.changed(watch=True)
+                    else:
+                        self.advance_index()
+                session.history_links.clear()
+                with self.subTest(during=event), patch.object(self.bridge, '_timeline_files', side_effect=update):
+                    page = read('range', start=old[0]['key'], end=old[-1]['key'])
+                    self.assertEqual({f['id'] for f in page['files']}, {file_id, diagram_id})
+                    self.assertEqual(self.bridge.artifact(session.id, file_id)['path'], file)
+                    self.assertEqual(self.bridge.visualization(session.id, diagram_id)['text'], '<p>diagram</p>')
+            with closing(sqlite3.connect(index)) as db, db:
+                db.execute('DELETE FROM thread_items WHERE rollout_ordinal=21')
+            self.advance_index()
+            with self.assertRaises(KeyError):
+                self.bridge.artifact(session.id, file_id)
+            with self.assertRaises(PermissionError):
+                self.bridge.visualization(session.id, diagram_id)
+
+    def advance_index(self):
+        path = self.root/'sessions/fixture.jsonl'
+        with path.open('ab') as stream:
+            stream.write(b'{}\n')
+        with closing(sqlite3.connect(self.root/'thread_history_1.sqlite')) as db, db:
+            db.execute('UPDATE thread_history_projection_state SET next_rollout_byte_offset=?', (path.stat().st_size,))
+
+    def test_resident_saved_resources_reopen_outside_the_native_desktop_tail(self):
+        self.check_resident_resources('completed')
+
+    def test_interrupted_saved_resources_reopen_outside_the_native_desktop_tail(self):
+        self.check_resident_resources('interrupted')
+
+    def test_failed_saved_resources_reopen_outside_the_native_desktop_tail(self):
+        self.check_resident_resources('failed')
+
+    def check_resident_resources(self, status):
+        import base64
+        from test_tool_images import PNG
+        session, read = self.indexed_turns(turns=20, steps=2)
+        workspace = self.root/'resident'
+        workspace.mkdir()
+        photo, file = self.root/'input.png', workspace/'result.txt'
+        photo.write_bytes(base64.b64decode(PNG))
+        file.write_text('result')
+        with closing(sqlite3.connect(self.root/'state_5.sqlite')) as db, db:
+            db.execute('UPDATE threads SET cwd=?', (str(workspace),))
+        with closing(sqlite3.connect(self.root/'thread_history_1.sqlite')) as db, db:
+            db.execute("UPDATE thread_turns SET status=? WHERE turn_id='turn-10'", (status,))
+            for pos, item in [(40, {'id':'question-10','type':'userMessage',
+                                    'content':[{'type':'localImage','path':str(photo)}]}),
+                              (43, {'id':'answer-10','type':'agentMessage','text':f'[file]({file})'})]:
+                db.execute('UPDATE thread_items SET item_json=? WHERE rollout_ordinal=?', (json.dumps(item),pos))
+        read('recent')
+        self.connect_paginated_desktop(session)
+        rows = projection(example_turns()[10:13]).conversation_rows
+        for mode, options in [('recent', {}), ('range', dict(start=rows[0]['key'], end=rows[-1]['key'])),
+                              ('older', dict(before=rows[-1]['key'], limit=5))]:
+            with self.subTest(mode=mode), patch.object(self.bridge, 'session', return_value=session):
+                session.history_links.clear()
+                page = read(mode, **options)
+                attachment = next(row for row in page['rows'] if row['key']==rows[0]['key'])['attachments'][0]
+                fid = next(f['id'] for f in page['files'] if f['id'] == hashlib.sha256(str(file).encode()).hexdigest())
+                with self.subTest(resource='image'):
+                    preview, source = self.bridge.desktop_image_preview(session.id, attachment['desktopId'])
+                    self.assertEqual((preview['previewBytes'], source), (photo.read_bytes(),'desktop'))
+                with self.subTest(resource='file'):
+                    self.assertEqual(self.bridge.artifact(session.id, fid)['path'], file)
+
+    def test_recent_body_only_link_and_tool_image_survive_a_watch_refresh(self):
+        import base64
+        from test_tool_images import PNG, image
+        session, read = self.indexed_turns(turns=20, steps=2)
+        workspace = self.root/'recent-body'
+        workspace.mkdir()
+        file = workspace/'report.txt'
+        file.write_text('report')
+        with closing(sqlite3.connect(self.root/'state_5.sqlite')) as db, db:
+            db.execute('UPDATE threads SET cwd=?', (str(workspace),))
+        shot = {'id':'s', 'type':'mcpToolCall','server':'cua_repl','tool':'js',
+                'arguments':{'title':'check'},'result':{'content':[image()]}}
+        reply = dict(id='answer-10',type='agentMessage',text='x'*9000+f'\n[report]({file})')
+        with closing(sqlite3.connect(self.root/'thread_history_1.sqlite')) as db, db:
+            db.execute('UPDATE thread_items SET item_json=? WHERE rollout_ordinal=41', (json.dumps(shot),))
+            db.execute('UPDATE thread_items SET item_json=? WHERE rollout_ordinal=43', (json.dumps(reply),))
+        read('recent')
+        self.connect_paginated_desktop(session)
+        with patch.object(self.bridge, 'session', return_value=session):
+            page = read('recent')
+            self.assertFalse(page['files'])
+            answer = next(row for row in page['rows'] if row['role']=='assistant' and row['turnId']=='turn-10')
+            group = next(row for row in page['index'] if row.get('processCursor') and row['turnId']=='turn-10')
+            step = read('process', key=group['key'])['rows'][0]
+            with patch.object(self.bridge,'_sync_history_source',side_effect=AssertionError('unexpected reload')):
+                fid = read('body', key=answer['key'], version=answer['version'])['files'][0]['id']
+                identifier = read('body', key=step['key'], version=step['version'])['attachments'][0]['desktopId']
+            with session.condition:
+                session.changed(watch=True)
+            read('recent')
+            with self.subTest(resource='file'):
+                self.assertEqual(self.bridge.artifact(session.id, fid)['path'], file)
+            with self.subTest(resource='image'):
+                result, kind = self.bridge.desktop_image_preview(session.id, identifier)
+                self.assertEqual((result['previewBytes'], kind), (base64.b64decode(PNG),'tool'))
+
+            indexed = self.bridge.store.indexed_turns
+
+            def while_reading(*args, **kwargs):
+                snapshot = indexed(*args, **kwargs)
+                with session.condition:
+                    session.state['threadRuntimeStatus'] = {'type': 'active'}
+                    session.changed(watch=True)
+                return snapshot
+
+            with patch.object(self.bridge.store, 'indexed_turns', side_effect=while_reading):
+                with self.subTest(during='status change'):
+                    result, kind = self.bridge.desktop_image_preview(session.id, identifier)
+                    self.assertEqual((result['previewBytes'], kind), (base64.b64decode(PNG), 'tool'))
+
+            preview = self.bridge._saved_tool_preview
+
+            def during_preview(*args, **kwargs):
+                value = preview(*args, **kwargs)
+                with session.condition:
+                    if event == 'watch':
+                        session.state['threadRuntimeStatus'] = {'type': 'idle'}
+                    elif event == 'workspace':
+                        session.state['cwd'] = str(self.root / 'elsewhere')
+                    else:
+                        session.history_links.clear()
+                    session.changed(watch=True)
+                return value
+
+            for event in ('watch', 'workspace', 'removed'):
+                with self.subTest(during=event), patch.object(
+                        self.bridge, '_saved_tool_preview', side_effect=during_preview) as decode:
+                    session.state['cwd'] = str(workspace)
+                    if event == 'watch':
+                        result = self.bridge._history_resource(session, 'tool', identifier)
+                        self.assertEqual(result['previewBytes'], base64.b64decode(PNG))
+                    else:
+                        with self.assertRaises(KeyError):
+                            self.bridge._history_resource(session, 'tool', identifier)
+                    decode.assert_called_once()
+
+    def test_interrupted_tool_image_is_still_available_without_a_completed_turn_hint(self):
+        import base64
+        from test_tool_images import PNG, image
+        session, read = self.indexed_turns(turns=70, steps=3)
+        item = {'id':'shot', 'type':'mcpToolCall','server':'cua_repl','tool':'js',
+                'arguments':{'title':'check'},'result':{'content':[image()]}}
+        with closing(sqlite3.connect(self.root/'thread_history_1.sqlite')) as db, db:
+            db.execute('UPDATE thread_items SET item_json=? WHERE rollout_ordinal=1', (json.dumps(item),))
+            db.execute("UPDATE thread_turns SET status='interrupted' WHERE turn_id='turn-0'")
+        self.with_index_keys()
+        read('recent')
+        self.connect_paginated_desktop(session)
+        rows = projection(example_turns()[:1]).conversation_rows
+        page = read('range', start=rows[0]['key'], end=rows[-1]['key'])
+        entry = read('process', key=page['turns'][0]['processes'][0]['key'])['rows'][0]
+        detail = read('body', key=entry['key'], version=entry['version'])
+        identifier = detail['attachments'][0]['desktopId']
+        with patch.object(self.bridge, 'session', return_value=session):
+            result, kind = self.bridge.desktop_image_preview(session.id, identifier)
+            self.assertEqual((result['previewBytes'],kind),(base64.b64decode(PNG),'tool'))
+            with session.condition:
+                session.changed(watch=True)
+            read('recent')
+            result, kind = self.bridge.desktop_image_preview(session.id, identifier)
+            self.assertEqual((result['previewBytes'],kind),(base64.b64decode(PNG),'tool'))
+
+    def test_old_tool_images_reopen_by_the_original_call_after_eviction_and_append(self):
+        import base64
+        from bridge.features.sessions.tool_images import ToolImageCache
+        from test_tool_images import PNG, image
+        session, read = self.indexed_turns(turns=64, steps=3)
+        session.tool_image_cache = ToolImageCache(max_entries=1)
+        samples = [base64.b64decode(PNG) + bytes([i]) for i in range(8)]
+        with closing(sqlite3.connect(self.root/'thread_history_1.sqlite')) as db, db:
+            for i, data in enumerate(samples):
+                item = {'id':f'shot-{i}', 'type':'mcpToolCall','server':'cua_repl','tool':'js',
+                        'arguments':{'title':'check'},'result':{'content':[image(base64.b64encode(data).decode())]}}
+                db.execute('UPDATE thread_items SET item_json=? WHERE rollout_ordinal=?', (json.dumps(item),i*5+1))
+        self.with_index_keys()
+        read('recent')
+        self.connect_paginated_desktop(session)
+        ids = []
+        for i, data in enumerate(samples):
+            rows = projection(example_turns()[i:i+1]).conversation_rows
+            page = read('range', start=rows[0]['key'], end=rows[-1]['key'])
+            entry = read('process', key=page['turns'][0]['processes'][0]['key'])['rows'][0]
+            detail = read('body', key=entry['key'], version=entry['version'])
+            ids.append(detail['attachments'][0]['desktopId'])
+            self.assertEqual(ids[-1], hashlib.sha256(data).hexdigest())
+        with self.subTest(memory='bounded'):
+            self.assertLessEqual(len(session.tool_images),1)
+        with patch.object(self.bridge, 'session', return_value=session):
+            self.advance_index()
+            with session.condition:
+                session.changed(watch=True)
+            for i in (7,0,3):
+                with self.subTest(reopened=i):
+                    result, kind = self.bridge.desktop_image_preview(session.id, ids[i])
+                    self.assertEqual((result['previewBytes'],kind),(samples[i],'tool'))
+            with closing(sqlite3.connect(self.root/'thread_history_1.sqlite')) as db, db:
+                db.execute("UPDATE thread_items SET item_json=json_set(item_json,'$.id','different-call') "
+                           "WHERE rollout_ordinal=1")
+            self.advance_index()
+            with self.assertRaises(KeyError):
+                self.bridge.desktop_image_preview(session.id, ids[0])
+            with session.condition:
+                session.connection_epoch += 1
+                session.changed(watch=True)
+            with self.assertRaises(KeyError):
+                self.bridge.desktop_image_preview(session.id, ids[3])
+
+    def test_deep_range_attachments_and_file_links_are_resolved_from_verified_turns_only(self):
+        import base64
+        import sqlite3
+        from contextlib import closing
+        from test_tool_images import PNG
+        session, read = self.indexed_turns()
+        workspace = self.root/'project'
+        workspace.mkdir()
+        photo, generated, outside, file = self.root/'input.png', self.root/'output.png', self.root/'other.png', workspace/'a.png'
+        raw = base64.b64decode(PNG)
+        for path in (photo, generated, outside, file):
+            path.write_bytes(raw)
+        def identifier(path):
+            return hashlib.sha256(str(path.resolve()).encode()).hexdigest()
+        with closing(sqlite3.connect(self.root/'state_5.sqlite')) as db, db:
+            db.execute('UPDATE threads SET cwd=?', (str(workspace),))
+        with closing(sqlite3.connect(self.root/'thread_history_1.sqlite')) as db, db:
+            for pos, item in enumerate([
+                {'id':'question-0','type':'userMessage','content':[{'type':'localImage','path':str(photo)}]},
+                {'id':'draw','type':'imageGeneration','savedPath':str(generated),'status':'completed'},
+                {'id':'link','type':'agentMessage','text':f'![file]({file}) ![outside]({outside})'}
+            ]):
+                db.execute('UPDATE thread_items SET item_json=? WHERE rollout_ordinal=?',(json.dumps(item),pos))
+        read('recent')
+        held = session.history_state
+        old = projection(example_turns()[:2]).conversation_rows
+        for connected in (False, True):
+            if connected:
+                self.connect_paginated_desktop(session)
+            with self.subTest(connected=connected), patch.object(self.bridge, 'session', return_value=session):
+                page = read('range', start=old[0]['key'], end=old[-1]['key'])
+                self.assertIn(identifier(file), [f['id'] for f in page['files']])
+                self.assertEqual(self.bridge.artifact(session.id, identifier(file))['path'], file)
+                question = page['rows'][0]
+                group = page['turns'][0]['processes'][0]['key']
+                drawing = read('process', key=group)['rows'][0]
+                for row, path in ((question, photo), (drawing, generated)):
+                    detail = read('body', key=row['key'], version=row['version'])
+                    self.assertEqual(detail['attachments'][0]['desktopId'], identifier(path))
+                    preview, source = self.bridge.desktop_image_preview(session.id, identifier(path))
+                    self.assertEqual((preview['previewBytes'], source), (raw,'desktop'))
+                for path in (outside, file):
+                    with self.assertRaises(KeyError):
+                        self.bridge.desktop_image_preview(session.id, identifier(path))
+                with self.assertRaises(KeyError):
+                    self.bridge.artifact(session.id, identifier(outside))
+                with patch.object(self.bridge.store,'history_revision',return_value=[8,8,8,8,8]):
+                    with self.assertRaises(KeyError):
+                        self.bridge.desktop_image_preview(session.id, identifier(photo))
+                    with self.assertRaises(KeyError):
+                        self.bridge.artifact(session.id, identifier(file))
+                self.assertIs(session.history_state, held)
+        with session.condition:
+            session.changed(watch=True)
+        self.advance_index()
+        with patch.object(self.bridge, 'session', return_value=session):
+            for path in (photo, generated):
+                with self.subTest(reopened=path.name):
+                    preview, source = self.bridge.desktop_image_preview(session.id, identifier(path))
+                    self.assertEqual((preview['previewBytes'], source), (raw, 'desktop'))
+            self.assertEqual(self.bridge.artifact(session.id, identifier(file))['path'], file)
+            with patch.dict(session.state, cwd=str(self.root)):
+                with self.assertRaises(KeyError):
+                    self.bridge.desktop_image_preview(session.id, identifier(photo))
+                with self.assertRaises(KeyError):
+                    self.bridge.artifact(session.id, identifier(file))
+            session.owner = 'other-owner'
+            with self.assertRaises(KeyError):
+                self.bridge.desktop_image_preview(session.id, identifier(generated))
+            with self.assertRaises(KeyError):
+                self.bridge.artifact(session.id, identifier(file))
+            with session.condition:
+                session.changed()
+            self.assertFalse(session.history_links)
+
+    def test_completed_detail_after_append_does_not_reopen_unrelated_turns(self):
+        session, read = self.indexed_turns()
+        self.with_index_keys()
+        read('recent')
+        self.connect_paginated_desktop(session)
+        old = projection(example_turns()[1:3]).conversation_rows
+        original = self.bridge.store.indexed_turns
+
+        def during_read(*args, **options):
+            page = original(*args, **options)
+            self.advance_index()
+            return page
+
+        for scenario in ('after', 'during', 'watch'):
+            with self.subTest(scenario=scenario):
+                session.history_locations.clear()
+                page_read = during_read if scenario == 'during' else original
+                with patch.object(self.bridge.store, 'indexed_turns', side_effect=page_read):
+                    page = read('range', start=old[0]['key'], end=old[-1]['key'])
+                    group = page['turns'][0]['processes'][0]['key']
+                    if scenario == 'after':
+                        self.advance_index()
+                    if scenario == 'watch':
+                        with session.condition:
+                            session.changed(watch=True)
+                    with patch.object(self.bridge.store, 'history', side_effect=AssertionError('deep scan')):
+                        step = read('process', key=group)['rows'][0]
+                        if scenario == 'after':
+                            self.advance_index()
+                        if scenario == 'watch':
+                            with session.condition:
+                                session.changed(watch=True)
+                        body = read('body', key=step['key'], version=step['version'])
+                        self.assertIn('result-1-0', body['text'])
+
+    def test_location_hint_does_not_reuse_a_replaced_turn_or_survive_session_change(self):
+        session, read = self.indexed_turns()
+        read('recent')
+        old = projection(example_turns()[:2]).conversation_rows
+        group = read('range', start=old[0]['key'], end=old[-1]['key'])['turns'][0]['processes'][0]['key']
+        self.assertIn(group, session.history_locations)
+        original = self.bridge.store.indexed_turns
+        def replaced(*args, **kwargs):
+            data = original(*args, **kwargs)
+            data['_historyRevision'] = [9,9,9,9,9]
+            data['turns'][0]['items'][1]['command'] = 'wrong revision'
+            return data
+        with patch.object(self.bridge.store, 'indexed_turns', side_effect=replaced):
+            self.assertEqual(read('process', key=group)['rows'][0]['text'], 'pwd')
+        with session.condition:
+            session.changed(watch=True)
+        self.assertFalse(session.history_locations)
+
+    def test_missing_range_proves_deletion_once_without_leaking_into_recent_or_legacy_versions(self):
+        session, read = self.indexed_turns()
+        recent = read('recent')
+        missing = 'process-' + 'b' * 24
+        start = recent['index'][-2]['key']
+        held = session.history_state
+        with patch.object(self.bridge.store, 'history', wraps=self.bridge.store.history) as history:
+            result = read('range', start=start, end=missing, known={start:'c'*24})
+        self.assertTrue(result['reset'])
+        self.assertEqual(result['deleted'], [missing])
+        self.assertLessEqual(history.call_count, 1)
+        self.assertIs(session.history_state, held)
+        self.assertFalse(session.history_timeline.versions)
+        self.assertFalse(session.sync_timeline.versions)
+        session.timeline.update(session.timeline_view(), limit=40)
+        self.assertIn(session.timeline.sequence, session.timeline.versions)
+
     def test_history_slot_rejects_contention_without_releasing_another_read(self):
         lock = threading.Lock()
         with lock, self.assertRaises(sync.HistoryReadBusy):
@@ -726,6 +1673,338 @@ class CodexProviderSyncTests(unittest.TestCase):
         with self.bridge._history_slot(lock, None, timeout=.01):
             self.assertTrue(lock.locked())
         self.assertFalse(lock.locked())
+
+    def test_range_contention_needs_progress_of_the_same_read_and_has_a_deadline(self):
+        class Contention:
+            def __init__(self, reads, ready):
+                self.reads = iter(reads)
+                self.ready, self.waits, self.released = ready, 0, False
+            def acquire(self, timeout):
+                self.waits += 1
+                return self.waits == self.ready
+            def release(self):
+                self.released = True
+            def progress(self):
+                return next(self.reads)
+
+        for readings, ready, waits in (
+                ([('a', 0), ('a', 2)], 2, 2),
+                ([None, None], 2, 1),
+                ([('a', 5), ('a', 5)], 2, 1),
+                ([('a', 5), ('b', 9)], 2, 1),
+                ([('a', 5), None], 2, 1),
+                ([('a', 0), ('a', 1), ('a', 2), ('a', 3)], 4, 3)):
+            lock = Contention(readings, ready)
+            with self.subTest(readings=readings):
+                if ready == waits:
+                    with self.bridge._history_slot(lock, None, progress=lock.progress):
+                        self.assertFalse(lock.released)
+                else:
+                    with self.assertRaises(sync.HistoryReadBusy), \
+                            self.bridge._history_slot(lock, None, progress=lock.progress):
+                        self.fail('blocked read entered')
+                self.assertEqual(lock.waits, waits)
+                self.assertEqual(lock.released, ready == waits)
+
+    def test_interval_reopens_a_fresh_transaction_when_the_file_changes_during_location(self):
+        session, read = self.indexed_turns(turns=80, steps=4)
+        self.with_index_keys()
+        read('recent')
+        rows = projection(example_turns()[1:3]).conversation_rows
+        query = dict(start=rows[0]['key'], end=rows[-1]['key'])
+        locate = sync.interval_locator(**query)
+        self.bridge.store.history_cache.clear()
+        calls = []
+
+        def changing(*args):
+            result = locate(*args)
+            calls.append(result)
+            if len(calls) == 1:
+                (self.root/'sessions/fixture.jsonl').touch()
+            return result
+
+        with patch.object(sync, 'interval_locator', return_value=changing):
+            found = self.bridge._located_interval(session, query, concurrent=True)
+        self.assertIsNotNone(found)
+        self.assertEqual(found[0],self.bridge.store.history_revision(session.id))
+        self.assertEqual(len(calls),2)
+
+    def test_interval_allows_tail_cache_refresh_but_rejects_owner_and_watch_changes(self):
+        session, read = self.indexed_turns()
+        self.with_index_keys()
+        read('recent')
+        self.connect_paginated_desktop(session)
+        rows = projection(example_turns()[1:3]).conversation_rows
+        query = dict(start=rows[0]['key'], end=rows[-1]['key'])
+        original = self.bridge.store.indexed_turns
+
+        for change in ['cache', 'watch', 'owner']:
+            def fetch(*args, **kwargs):
+                saved = original(*args, **kwargs)
+                with session.condition:
+                    if change == 'owner':
+                        session.connection_epoch += 1
+                    session.changed(watch=change == 'watch')
+                return saved
+
+            with self.subTest(change=change), patch.object(self.bridge.store,'indexed_turns',side_effect=fetch):
+                found = self.bridge._located_interval(session, query, concurrent=True)
+                self.assertEqual(bool(found), change=='cache')
+
+    def test_short_interval_checks_boundaries_without_transferring_every_command_key(self):
+        session, read = self.indexed_turns(turns=80, steps=40)
+        self.with_index_keys()
+        read('recent')
+        rows = projection(example_turns()[1:3]).conversation_rows
+        query = dict(start=rows[0]['key'], end=rows[-1]['key'])
+        locate = sync.interval_locator(**query)
+        counts = []
+
+        def count(keys, *args):
+            items = list(keys)
+            counts.append(len(items))
+            return locate(items,*args)
+
+        with patch.object(sync, 'interval_locator', return_value=count):
+            self.assertIsNotNone(self.bridge._located_interval(session, query, concurrent=True))
+        self.assertEqual(counts, [160])
+
+    def test_concurrent_interval_bounds_rows_and_bytes_before_decoding(self):
+        session, read = self.indexed_turns(turns=60, steps=20)
+        self.with_index_keys()
+        read('recent')
+
+        def locate(end):
+            options = dict(start=sync.item_key('turn-1', 'question-1', 'userMessage'),
+                           end=sync.item_key(f'turn-{end}', f'answer-{end}', 'agentMessage'))
+            return self.bridge._located_interval(session, options, concurrent=True)
+
+        self.assertIsNotNone(locate(2))
+        # Rollout ordinals also count events that never become indexed rows.
+        with closing(sqlite3.connect(self.root / 'thread_history_1.sqlite')) as db, db:
+            db.execute('UPDATE thread_items SET rollout_ordinal=rollout_ordinal*100')
+        with self.subTest(gaps=True):
+            self.assertIsNotNone(locate(2))
+        with patch('bridge.features.sessions.store._index_body_rows') as bodies:
+            self.assertIsNone(locate(49))
+            with closing(sqlite3.connect(self.root / 'thread_history_1.sqlite')) as db, db:
+                db.execute("UPDATE thread_items SET item_json=? WHERE turn_id='turn-1' AND item_id='cmd-0'",
+                           (json.dumps({'id': 'cmd-0', 'type': 'commandExecution',
+                                        'aggregatedOutput': 'x' * (4 * 1024 * 1024)}),))
+            self.assertIsNone(locate(2))
+            bodies.assert_not_called()
+
+    def test_short_interval_can_open_its_process_and_body_during_an_unrelated_scan(self):
+        session, read = self.indexed_turns()
+        self.with_index_keys()
+        recent = read('recent')
+        self.connect_paginated_desktop(session)
+        old = projection(example_turns()[1:3]).conversation_rows
+        started, release = threading.Event(), threading.Event()
+        history = self.bridge.store.history
+
+        def slow(*args, **kwargs):
+            started.set()
+            self.assertTrue(release.wait(6))
+            return history(*args, **kwargs)
+
+        with patch.object(self.bridge.store, 'history', side_effect=slow), ThreadPoolExecutor(max_workers=2) as pool:
+            scan = pool.submit(read, 'range', start=recent['index'][0]['key'], end='process-' + 'a'*24)
+            try:
+                self.assertTrue(started.wait(3))
+                page = read('range', start=old[0]['key'], end=old[-1]['key'])
+                group = page['turns'][0]['processes'][0]['key']
+                step = pool.submit(read, 'process', key=group).result(2)['rows'][0]
+                body = pool.submit(read, 'body', key=step['key'], version=step['version']).result(2)
+                self.assertIn('result-1-0', body['text'])
+                with session.condition:
+                    session.changed(watch=True)
+                self.assertNotIn(step['key'], session.history_locations)
+                refreshed = pool.submit(read, 'body', key=step['key'], version=step['version']).result(2)
+                self.assertEqual(refreshed['text'], body['text'])
+                self.assertFalse(scan.done())
+            finally:
+                release.set()
+            self.assertTrue(scan.result(3)['reset'])
+
+    def test_previous_screen_does_not_block_opening_saved_rows_outside_the_native_tail(self):
+        session, read = self.indexed_turns(turns=20, steps=10)
+        self.with_index_keys()
+        read('recent')
+        self.connect_paginated_desktop(session)
+        recent = read('recent')
+        rows = [r for r in recent['index'] if r['turnId'] == 'turn-10']
+        group = next(r['key'] for r in rows if r.get('processCursor'))
+        command = read('process', key=group)['rows'][3]
+        with session.condition:
+            session.changed(watch=True)
+        self.assertIn(group, session.sync_timeline.conversation_positions)
+        self.assertIn(command['key'], session.sync_timeline.positions)
+        busy = Mock()
+        busy.acquire.return_value = False
+        with self.bridge._range_waiter(session) as ticket, patch.object(session, 'sync_history_lock', busy):
+            self.bridge._waiting_range(session, ticket, dict(start=recent['index'][-1]['key'], end='process-' + 'f'*24))
+            with self.subTest(request='body'):
+                detail = read('body', key=command['key'], version=command['version'])
+                self.assertIn('result-10-3', detail['text'])
+            with self.subTest(request='process'):
+                self.assertEqual(read('process', key=group)['rows'][3]['key'], command['key'])
+            with self.subTest(request='range'):
+                page = read('range', start=rows[0]['key'], end=rows[-1]['key'])
+                self.assertEqual([r['key'] for r in page['index']], [r['key'] for r in rows])
+            self.assertFalse(session.short_range_lock.locked())
+            busy.acquire.assert_not_called()
+            native = next(r['key'] for r in recent['index'] if r['turnId']=='turn-18' and r.get('processCursor'))
+            self.assertIsNone(self.bridge._located_turn(session, dict(key=native), concurrent=True))
+
+    def test_short_verified_range_does_not_queue_behind_a_missing_cursor(self):
+        session, read = self.indexed_turns()
+        self.with_index_keys()
+        recent = read('recent')
+        self.connect_paginated_desktop(session)
+        first, missing = recent['index'][0]['key'], 'process-' + 'd' * 24
+        old = projection(example_turns()[1:3]).conversation_rows
+        started, finish = threading.Event(), threading.Event()
+        history = self.bridge.store.history
+
+        def slow(*args, **kwargs):
+            started.set()
+            self.assertTrue(finish.wait(5))
+            return history(*args, **kwargs)
+
+        project = self.bridge._timeline_projection
+
+        def project_interval(*args, **kwargs):
+            self.assertTrue(session.short_range_lock.locked())
+            return project(*args, **kwargs)
+
+        with (patch.object(self.bridge.store, 'history', side_effect=slow) as reads,
+              ThreadPoolExecutor(max_workers=3) as pool):
+            scan = pool.submit(read, 'range', start=first, end=missing)
+            try:
+                self.assertTrue(started.wait(3))
+                with patch.object(self.bridge, '_timeline_projection', side_effect=project_interval):
+                    interval = pool.submit(read, 'range', start=old[0]['key'], end=old[-1]['key'])
+                    page = interval.result(2)
+                self.assertFalse(session.short_range_lock.locked())
+                self.assertEqual([row['key'] for row in page['index']], [row['key'] for row in old])
+                self.assertFalse(page['deleted'])
+                self.assertFalse(scan.done())
+                self.assertEqual(reads.call_count, 1)
+            finally:
+                finish.set()
+            self.assertEqual(scan.result(5)['deleted'], [missing])
+        self.assertFalse(session.pending_ranges)
+        self.assertIsNone(session.active_range)
+
+    def test_concurrent_ranges_share_only_the_scan_and_validate_each_interval(self):
+        from contextlib import contextmanager
+
+        session, read = self.indexed_turns()
+        recent = read('recent')
+        first = recent['index'][0]['key']
+        missing = 'process-' + 'd' * 24
+        older = projection(example_turns()[:2]).conversation_rows
+        waiting, started, release = threading.Event(), threading.Event(), threading.Event()
+        history, slot = self.bridge.store.history, self.bridge._history_slot
+
+        @contextmanager
+        def observe(lock, *args, **kwargs):
+            if lock is session.sync_history_lock and lock.locked():
+                waiting.set()
+            with slot(lock, *args, **kwargs):
+                yield
+
+        def slow(*args, **kwargs):
+            started.set()
+            self.assertTrue(release.wait(5))
+            return history(*args, **kwargs)
+
+        with (patch.object(self.bridge, '_history_slot', side_effect=observe),
+              patch.object(self.bridge.store, 'history', side_effect=slow) as reads,
+              ThreadPoolExecutor(max_workers=2) as pool):
+            a = pool.submit(read, 'range', start=first, end=missing)
+            try:
+                self.assertTrue(started.wait(3))
+                b = pool.submit(read, 'range', start=older[0]['key'], end=older[-1]['key'],
+                                omitTurn=frozenset({'turn-1'}), heldText=frozenset({'a'*24}))
+                self.assertTrue(waiting.wait(3))
+            finally:
+                release.set()
+            self.assertEqual(a.result(5)['deleted'], [missing])
+            second = b.result(5)
+            self.assertTrue(second['range']['complete'])
+            self.assertEqual([r['text'] for r in second['rows'] if sync.primary(r)], ['question-0', 'answer-0'])
+            self.assertEqual(reads.call_count, 1)
+        self.assertFalse(session.pending_ranges)
+        self.assertLessEqual(len(session.history_timeline.rows), 280)
+
+    def test_waiting_retries_of_a_stale_missing_cursor_do_not_repeat_the_deep_scan(self):
+        from contextlib import contextmanager
+
+        session, read = self.indexed_turns(turns=50, steps=4)
+        recent = read('recent')
+        options = dict(start=recent['index'][0]['key'], end='process-' + 'b'*24)
+        original, slot = self.bridge.store.history, self.bridge._history_slot
+        running, queued = threading.Event(), threading.Event()
+
+        @contextmanager
+        def observe(lock, *args, **kwargs):
+            if lock is session.sync_history_lock and lock.locked():
+                with session.condition:
+                    if len(session.pending_ranges) == 2:
+                        queued.set()
+            with slot(lock, *args, **kwargs):
+                yield
+
+        def grow(*args, **kwargs):
+            saved = original(*args, **kwargs)
+            running.set()
+            self.assertTrue(queued.wait(3))
+            self.advance_index()
+            return saved
+
+        with (ThreadPoolExecutor(max_workers=3) as pool, patch.object(self.bridge, '_history_slot', side_effect=observe),
+              patch.object(self.bridge.store, 'history', side_effect=grow) as scans):
+            jobs = [pool.submit(read, 'range', **options)]
+            self.assertTrue(running.wait(3))
+            jobs.extend(pool.submit(read, 'range', **options) for _ in range(2))
+            for job in jobs:
+                with self.assertRaises(sync.SyncCursorChanged):
+                    job.result(5)
+            self.assertEqual(scans.call_count, 1)
+        self.assertFalse(session.pending_ranges)
+        self.assertIsNone(session.active_range)
+        self.assertEqual(read('range', **options)['deleted'], [options['end']])
+
+    def test_waiting_history_reads_use_a_growing_prefix_only_for_proved_positive_intervals(self):
+        session, read = self.indexed_turns()
+        read('recent')
+        keys = [r['key'] for r in projection(example_turns()[:3]).conversation_rows]
+        options = dict(start=keys[0], end=keys[-1])
+        missing = 'process-'+'a'*24
+        history = self.bridge.store.history
+        revision = session.sync_history_revision
+        def append(*args, **kwargs):
+            nonlocal revision
+            saved = history(*args, **kwargs)
+            revision = [*revision[:2], revision[2]+120, 2, 2]
+            return saved
+        with (patch.object(self.bridge.store, 'history_revision', side_effect=lambda _:revision),
+              patch.object(self.bridge.store, 'history', side_effect=append) as reads,
+              self.bridge._range_waiter(session) as waiting,
+              self.bridge._range_waiter(session) as absent,
+              self.bridge._range_waiter(session) as changed):
+            page = read('range', known={missing:'d'*24}, **options)
+            self.assertFalse(page['range']['complete'])
+            self.assertEqual(page['deleted'], [])
+            self.assertEqual([r['text'] for r in page['rows'] if sync.primary(r)][-1], 'answer-2')
+            shared = self.bridge._waiting_range(session, waiting, dict(start=keys[0],end=keys[2]))
+            self.assertIsNotNone(shared)
+            self.assertIsNone(self.bridge._waiting_range(session, absent, dict(start=keys[0], end=missing)))
+            revision = [1,2,100,3,3]
+            self.assertIsNone(self.bridge._waiting_range(session, changed, options))
+            self.assertEqual(reads.call_count, 1)
 
     def test_slow_projection_does_not_queue_live_process_body_or_reconnect_requests(self):
         thread = test_bridge.THREAD
@@ -1011,7 +2290,7 @@ class CodexProviderSyncTests(unittest.TestCase):
         session.state = {'id': thread, 'turns': [active], 'turnsPagination': {'hasLoadedOldest': False},
                          'threadRuntimeStatus': {'type': 'active'}}
 
-        def saved(sid, *, turn_limit, item_limit):
+        def saved(sid, *, turn_limit, item_limit, seek=None):
             left = item_limit
             turns = []
             for turn in reversed([*prior, active]):
@@ -1333,8 +2612,11 @@ class CodexProviderSyncTests(unittest.TestCase):
         owner, epoch = session.owner, session.connection_epoch
         revision = [1, 2, 100, 100, 100]
 
-        def saved(sid, *, turn_limit, item_limit):
+        def saved(sid, *, turn_limit, item_limit, seek=None):
             items = [question, *tools]
+            if seek is not None:
+                self.assertIsInstance(seek, sync.RecentAnchor)
+                self.assertEqual(seek.max_rows, item_limit)
             complete = item_limit >= len(items)
             return {'id': sid, '_historyRevision': revision, 'historyReadSource': 'native-index',
                     'turnsPagination': {'hasLoadedOldest': item_limit >= len(items) + len(prior['items'])},
@@ -1402,7 +2684,7 @@ class CodexProviderSyncTests(unittest.TestCase):
                 session.changed(watch=True)
             revision = [1, 2, 155, 155, 155]
             self.assertIn(original, read('recent')['deleted'])
-            history.assert_called_once_with(thread, turn_limit=2, item_limit=40)
+            history.assert_called_once_with(thread, turn_limit=2, item_limit=40, seek=ANY)
 
             with session.condition:
                 session.connection_epoch += 1
@@ -1424,7 +2706,7 @@ class CodexProviderSyncTests(unittest.TestCase):
             latest = read('recent')
             self.assertNotEqual(process_key(latest), original)
             self.assertIn(original, latest['deleted'])
-            history.assert_called_once_with(thread, turn_limit=2, item_limit=1 + len(tools) + 20)
+            history.assert_called_once_with(thread, turn_limit=2, item_limit=1 + len(tools) + 20, seek=ANY)
 
     def test_process_replacement_requires_every_old_activity_in_order(self):
         turn = {'id': 'turn', 'messages': []}

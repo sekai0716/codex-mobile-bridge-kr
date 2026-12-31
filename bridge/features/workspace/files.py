@@ -309,6 +309,11 @@ def _references(state):
     return candidates, comments, user_candidates
 
 
+def message_file_references(item):
+    """Use the same explicit links as the artifact resolver for a single row."""
+    return set().union(*_references({'turns': [{'items': [item]}]}))
+
+
 def host_file_links(state, files=()):
     """Offer explicit host-file actions without reading a path while rendering.
 

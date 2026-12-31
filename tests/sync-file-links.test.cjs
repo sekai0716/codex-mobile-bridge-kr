@@ -136,6 +136,60 @@ test('Codex history cache preserves saved titles that match the unnamed-chat tra
  }
 });
 
+test('range validation never uses another page as evidence for deletions',async()=>{
+ const f=await fixture(),scope=f.cache.scope('codex','local','range-hints');
+ const page=key=>({...f.page,rows:[{...f.row,key}],index:[{...f.row,key}]});
+ const params={start:'first',end:'first',limit:100};
+ f.cache.onlinePage(scope,'recent',{},page('other'),f.cache.onlineKnown(scope,'recent'));
+ const known=()=>f.cache.onlineKnown(scope,'range',params,'live');
+ assert.deepEqual(known().getAll('known'),[]);
+ f.cache.onlinePage(scope,'range',params,page('first'),known());
+ assert.deepEqual(known().getAll('known'),['first:'+f.row.version]);
+});
+
+test('history validation after mobile eviction requests uncached bodies in the first response',async()=>{
+ const f=await fixture(),scope=f.cache.scope('codex','local','evicted');
+ f.window.CodexBridgeNativeOffline={};
+ const first={...f.row,version:'e'.repeat(24)},end={...first,key:'other'};
+ const calls=[];
+ const request=async url=>{
+  const hints=new URL(url,'http://localhost').searchParams.getAll('known');
+  calls.push(hints);
+  const same=hints.includes(first.key+':'+first.version);
+  return {...f.page,index:[first,end],rows:same?[end]:[first,end],unchanged:same?[first.key]:[]};
+ };
+ const result=await f.read({scope,url:'/sync',request},'range',{start:first.key,end:end.key},'live',
+  ()=>true,undefined,undefined,undefined,[first,end]);
+ assert.deepEqual(Array.from(result.rows,r=>r.key),[first.key,end.key]);
+ assert.equal(calls.length,1);
+ assert.ok(calls[0].some(hint=>hint.startsWith(first.key+':')));
+});
+
+test('range deletion hints survive a full mobile reload without resurrecting removed turns',async()=>{
+ const f=await fixture(),scope=f.cache.scope('codex','local','many-omissions');
+ f.window.CodexBridgeNativeOffline={};
+ const memory=f.cache.memory(scope);
+ for(let i=0;i<60;i++)memory.bans.add(('banned-turn-'+i).padEnd(36,'_'));
+ const verify=Array.from({length:80},(_,i)=>({key:'process-'+i.toString(16).padStart(24,'0'),version:'a'.repeat(24)}));
+ const last=verify.at(-1).key;
+ const calls=[];
+ const request=async url=>{
+  const query=new URL(url,'http://localhost').searchParams;
+  assert.ok(query.toString().length<=6500);
+  const hints=query.getAll('known');
+  calls.push(hints.length);
+  const banned={...f.row,turnId:[...memory.bans][0],key:'hidden'};
+  const present={...f.row,key:last};
+  return {...f.page,index:[present,banned],rows:calls.length>1?[present,banned]:[banned],
+   unchanged:calls.length>1?[]:[last],deleted:hints.map(h=>h.split(':')[0])};
+ };
+ const result=await f.read({scope,url:'/sync',request},'range',{start:verify[0].key,end:last},'live',
+  ()=>true,undefined,undefined,undefined,verify);
+ assert.deepEqual(Array.from(result.rows,r=>r.key),[last]);
+ assert.deepEqual(calls,[79,79]);
+ assert.deepEqual(Array.from(result.deleted),verify.slice(0,-1).map(r=>r.key));
+});
+
 test('live recent hints retain the current question after a long process page',async()=>{
  const f=await fixture(),scope=f.cache.scope('codex','local','active');
  const input={...f.row,key:'input',role:'user',originalQuestion:true};

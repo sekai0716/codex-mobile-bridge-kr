@@ -40,6 +40,11 @@ command.extend([
 certificate_package = distribution('certifi')
 license_file = next(p for p in certificate_package.files if p.name == 'LICENSE')
 command.extend(['--add-data', str(certificate_package.locate_file(license_file))+':licenses/certifi'])
+if (3, 10) <= sys.version_info[:2] < (3, 14):
+    zstd_package = distribution('backports.zstd')
+    for license_file in zstd_package.files:
+        if license_file.name in ('LICENSE.txt', 'LICENSE_zstd.txt'):
+            command.extend(['--add-data', str(zstd_package.locate_file(license_file))+':licenses/backports.zstd'])
 # The SSH adapter intentionally injects these source modules into remote Python.
 for relative in json.loads((root/'scripts/gateway-resources.json').read_text(encoding='utf-8')):
     source_file = root/relative

@@ -17,6 +17,63 @@ def turn(key, text):
             'items': [{'type': 'agentMessage', 'id': key + '-reply', 'text': text}]}
 
 
+class HistoryMemoryTests(unittest.TestCase):
+    def test_cache_hits_and_empty_refreshes_do_not_postpone_release_indefinitely(self):
+        from bridge.app.history_memory import HistoryMemory
+        now = 1000
+        memory = HistoryMemory()
+        with (patch('bridge.app.history_memory._release_free_pages', return_value=True) as trim,
+              patch('bridge.app.history_memory.time.monotonic', side_effect=lambda: now)):
+            with memory.reading():
+                memory.record(index_bytes=36*1024*1024)
+            for _ in range(6):
+                now += 3
+                with memory.reading():
+                    memory.record(reads=1, cache_hits=1, index_bytes=0)
+                memory.idle()
+            trim.assert_called_once_with()
+
+    def test_large_reads_release_only_unused_pages_once_idle_and_rate_limited(self):
+        from bridge.app.history_memory import HistoryMemory
+        now = 1000
+        memory = HistoryMemory()
+        with (patch('bridge.app.history_memory._release_free_pages', return_value=True) as trim,
+              patch('bridge.app.history_memory.time.monotonic', side_effect=lambda: now)):
+            memory.record(index_bytes=1024)
+            now += 60
+            memory.idle()
+            trim.assert_not_called()
+            with memory.reading(), self.assertRaises(ValueError):
+                memory.record(index_bytes=40*1024*1024)
+                now += 60
+                memory.idle()
+                trim.assert_not_called()
+                raise ValueError('interrupted read')
+            memory.idle()
+            trim.assert_not_called()
+            now += 15
+            memory.idle()
+            trim.assert_called_once_with()
+            memory.record(rollout_bytes=50*1024*1024)
+            now += 20
+            memory.idle()
+            trim.assert_called_once_with()
+            now += 60
+            memory.idle()
+            self.assertEqual(trim.call_count, 2)
+            now += 60
+            memory.idle()
+            self.assertEqual(trim.call_count, 2)
+
+    def test_no_native_allocator_call_on_unsupported_platform_or_libc(self):
+        from bridge.app.history_memory import _release_free_pages
+        with patch('sys.platform', 'win32'), patch('ctypes.CDLL') as dll:
+            self.assertFalse(_release_free_pages())
+            dll.assert_not_called()
+        with patch('sys.platform','linux'), patch('ctypes.CDLL',return_value=object()):
+            self.assertFalse(_release_free_pages())
+
+
 class IdleSessionHistoryTests(unittest.TestCase):
     setUp = support.IntegrationTests.setUp
     tearDown = support.IntegrationTests.tearDown

@@ -17,8 +17,29 @@ import time
 from contextlib import closing, contextmanager, ExitStack
 from pathlib import Path
 
+try:
+    from compression import zstd
+except ImportError:
+    try:
+        from backports import zstd
+    except ImportError:
+        zstd = None  # Optional in source and remote Python environments.
+
 ROLLOUT_TIME_BYTES = 2 * 1024 * 1024
 LIVE_ROLLOUT_BYTES = 64 * 1024
+INDEX_SEEK_ROWS = 65536
+CONCURRENT_INTERVAL_ROWS = 1024
+CONCURRENT_INTERVAL_BYTES = 4 * 1024 * 1024
+INDEXED_RESOURCE_STATUSES = frozenset(('completed', 'interrupted', 'failed', 'cancelled', 'aborted'))
+HIDDEN_INDEX_TYPES = ('strictReviewNotice', 'sleep', 'enteredReviewMode', 'exitedReviewMode')
+
+
+class HistoryIndexPending(Exception):
+    """The current SQLite snapshot must be reopened to match the rollout."""
+    def __init__(self, stamp, segment):
+        self.revision = list(_rollout_revision(stamp))
+        self.segment = segment
+        super().__init__('저장된 대화 색인을 갱신하고 있습니다.')
 
 
 def map_body_parts(value, convert, depth=0, field=None):
@@ -311,6 +332,78 @@ def project_root_key(path, platform=None):
     return 'posix', path.rstrip('/') or '/'
 
 
+def _interval_keys(conn, segment, concurrent):
+    page = ('SELECT turn_id, item_id, item_type, rollout_ordinal FROM thread_items '
+            'WHERE thread_id=? ORDER BY rollout_ordinal DESC LIMIT ?')
+    args = (segment, INDEX_SEEK_ROWS + 1)
+    if not concurrent:
+        return conn.execute(page, args)
+    # Avoid crossing from SQLite into Python for every tool while another
+    # thread is decoding a deep scan. Preserve the edges of *each run*, not
+    # just the turn, so interleaving still disables the shortcut. Invalid
+    # metadata and over-budget pages must still reach the locator as a miss.
+    return conn.execute(f"""
+        WITH page AS ({page}), edges AS (
+            SELECT *, LAG(turn_id) OVER w AS previous, LEAD(turn_id) OVER w AS following,
+                   LAG(rollout_ordinal) OVER w AS prior_ordinal, ROW_NUMBER() OVER w AS position
+            FROM page WINDOW w AS (ORDER BY rollout_ordinal DESC)
+        )
+        SELECT CASE WHEN position <= ? AND prior_ordinal IS NOT rollout_ordinal THEN turn_id END,
+               item_id, item_type, rollout_ordinal
+        FROM edges
+        WHERE previous IS NOT turn_id OR following IS NOT turn_id OR position > ?
+           OR prior_ordinal IS rollout_ordinal OR typeof(rollout_ordinal) != 'integer'
+           OR typeof(item_type) != 'text' OR NOT length(turn_id)
+           OR item_type COLLATE NOCASE IN ('userMessage','steeringUserMessage','hookPrompt',
+                                          'agentMessage','assistantMessage')
+        ORDER BY rollout_ordinal DESC
+    """, (*args, INDEX_SEEK_ROWS, INDEX_SEEK_ROWS))
+
+
+def _partial_turns(conn, where, args, rows, cutoff, starts):
+    # A late command can follow messages from other turns. A single omitted
+    # row does not tell us which of the retained turns began before the page.
+    ids = {row['turn_id'] for row in rows}
+    if not ids:
+        return {}
+    if starts is None:
+        where += ' AND rollout_ordinal <= ?'
+        args = (*args, cutoff)
+        if len(ids) <= 512:
+            where += ' AND turn_id IN (' + ','.join('?' for _ in ids) + ')'
+            args = (*args, *ids)
+        starts = dict(conn.execute('SELECT turn_id, MIN(rollout_ordinal) FROM thread_items WHERE '
+                                   + where + ' GROUP BY turn_id', args))
+    return {key: starts[key] for key in ids if key in starts and starts[key] <= cutoff}
+
+
+def _index_body_rows(conn, fields, where, args, maximum):
+    """Read at most one requested window at a time, even on unordered stores."""
+    order = ' ORDER BY rollout_ordinal DESC'
+    query = 'SELECT ' + ', '.join(fields) + ', rollout_ordinal FROM thread_items WHERE ' + where
+    window = order + ' LIMIT ? OFFSET ?'
+    plan = conn.execute('EXPLAIN QUERY PLAN ' + query + window, (*args, maximum, 0))
+    if any('TEMP B-TREE' in row[-1] for row in plan):
+        # Sorting the body column reads every screenshot and terminal output
+        # before the first row is returned. Sort only ordinals in this case.
+        query += ' AND rollout_ordinal IN (SELECT rollout_ordinal FROM thread_items WHERE ' + where + window + ')' + order
+        args = (*args, *args)
+        maximum = min(maximum, 256)
+    else:
+        query += window
+    # Hidden events do not count towards the caller's limit. Fetch another
+    # page only when the visible rows (including the sentinel) did not fit.
+    offset = 0
+    while True:
+        count = 0
+        for row in conn.execute(query, (*args, maximum, offset)):
+            yield row
+            count += 1
+        if not count or count < maximum:
+            return
+        offset += count
+
+
 def _indexed_item_clock(row, item_id):
     if not isinstance(item_id, str) or not item_id or 'item_id' not in row.keys() or row['item_id'] != item_id:
         return {}
@@ -405,6 +498,86 @@ def _open_rollout_prefix(path, stamp):
         _check_rollout_prefix(stamp, os.fstat(stream.fileno()))
         yield stream
         _check_rollout_prefix(stamp, os.fstat(stream.fileno()))
+
+
+@contextmanager
+def _open_index_segment(path, stamp):
+    with _open_rollout_prefix(path, stamp) as raw:
+        if path.suffix != '.zst':
+            yield raw
+            return
+        # History offsets in the index refer to the original JSONL, not the
+        # compressed bytes. Pin the archive and bound the decoder's window.
+        if not zstd or _rollout_revision(os.fstat(raw.fileno())) != _rollout_revision(stamp):
+            raise OSError('History archive unavailable')
+        try:
+            with zstd.open(raw, 'rb', options={zstd.DecompressionParameter.window_log_max: 26}) as stream:
+                yield stream
+        except (zstd.ZstdError, EOFError) as exc:
+            raise OSError('Invalid history archive') from exc
+        if _rollout_revision(path.stat()) != _rollout_revision(stamp):
+            raise OSError('History archive changed')
+
+
+def _advance_archive(stream, target):
+    """Skip unneeded output with bounded forward reads, never by rewinding a decoder."""
+    last = None
+    while stream.tell() < target:
+        chunk = stream.read(min(target - stream.tell(), 512 * 1024))
+        if not chunk:
+            raise ValueError('Truncated history archive')
+        last = chunk[-1:]
+    return last
+
+
+def _segment_labels(stream, thread_id, offsets, end, *, compressed):
+    groups, recovered = {}, {}
+    for offset, turn_id in offsets:
+        groups.setdefault(offset, set()).add(turn_id)
+    positions = sorted(groups)
+    last = None
+    for offset, stop in zip(positions, positions[1:] + [end]):
+        if compressed:
+            _advance_archive(stream, offset)
+        else:
+            stream.seek(offset)
+        started = None
+        while stream.tell() < stop:
+            line = stream.readline(min(stop - stream.tell(), 1024 * 1024))
+            if not line:
+                break
+            # A missing label may be followed by a large image or a terminal
+            # dump. Consume the rest of that record without retaining it.
+            relevant = b'"task_started"' in line or b'"turn_context"' in line
+            last = line[-1:]
+            while last != b'\n' and stream.tell() < stop:
+                chunk = stream.readline(min(stop - stream.tell(), 1024 * 1024))
+                if not chunk:
+                    break
+                last = chunk[-1:]
+                if relevant:
+                    line += chunk
+            if not relevant:
+                continue
+            try:
+                record = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(record, dict) or not isinstance(record.get('payload'), dict):
+                continue
+            payload = record['payload']
+            if record.get('type') == 'event_msg' and payload.get('type') == 'task_started':
+                if started or payload.get('turn_id') not in groups[offset]:
+                    break
+                started = payload['turn_id']
+            if record.get('type') == 'turn_context' and payload.get('thread_id', thread_id) == thread_id:
+                turn_id = payload.get('turn_id') or started
+                if turn_id in groups[offset] and (not started or turn_id == started):
+                    recovered[turn_id] = recorded_turn_label(payload)
+                    break
+    if compressed and (_advance_archive(stream, end) or last) != b'\n':
+        raise ValueError('Invalid compressed history boundary')
+    return recovered
 
 
 def _rollout_metadata_tail(path, stat):
@@ -1345,8 +1518,8 @@ class SessionStore:
 
     @staticmethod
     def _segment_header(path, stamp):
-        with _open_rollout_prefix(path, stamp) as stream:
-            line = stream.readline(min(stamp.st_size, 1024 * 1024))
+        with _open_index_segment(path, stamp) as stream:
+            line = stream.readline(1024 * 1024 if path.suffix == '.zst' else min(stamp.st_size, 1024 * 1024))
         try:
             record = json.loads(line)
         except (ValueError, UnicodeError):
@@ -1394,13 +1567,17 @@ class SessionStore:
         parts.reverse()
         return parts, complete
 
-    def _parent_rollout(self, thread_id, parent):
+    def _parent_rollout(self, thread_id, parent, *, indexed=False):
         # history_base identifies a physical segment. A fork may retain its
         # source chat's logical id; validate the filename/header instead of
         # assuming that every ancestor was renamed to the child chat.
         matches = []
         for directory in (self.home/'sessions', self.home/'archived_sessions'):
-            for path in directory.rglob('rollout-*' + parent + '.jsonl'):
+            for path in directory.rglob('rollout-*' + parent + '.jsonl*'):
+                archived = indexed and zstd and path.name.endswith('.jsonl.zst')
+                if not archived and path.suffix != '.jsonl':
+                    continue
+                name = path.stem if archived else path.name
                 resolved = path.resolve()
                 if resolved != path or not self._rollout_in_home(resolved):
                     continue
@@ -1411,12 +1588,13 @@ class SessionStore:
                     continue
                 if meta.get('session_id', logical) != logical:
                     continue
-                if (path.name.endswith('-' + logical + '_' + parent + '.jsonl') or
-                        logical == parent and path.name.endswith('-' + parent + '.jsonl')):
+                if (name.endswith('-' + logical + '_' + parent + '.jsonl') or
+                        logical == parent and name.endswith('-' + parent + '.jsonl')):
                     matches.append((path, stamp))
         return matches[0] if len(matches) == 1 else None
 
-    def _index_tail(self, conn, rollout, thread_id, stamp, limit, segments, *, metadata=False):
+    def _index_tail(self, conn, rollout, thread_id, stamp, limit, segments, *, metadata=False, seek=None,
+                    only_turn=None, locate=None, concurrent=False):
         # Newer rollouts can be branches: their filename supplies the physical
         # index key, while every segment's header identifies the logical chat.
         columns = {row[1] for row in conn.execute('PRAGMA table_info(thread_items)')}
@@ -1425,12 +1603,8 @@ class SessionStore:
             return []
         fields = ['thread_id', 'turn_id', *([] if metadata else ['CAST(item_json AS BLOB) AS item_json']), *extras]
         bodies = _HistoryBodies() if self.compact_history and not metadata else None
-        item_filter = (
-            "AND item_type IN ('AgentMessage','agentMessage','assistantMessage','UserMessage','userMessage','steeringUserMessage') "
-            if metadata else
-            "AND (CASE WHEN json_valid(item_json) THEN coalesce(json_extract(item_json, '$.type'), '') ELSE '' END) "
-            "NOT IN ('strictReviewNotice','sleep','enteredReviewMode','exitedReviewMode') "
-        )
+        item_filter = ("AND item_type IN ('AgentMessage','agentMessage','assistantMessage','UserMessage','userMessage','steeringUserMessage') "
+                       if metadata else '')
         segment = thread_id
         size = stamp.st_size
         header = self._segment_header(rollout, stamp)
@@ -1440,14 +1614,26 @@ class SessionStore:
                     re.fullmatch(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', segment)
                     and rollout.name.endswith('-' + thread_id + '_' + segment + '.jsonl')):
                 return None
+        # Keep the normal lookahead. While locating a past interval, continue the
+        # same reverse cursor through its opening turn instead of restarting at
+        # the newest row on every doubling. A hint is never proof of membership.
+        # A new read transaction starts the message count again, including
+        # when the previous snapshot changed during the scan.
+        seek = copy.copy(seek)
+        maximum = max(limit, getattr(seek, 'max_rows', INDEX_SEEK_ROWS) + 1) if seek else limit
+        matched_turn = None
         rows, seen, end, source = [], set(), None, (rollout, stamp)
+        row_budget, byte_budget = CONCURRENT_INTERVAL_ROWS, CONCURRENT_INTERVAL_BYTES
         while segment not in seen:
             seen.add(segment)
             if end is not None and segment == thread_id:
-                source = self._parent_rollout(thread_id, segment)
+                source = self._parent_rollout(thread_id, segment, indexed=True)
             segments[segment] = (source, size)
             projection = conn.execute('SELECT next_rollout_byte_offset FROM thread_history_projection_state '
                                       'WHERE thread_id=?', (segment,)).fetchone()
+            if (end is None and not metadata and projection is not None
+                    and type(projection[0]) is int and 0 <= projection[0] < size):
+                raise HistoryIndexPending(stamp, segment)
             if projection is None or (end is None and projection[0] != size):
                 return None
             # Historical segments may have grown past the edit. Verify the exact
@@ -1458,11 +1644,43 @@ class SessionStore:
                 return None
             clause = '' if end is None else 'AND rollout_ordinal < ? AND COALESCE(updated_at_ordinal, rollout_ordinal) < ? '
             args = (segment,) if end is None else (segment, end, end)
-            cursor = conn.execute('SELECT ' + ', '.join(fields) + ' FROM thread_items WHERE thread_id=? '
-                                  + clause + item_filter + 'ORDER BY rollout_ordinal DESC LIMIT ?',
-                                  (*args, limit - len(rows)))
+            if only_turn is not None:
+                clause += 'AND turn_id=? '
+                args += (only_turn,)
+            if locate:
+                if not {'item_id', 'item_type'} <= columns:
+                    return None
+                # Resolve both bounds and read their bodies in one transaction.
+                # A range crossing an edit must follow the regular segment walk.
+                # A body can be an interior command, invisible to a directory
+                # of chat messages and turn boundaries after a watch refresh.
+                edges_only = concurrent and not getattr(locate, 'requires_tool_keys', False)
+                keys = _interval_keys(conn, segment, edges_only)
+                bounds = locate(keys, bool(header.get('history_base')), INDEX_SEEK_ROWS)
+                if not bounds:
+                    return None
+                clause += 'AND rollout_ordinal BETWEEN ? AND ? '
+                args += bounds
+            if concurrent:
+                # Ordinals include events with no item row. Charge actual rows
+                # and bytes in this snapshot, also across edited segments.
+                size_bytes, count = conn.execute(
+                    'SELECT SUM(size), COUNT(*) FROM (SELECT length(CAST(item_json AS BLOB)) AS size '
+                    'FROM thread_items WHERE thread_id=? ' + clause + 'LIMIT ?)', (*args, row_budget + 1)).fetchone()
+                if count > row_budget or (count and (not size_bytes or size_bytes > byte_budget)):
+                    return None
+                row_budget -= count
+                byte_budget -= size_bytes or 0
+            where = 'thread_id=? ' + clause + item_filter
+            if metadata:
+                cursor = conn.execute('SELECT ' + ', '.join(fields) + ' FROM thread_items WHERE ' + where
+                                      + 'ORDER BY rollout_ordinal DESC LIMIT ?', (*args, maximum - len(rows)))
+            else:
+                cursor = _index_body_rows(conn, fields, where, args, maximum - len(rows))
             raw_size = count = 0
             prior = bodies.size if bodies else 0
+            starts = earliest = None
+            segment_start = len(rows)
             for row in cursor:
                 if metadata:
                     rows.append(row)
@@ -1471,12 +1689,45 @@ class SessionStore:
                 # 마지막 한 행은 앞쪽 턴이 잘렸는지 판단하는 용도로만 쓴다.
                 raw_size += len(row['item_json'] or b'')
                 count += 1
-                if len(rows) == limit - 1:
-                    rows.append({'turn_id': row['turn_id']})
+                if seek and count % 512 == 0:
+                    # Stop a superseded scan early. A simple append still has
+                    # the original prefix and does not invalidate older rows.
+                    _check_rollout_prefix(stamp, rollout.stat())
+                    if getattr(seek, 'progress', None):
+                        seek.progress()
+                # Decode each body once. SQL json_valid + json_extract rescans even
+                # multi-megabyte images, and the limit must count only visible rows.
+                hard_limit = len(rows) == maximum - 1
+                lookahead = hard_limit or (len(rows) >= limit - 1 and matched_turn is not None
+                                           and matched_turn != row['turn_id'])
+                if lookahead and not hard_limit and getattr(seek, 'whole_turns', False):
+                    # A command from a previous turn can arrive *after* the
+                    # requested start. Include its original opening too, or
+                    # the late command becomes a spurious middle turn.
+                    if starts is None:
+                        starts = dict(conn.execute('SELECT turn_id, MIN(rollout_ordinal) FROM thread_items WHERE '
+                                                   + where + 'GROUP BY turn_id', args))
+                        earliest = min((starts[r['turn_id']] for r in rows[segment_start:]), default=None)
+                    if earliest is not None and row['rollout_ordinal'] >= earliest:
+                        lookahead = False
+                try:
+                    item = json.loads(row['item_json'])
+                except (ValueError, TypeError):
+                    if not lookahead:
+                        raise
+                    item = None
+                if isinstance(item, dict) and item.get('type') in HIDDEN_INDEX_TYPES:
+                    continue
+                if lookahead:
+                    partial = _partial_turns(conn, where, args, rows[segment_start:], row['rollout_ordinal'], starts)
+                    rows.append({'turn_id': row['turn_id'], 'partial': partial})
                     break
-                item = json.loads(row['item_json'])
                 if not isinstance(item, dict) or not isinstance(item.get('type'), str):
                     return None
+                if seek and matched_turn is None and seek(row['turn_id'], item):
+                    matched_turn = row['turn_id']
+                if starts and earliest is not None:
+                    earliest = min(earliest, starts[row['turn_id']])
                 if bodies:
                     bodies.add(item)
                 if item['type'] in ('agentMessage', 'assistantMessage', 'userMessage', 'steeringUserMessage') and item.get('timestamp') is None:
@@ -1488,7 +1739,7 @@ class SessionStore:
                 self.read_stats(index_rows=count, index_bytes=raw_size,
                                 spill_bytes=bodies.size - prior if bodies else 0,
                                 spill_errors=int(bool(bodies and bodies.unavailable)))
-            if len(rows) >= limit or not header.get('history_base'):
+            if locate or len(rows) >= maximum or (seek and rows and 'item' not in rows[-1]) or not header.get('history_base'):
                 return rows
             base = header['history_base']
             if not isinstance(base, dict):
@@ -1502,7 +1753,7 @@ class SessionStore:
             if segment == thread_id:
                 header = {}  # Original physical index, possibly already compacted off disk.
             else:
-                source = self._parent_rollout(thread_id, segment)
+                source = self._parent_rollout(thread_id, segment, indexed=True)
                 if source is None:
                     return None
                 header = self._segment_header(*source)
@@ -1641,15 +1892,25 @@ class SessionStore:
         return {'state': self._decode_history(thread_id, meta, records, next_offset == end, join_text=join_text),
                 'next': next_offset}
 
-    def history(self, thread_id, turn_limit=None, item_limit=None):
+    def history(self, thread_id, turn_limit=None, item_limit=None, *, seek=None):
         started = time.monotonic()
         try:
-            return self._read_history(thread_id, turn_limit, item_limit)
+            return self._read_history(thread_id, turn_limit, item_limit, seek=seek)
+        except HistoryIndexPending as pending:
+            if getattr(seek, 'allow_prefix', False) and 0 <= time.time_ns() - pending.revision[3] < 2_000_000_000:
+                raise
+            # A permanently stalled index cannot block the raw reader. Keep
+            # the raw revision, but remember which index should supersede it
+            # even if the rollout never changes again.
+            saved = self._history(thread_id, self.get(thread_id), turn_limit)
+            if saved.get('_historyRevision') == pending.revision:
+                return {**saved, '_pendingIndex': pending.segment}
+            return saved
         finally:
             if self.read_stats:
                 self.read_stats(reads=1, source_ms=round((time.monotonic() - started) * 1000))
 
-    def _read_history(self, thread_id, turn_limit, item_limit):
+    def _read_history(self, thread_id, turn_limit, item_limit, *, seek=None):
         meta = self.get(thread_id)
         path = Path(meta['rollout_path']).resolve()
         if not self._rollout_in_home(path):
@@ -1679,52 +1940,113 @@ class SessionStore:
                     '_historyRevision': _retained_history_revision(snapshot)}
         if item_limit is not None:
             limit = max(1, int(item_limit))
-            indexed = self._indexed_history(thread_id, meta, limit)
+            seek_args = {'seek': seek} if seek else {}
+            indexed = self._indexed_history(thread_id, meta, limit, **seek_args)
             if indexed is None:
-                # 긴 턴을 원본에서 다시 읽기 전에 조회 도중 자란 파일만 한 번 더 확인한다.
+                # 같은 크기로 갱신해도 읽은 시점의 색인이 무효화될 수 있다.
                 # 두 조회의 행을 섞지 않고 새 트랜잭션에서 투영 위치와 파일 버전을 다시 검증한다.
                 latest = path.stat()
-                if latest.st_size > start.st_size and os.path.samestat(start, latest):
+                growing = latest.st_size > start.st_size and os.path.samestat(start, latest)
+                if seek and (not os.path.samestat(start, latest) or latest.st_size < start.st_size):
+                    raise OSError('过程记录已变化，正在更新')
+                if growing or seek and _rollout_revision(latest) != _rollout_revision(start):
                     current = self.get(thread_id)
                     if (Path(current['rollout_path']).resolve() != path or
                             any(current.get(key) != meta.get(key) for key in ('cwd', 'model_provider', 'origin'))):
                         raise OSError('过程记录已变化，正在更新')
-                    indexed = self._indexed_history(thread_id, current, limit)
+                    indexed = self._indexed_history(thread_id, current, limit, **seek_args)
+                    if seek and indexed is None and _rollout_revision(path.stat()) != _rollout_revision(latest):
+                        raise OSError('过程记录已变化，正在更新')
             if indexed is not None:
                 return indexed
         return self._history(thread_id, meta, turn_limit)
 
-    def _indexed_history(self, thread_id, meta, item_limit):
+    def indexed_turns(self, thread_id, *, turn_id=None, locate=None, concurrent=False, resource=False):
+        """Read completed turns. Only resource checks may reopen another terminal state."""
+        if (turn_id is None) == (locate is None) or (resource and not turn_id):
+            raise ValueError('Expected one history selector')
+        started = time.monotonic()
+        try:
+            return self._indexed_history(thread_id, self.get(thread_id), INDEX_SEEK_ROWS, only_turn=turn_id,
+                                         locate=locate, concurrent=concurrent, resource=resource)
+        finally:
+            if self.read_stats:
+                self.read_stats(reads=1, source_ms=round((time.monotonic() - started) * 1000))
+
+    def _indexed_history(self, thread_id, meta, item_limit, *, seek=None, only_turn=None, locate=None,
+                         concurrent=False, resource=False):
         """Read the native persisted projection, without starting/resuming Codex.
 
         Internal schema support is optional. Missing/incompatible/empty indexes
         retain the rollout reader. The projection is display history only: it
         cannot establish live status, permissions, pending approvals or ownership.
         """
+        # 파일 추가와 색인 반영 사이의 짧은 틈에 전체 원본을 다시 읽지 않는다.
+        # 대기 전 트랜잭션을 끝내고 파일이 바뀌면 호출자가 경로를 다시 검증한다.
+        for delay in (.025, .090, None):
+            try:
+                return self._indexed_snapshot(thread_id, meta, item_limit, seek=seek, only_turn=only_turn, locate=locate,
+                                              concurrent=concurrent, resource=resource)
+            except HistoryIndexPending as pending:
+                if delay is None:
+                    if only_turn is not None or locate:
+                        return None
+                    raise
+                revision = pending.revision
+            time.sleep(delay)
+            try:
+                current = Path(meta['rollout_path']).stat()
+            except OSError:
+                return None
+            if list(_rollout_revision(current)) != revision:
+                return None
+
+    def _history_database(self):
         database = self.home / 'thread_history_1.sqlite'
+        with database.open('rb') as stream:
+            wal_mode = stream.read(20)[18:20] == b'\x02\x02'
+        # Never initialize WAL sidecars in the user's native history store.
+        if wal_mode and not all(Path(str(database) + suffix).exists() for suffix in ('-wal', '-shm')):
+            raise FileNotFoundError('History database sidecars are unavailable')
+        return closing(sqlite3.connect(database.as_uri() + '?mode=ro', uri=True, timeout=.2))
+
+    def history_index_ready(self, segment, revision):
+        """Probe only the committed offset after a previously observed lag."""
+        try:
+            with self._history_database() as conn:
+                row = conn.execute('SELECT next_rollout_byte_offset FROM thread_history_projection_state '
+                                   'WHERE thread_id=?', (segment,)).fetchone()
+                return bool(row and row[0] == revision[2])
+        except (OSError, sqlite3.Error):
+            return False
+
+    def _indexed_snapshot(self, thread_id, meta, item_limit, *, seek, only_turn, locate, concurrent=False, resource=False):
+        rollout_stat = None
         try:
             rollout = Path(meta['rollout_path']).resolve()
             if not self._rollout_in_home(rollout):
                 return None
             rollout_stat = rollout.stat()
-            with database.open('rb') as stream:
-                wal_mode = stream.read(20)[18:20] == b'\x02\x02'
-            # Never initialize WAL sidecars in the user's native history store.
-            if wal_mode and not all(Path(str(database) + suffix).exists() for suffix in ('-wal', '-shm')):
-                return None
-            with closing(sqlite3.connect(database.as_uri() + '?mode=ro', uri=True, timeout=.2)) as conn:
+            with self._history_database() as conn:
                 conn.row_factory = sqlite3.Row
                 conn.execute('BEGIN')
                 segments, sources = {}, {}
                 columns = {row[1] for row in conn.execute('PRAGMA table_info(thread_turns)')}
                 has_offsets = 'rollout_byte_offset' in columns
-                rows = self._index_tail(conn, rollout, thread_id, rollout_stat, item_limit + 1, segments)
+                rows = self._index_tail(conn, rollout, thread_id, rollout_stat, item_limit + 1, segments,
+                                        seek=seek, only_turn=only_turn, locate=locate, concurrent=concurrent)
                 if not rows:
                     return None
-                more = len(rows) > item_limit
-                omitted_turn = rows.pop()['turn_id'] if more else None
-                metadata_rows = self._index_tail(conn, rollout, thread_id, rollout_stat,
-                                                 100, segments, metadata=True) or []
+                more = 'item' not in rows[-1]
+                partial = rows.pop()['partial'] if more else {}
+                selected = only_turn is not None or locate is not None
+                if selected:
+                    if more or len({row['thread_id'] for row in rows}) != 1:
+                        return None
+                    metadata_rows = []
+                else:
+                    metadata_rows = self._index_tail(conn, rollout, thread_id, rollout_stat,
+                                                     100, segments, metadata=True) or []
                 turns, headers = {}, {}
 
                 def header_for(row):
@@ -1752,8 +2074,17 @@ class SessionStore:
                     row = rows.pop()
                     if row['turn_id'] not in turns:
                         turns[row['turn_id']] = {**header_for(row), 'items': [],
-                                                '_itemsComplete': not (more and row['turn_id'] == omitted_turn)}
+                                                '_itemsComplete': row['turn_id'] not in partial}
                     turns[row['turn_id']]['items'].append(row['item'])
+                if partial:
+                    # Keep each turn's own item order but place the truncated
+                    # openings in the same order as a complete index read.
+                    turns = {**{key: turns[key] for key in sorted(partial, key=partial.get)}, **turns}
+                if only_turn is not None and list(turns) != [only_turn]:
+                    return None
+                allowed = INDEXED_RESOURCE_STATUSES if resource and only_turn else ('completed',)
+                if selected and any(turn['status'] not in allowed for turn in turns.values()):
+                    return None
                 metadata_turns = {}
                 for row in reversed(metadata_rows):
                     if not isinstance(row['item_id'], str) or not row['item_id']:
@@ -1796,31 +2127,30 @@ class SessionStore:
                 thread_id, rollout, rollout_stat, include_usage=True)
             # Only the leaf revision owns the cached labels. Parents can change independently.
             labels = dict(labels)
+            by_segment = {}
             for turn_id, (path, stamp, offset, end) in sources.items():
                 if 0 <= offset < end:
-                    with _open_rollout_prefix(path, stamp) as stream:
-                        stream.seek(offset)
-                        turn_seen = False
-                        while stream.tell() < end:
-                            line = stream.readline(end - stream.tell())
-                            if not line:
-                                break
-                            if b'"task_started"' not in line and b'"turn_context"' not in line:
-                                continue
-                            try:
-                                record = json.loads(line)
-                            except ValueError:
-                                continue
-                            payload = record.get('payload') or {}
-                            if record.get('type') == 'event_msg' and payload.get('type') == 'task_started':
-                                if turn_seen or payload.get('turn_id') != turn_id:
-                                    break
-                                turn_seen = True
-                            if (record.get('type') == 'turn_context'
-                                    and payload.get('thread_id', thread_id) == thread_id
-                                    and (payload.get('turn_id') == turn_id or not payload.get('turn_id') and turn_seen)):
-                                labels[turn_id] = recorded_turn_label(payload)
-                                break
+                    by_segment.setdefault((path, stamp, end), []).append((offset, turn_id))
+            # Read an archive in ascending uncompressed offset order. Reopening
+            # it per turn would decompress the same prefix hundreds of times.
+            for (path, stamp, end), offsets in by_segment.items():
+                cache_key = None
+                if path.suffix == '.zst' and len(offsets) <= 1024:
+                    # Pin the physical file, the edit boundary and each
+                    # turn's original offset. Never cache the decoded stream.
+                    cache_key = (path, _rollout_revision(stamp), thread_id, ('labels', end, tuple(offsets)))
+                    with self.history_lock:
+                        cached = self.history_cache.get(cache_key)
+                    if cached is not None:
+                        if _rollout_revision(path.stat()) != cache_key[1]:
+                            return None
+                        labels.update(cached)
+                        continue
+                with _open_index_segment(path, stamp) as stream:
+                    recovered = _segment_labels(stream, thread_id, offsets, end, compressed=path.suffix == '.zst')
+                labels.update(recovered)
+                if cache_key is not None:
+                    self._cache_history(cache_key, recovered)
             for turn in turns.values():
                 turn['_recordedReplyLabel'] = labels.get(turn['turnId'], {})
             for turn in metadata_turns.values():
@@ -1837,15 +2167,30 @@ class SessionStore:
                     turn['completedAt'] = completed_turns[turn['turnId']]
             latest = rollout.stat()
             if _rollout_revision(latest) != _rollout_revision(rollout_stat):
-                return None
+                if not (locate or (only_turn and not resource) or getattr(seek, 'allow_prefix', False)):
+                    return None
+                # Keep the revision actually parsed. Watch will still observe
+                # subsequent appends, and stale ranges cannot prove deletion.
+                _check_rollout_prefix(rollout_stat, latest)
             return {'id': thread_id, **chat_title_fields(meta.get('name') or meta.get('title')), 'cwd': meta['cwd'],
                     'modelProvider': meta.get('model_provider'), 'latestModel': meta.get('model'),
                     'latestTokenUsageInfo': token_usage, 'tokenUsageFromHistory': True,
                     **({'_historyMetadata': {'id': thread_id, 'turns': list(metadata_turns.values())}} if metadata_turns else {}),
-                    'turns': list(turns.values()), 'turnsPagination': {'hasLoadedOldest': not more},
+                    'turns': list(turns.values()), 'turnsPagination': {'hasLoadedOldest': not more and not selected},
                     'requests': [], 'threadRuntimeStatus': {'type': 'notLoaded'}, 'historyReadSource': 'native-index',
                     '_historyRevision': list(_rollout_revision(rollout_stat))}
         except (OSError, sqlite3.Error, ValueError, TypeError, KeyError):
+            # Both a cold metadata read and the final prefix check can
+            # discover a same-size rewrite. Retry with a fresh transaction,
+            # never reuse the unverified selection or follow a replacement.
+            if locate and rollout_stat is not None:
+                try:
+                    latest = rollout.stat()
+                except OSError:
+                    return None
+                if (os.path.samestat(latest, rollout_stat) and latest.st_size == rollout_stat.st_size
+                        and _rollout_revision(latest) != _rollout_revision(rollout_stat)):
+                    raise HistoryIndexPending(latest, thread_id) from None
             return None
 
     def _indexed_message_times(self, thread_id, rollout, stat, include_turns=False, include_labels=False,

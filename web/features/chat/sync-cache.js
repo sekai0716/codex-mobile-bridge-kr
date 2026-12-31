@@ -186,6 +186,9 @@
       out.cold=!page;
       if(mode==='body'){out.body=page;return out;}
       let hints=[...memory.rows.values()].slice(-80);
+      // 범위에서 빠진 known 항목은 삭제 근거가 된다. 다른 페이지나 펼친 작업을
+      // 마지막으로 읽었다는 이유로 이 범위의 구성원으로 보내면 안 된다.
+      if(mode==='range')hints=(page?.index||[]).slice(-80).map(row=>memory.rows.get(row.key)).filter(Boolean);
       if(mode==='recent'&&source==='live'&&params.liveInput){
         // 긴 작업 페이지가 최근 80개 행을 모두 채워도 현재 질문을 먼저 확인한다.
         const input=memory.rows.get(params.liveInput);

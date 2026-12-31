@@ -3,7 +3,7 @@ import hashlib
 import re
 import time
 
-from .timeline import PAGE_BYTES, assistant_output, encoded
+from .timeline import PAGE_BYTES, assistant_output, encoded, item_key, process_key
 from .message_management import queue_version
 
 _ITEM = re.compile(r'(?:[0-9a-f]{24}-(?:[0-9]+|error)|process-[0-9a-f]{24})\Z')
@@ -226,19 +226,30 @@ def page(timeline, mode, *, known=None, ifVersion=None, omitTurn=(), indexOnly=F
             turn['error'] = row['text'][:500]
         if row.get('processCursor'):
             turn['processes'].append({key: row[key] for key in ('key', 'version', 'processCursor', 'order', 'title')})
+    partial = timeline.meta.get('syncPartialTurns', ())
     coverage = {'start': selected[0]['key'] if selected else None, 'end': selected[-1]['key'] if selected else None,
-                'complete': complete and mode == 'range' and not timeline.meta.get('syncStaleSource')}
+                'complete': complete and mode == 'range' and not timeline.meta.get('syncStaleSource')
+                            and not any(row['turnId'] in partial for row in selected)}
+    if mode == 'range' and selected and not complete:
+        # A single oversized row can use the entire budget. Only the server
+        # knows which key follows it, including newly inserted process groups.
+        after = timeline.conversation_positions[coverage['end']] + 1
+        coverage['next'] = timeline.conversation_rows[after]['key']
     # An ordinary recent or older page cannot prove absence. For an exact
     # matched range the caller's known keys are the previously observed members.
     # A collapsed conversation projection omits process children that remain
     # present in the flat source. Absence must be checked against both views.
-    present = timeline.conversation_positions.keys() | timeline.positions.keys()
-    deleted = sorted(set(known or ()) - present) if coverage['complete'] else []
+    def absent(key):
+        if timeline.directory is not None:
+            return not timeline.directory.contains(key)
+        return key not in timeline.conversation_positions and key not in timeline.positions
+
+    deleted = sorted(key for key in known or () if absent(key)) if coverage['complete'] else []
     # Orders are relative to the loaded source, so prepending older records
     # may shift them even though the contents of this interval stay identical.
     if mode == 'range' and not selected and timeline.meta.get('syncSourceComplete'):
         deleted = sorted(key for key in {*list(known or ()), options['start'], options['end']}
-                         if key not in present)
+                         if absent(key))
     version_input = [[{k: v for k, v in item.items() if k != 'order'} for item in index],
                      list(turns), before, has_more, coverage]
     if queue_revision is not None:
@@ -403,16 +414,134 @@ def read(timeline, mode, *, queue_meta=None, **options):
     return result
 
 
+def _primary_candidate(item):
+    kind = item.get('type')
+    return (kind in ('userMessage', 'steeringUserMessage', 'hookPrompt')
+            or kind in ('agentMessage', 'assistantMessage') and item.get('phase') != 'commentary')
+
+
+class RecentAnchor:
+    """Count likely conversation rows. The normal projection decides whether to expand further."""
+    allow_prefix = True
+
+    def __init__(self, messages=20, *, max_rows=8192):
+        self.remaining = messages
+        self.max_rows = max_rows
+
+    def __call__(self, turn_id, item):
+        if _primary_candidate(item):
+            self.remaining -= 1
+        return self.remaining <= 0
+
+
+class RangeAnchor:
+    """A seek hint only. The normalized projection must still prove both endpoints."""
+    allow_prefix = True
+    whole_turns = True
+
+    def __init__(self, key, *, earlier=0, detail=False, progress=None):
+        self.key = key
+        self.progress = progress
+        self.process = key.startswith('process-')
+        self.detail = detail
+        self.turn = None
+        self.found = False
+        self.remaining = earlier
+
+    def __call__(self, turn_id, item):
+        if not self.found:
+            self.found = self._matches(turn_id, item)
+        elif _primary_candidate(item):
+            self.remaining -= 1
+        return self.found and self.remaining <= 0
+
+    def _matches(self, turn_id, item):
+        kind = item.get('type')
+        if self.turn != turn_id:
+            self.turn = turn_id
+            if self.process and process_key({'turnId': turn_id}, 'start') == self.key:
+                return True
+            if item_key(turn_id, 'native-file-changes', 'fileChanges') == self.key:
+                return True
+        if not self.detail and kind not in ('agentMessage', 'assistantMessage', 'userMessage', 'steeringUserMessage', 'hookPrompt'):
+            return False
+        candidate = item_key(turn_id, item.get('id'), kind)
+        return process_key({'turnId': turn_id}, candidate) == self.key if self.process else candidate == self.key
+
+
+def interval_locator(start, end, *, before=None, detail=False):
+    """Find whole, contiguous turns by identity only. The projection verifies the hints."""
+    tool_keys = detail and not start.startswith('process-')
+
+    def locate(rows, has_parent, limit):
+        left = RangeAnchor(start, detail=tool_keys)
+        right = None if start == end else RangeAnchor(end)
+        first = last = newest = previous = None
+        turns, interleaved = {}, set()
+        previous_ordinal = None
+        for count, (turn, item_id, kind, ordinal) in enumerate(rows, 1):
+            if (count > limit or not turn or type(ordinal) is not int
+                    or previous_ordinal is not None and ordinal >= previous_ordinal):
+                return None
+            previous_ordinal = ordinal
+            if turn != previous:
+                if turn in turns:
+                    interleaved.add(turn)
+                else:
+                    turns[turn] = [ordinal, ordinal]
+                previous = turn
+                if newest is None:
+                    newest = turn
+            turns[turn][0] = ordinal
+            if not isinstance(kind, str):
+                return None
+            item = {'id': item_id, 'type': kind[:1].lower() + kind[1:]}
+            if first is None and left(turn, item):
+                first = turn
+                if right is None:
+                    last = turn
+            if right is not None and last is None and right(turn, item):
+                last = turn
+        if (not first or not last or first == previous and has_parent or last == newest
+                or turns[first][0] > turns[last][1]):
+            return None
+        if before and (before not in turns or turns[before][0] <= turns[last][1]):
+            return None
+        # A late command from another turn need not invalidate an unrelated
+        # interval. Never cut through, or infer order inside, a split turn.
+        low, high = turns[first][0], turns[last][1]
+        if any(turns[t][0] <= high and turns[t][1] >= low for t in interleaved):
+            return None
+        return low, high
+
+    locate.requires_tool_keys = tool_keys
+    return locate
+
+
 def needs_older(timeline, mode, options):
     """Check whether the loaded source can serve the requested interval."""
     if mode == 'body':
         return options['key'] not in timeline.positions
     if mode == 'process':
         group = timeline.process_groups.get(options['key'])
-        return not group or (bool(timeline.meta.get('syncPartialHead')) and
-                             group[0]['turnId'] == timeline.rows[0]['turnId'])
+        if not group:
+            return True
+        turn = group[0]['turnId']
+        return (turn in timeline.meta.get('syncPartialTurns', ()) or
+                (bool(timeline.meta.get('syncPartialHead')) and turn == timeline.rows[0]['turnId']))
     if mode == 'range':
-        return options['start'] not in timeline.conversation_positions or options['end'] not in timeline.conversation_positions
+        positions = timeline.directory.positions if timeline.directory is not None else timeline.conversation_positions
+        first, last = positions.get(options['start']), positions.get(options['end'])
+        if first is None or last is None:
+            return True
+        # Two overlapping turns can both have their openings outside the
+        # tail. Even with both endpoints present, a question may be missing.
+        partial = timeline.meta.get('syncPartialTurns')
+        if not partial:
+            return False
+        if timeline.directory is not None:
+            return any(timeline.directory.entries[i][1]['id'] in partial for i in range(first, last + 1))
+        return any(timeline.conversation_rows[i]['turnId'] in partial for i in range(first, last + 1))
     source = timeline.conversation_rows
     before = options.get('before')
     stop = timeline.conversation_positions.get(before, 0) if before else len(source)
@@ -421,7 +550,8 @@ def needs_older(timeline, mode, options):
     if len(anchors) < limit:
         return True
     first_turn = anchors[-limit]['turnId']
-    return bool(source and source[0]['turnId'] == first_turn and
+    return bool(first_turn in timeline.meta.get('syncPartialTurns', ()) or
+                source and source[0]['turnId'] == first_turn and
                 (timeline.meta.get('syncPartialHead') or
                  not any(row['turnId'] == first_turn and row['key'] in timeline.initial_users
                          for row in source[:stop])))

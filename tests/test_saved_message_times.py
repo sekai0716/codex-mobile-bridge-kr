@@ -590,6 +590,26 @@ class RolloutMessageTimeTests(unittest.TestCase):
                 storage.add(tool)
                 self.assertEqual(normalize_item(tool, image_cache=ToolImageCache()), expected)
 
+    def test_touch_during_a_range_scan_rechecks_the_index_instead_of_reporting_empty_history(self):
+        self.write([])
+        self.make_index([{'id': 'q', 'type': 'userMessage', 'content': []},
+                         {'id': 'a', 'type': 'agentMessage', 'text': 'answer'}])
+        self.store.get = lambda _: self.meta
+        original = self.store._index_tail
+        changes = []
+        def touch(*args, **kwargs):
+            result = original(*args, **kwargs)
+            if not changes:
+                path = Path(self.meta['rollout_path'])
+                stamp = path.stat()
+                os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns + 5_000_000_000))
+                changes.append(True)
+            return result
+        with patch.object(self.store, '_index_tail', side_effect=touch):
+            result = self.store.history('thread', item_limit=1, seek=lambda *_: False)
+        self.assertEqual(result.get('historyReadSource'), 'native-index')
+        self.assertEqual([row['id'] for row in result['turns'][0]['items']], ['q','a'])
+
     def test_index_lookahead_only_needs_the_omitted_turn_identity(self):
         self.write([])
         self.make_index([{'type': 'reasoning'}, {'type': 'agentMessage', 'text': 'kept', 'id': 'a'}])
@@ -905,6 +925,124 @@ class RolloutMessageTimeTests(unittest.TestCase):
         self.assertEqual(times.call_count, 2)
         self.assertEqual(saved['_historyRevision'][2], self.path.stat().st_size)
         self.assertEqual([row['id'] for row in saved['turns'][0]['items']], ['native-reply', 'last'])
+
+    def test_past_range_keeps_a_single_pinned_read_during_continuous_appends(self):
+        from bridge.features.sessions import sync
+        self.write(self.records())
+        self.make_index([{'id': 'q', 'type': 'userMessage', 'content': []},
+                         {'id': 'a', 'type': 'agentMessage', 'text': 'reply'}])
+        original_size = self.path.stat().st_size
+        read = self.store._indexed_message_times
+
+        def append(*args, **kwargs):
+            result = read(*args, **kwargs)
+            with self.path.open('ab') as stream:
+                stream.write(b'{}\n')
+            with closing(sqlite3.connect(self.home / 'thread_history_1.sqlite')) as conn, conn:
+                conn.execute('UPDATE thread_history_projection_state SET next_rollout_byte_offset=?',
+                             (self.path.stat().st_size,))
+            return result
+
+        with patch.object(self.store, 'get', return_value=self.meta), \
+                patch.object(self.store, '_indexed_message_times', side_effect=append) as times, \
+                patch.object(self.store, '_history', side_effect=AssertionError('raw fallback')):
+            saved = self.store.history('thread', turn_limit=2, item_limit=1,
+                                       seek=sync.RangeAnchor(sync.item_key('turn', 'q', 'userMessage')))
+        self.assertEqual(times.call_count, 1)
+        self.assertEqual(saved['_historyRevision'][2], original_size)
+        self.assertEqual([row['id'] for row in saved['turns'][0]['items']], ['q', 'a'])
+
+    def test_moving_recent_window_keeps_its_read_revision_and_sees_the_append_next_time(self):
+        from bridge.features.sessions import sync
+        self.write(self.records())
+        self.make_index([{'id': 'q', 'type': 'userMessage', 'content': []},
+                         {'id': 'a', 'type': 'agentMessage', 'text': 'reply'}])
+        read = self.store._indexed_message_times
+        initial = self.path.stat().st_size
+
+        def append(*args, **kwargs):
+            result = read(*args, **kwargs)
+            with self.path.open('ab') as stream:
+                stream.write(b'{}\n')
+            with closing(sqlite3.connect(self.home / 'thread_history_1.sqlite')) as conn, conn:
+                conn.execute('UPDATE thread_history_projection_state SET next_rollout_byte_offset=?',
+                             (self.path.stat().st_size,))
+                conn.execute('INSERT INTO thread_items VALUES(?,?,?,?)', ('thread', 'turn', 1 + times.call_count,
+                             json.dumps({'id': 'more-' + str(times.call_count), 'type': 'agentMessage', 'text': 'more'})))
+            return result
+
+        with patch.object(self.store, 'get', return_value=self.meta), \
+                patch.object(self.store, '_indexed_message_times', side_effect=append) as times, \
+                patch.object(self.store, '_history', side_effect=AssertionError('raw fallback')):
+            for count, ids in enumerate((['q', 'a'], ['q', 'a', 'more-1'])):
+                saved = self.store.history('thread', turn_limit=2, item_limit=1, seek=sync.RecentAnchor())
+                self.assertEqual(saved['_historyRevision'][2], initial + count * 3)
+                self.assertEqual([row['id'] for row in saved['turns'][0]['items']], ids)
+                self.assertEqual(times.call_count, count + 1)
+
+    def test_small_history_requests_bound_sqlite_body_reads_with_and_without_order_index(self):
+        self.write(self.records())
+        self.make_index([{'id': str(i), 'type': 'agentMessage', 'text': str(i)} for i in range(120)])
+        with closing(sqlite3.connect(self.home / 'thread_history_1.sqlite')) as conn, conn:
+            conn.row_factory = sqlite3.Row
+            conn.execute('ALTER TABLE thread_items RENAME TO originals')
+            reads = []
+            def body(value):
+                reads.append(1)
+                return value
+            conn.create_function('body', 1, body)
+            conn.execute('CREATE VIEW thread_items AS SELECT thread_id, turn_id, rollout_ordinal, '
+                         'body(item_json) AS item_json FROM originals')
+            for indexed in (False, True):
+                if indexed:
+                    conn.execute('CREATE INDEX ordering ON originals(thread_id,rollout_ordinal)')
+                for hidden in (0, 10):
+                    with self.subTest(indexed=indexed, hidden=hidden):
+                        conn.execute("UPDATE originals SET item_json=json_set(item_json,'$.type',"
+                                     "CASE WHEN rollout_ordinal>=? THEN 'strictReviewNotice' ELSE 'agentMessage' END)",
+                                     (120-hidden,))
+                        reads.clear()
+                        rows = self.store._index_tail(conn, self.path, 'thread', self.path.stat(), 4, {})
+                        self.assertEqual([r['item']['id'] for r in rows[:-1]],
+                                         [str(119-hidden-i) for i in range(3)])
+                        self.assertEqual(rows[-1], {'turn_id': 'turn', 'partial': {'turn': 0}})
+                        self.assertLessEqual(len(reads), hidden + 8)
+
+    def test_short_projection_lag_releases_the_read_transaction_and_preserves_the_latest_row(self):
+        from bridge.features.sessions import sync
+        self.write(self.records())
+        self.make_index([{'id': 'last', 'type': 'agentMessage', 'text': 'latest'}])
+        with self.path.open('ab') as stream:
+            stream.write(b'{}\n')
+
+        def project(_):
+            # A writer must be able to commit between snapshots, including in rollback mode.
+            with closing(sqlite3.connect(self.home / 'thread_history_1.sqlite', timeout=0)) as conn, conn:
+                conn.execute('UPDATE thread_history_projection_state SET next_rollout_byte_offset=?',
+                             (self.path.stat().st_size,))
+
+        with patch.object(self.store, 'get', return_value=self.meta), \
+                patch('bridge.features.sessions.store.time.sleep', side_effect=project) as wait, \
+                patch.object(self.store, '_history', side_effect=AssertionError('premature raw fallback')):
+            saved = self.store.history('thread', turn_limit=2, item_limit=1, seek=sync.RecentAnchor())
+        self.assertEqual(wait.call_count, 1)
+        self.assertEqual(saved['turns'][0]['items'][0]['id'], 'last')
+        self.assertEqual(saved['_historyRevision'][2], self.path.stat().st_size)
+
+    def test_permanently_behind_or_ahead_projection_cannot_starve_the_fallback(self):
+        self.write(self.records())
+        self.make_index([{'id': 'last', 'type': 'agentMessage', 'text': 'latest'}])
+        for delta in (-2, 1):
+            with closing(sqlite3.connect(self.home / 'thread_history_1.sqlite')) as conn, conn:
+                conn.execute('UPDATE thread_history_projection_state SET next_rollout_byte_offset=?',
+                             (self.path.stat().st_size + delta,))
+            with patch.object(self.store, 'get', return_value=self.meta), \
+                    patch('bridge.features.sessions.store.time.sleep') as wait, \
+                    patch.object(self.store, '_history', return_value={'turns': []}) as raw:
+                self.store.history('thread', turn_limit=2, item_limit=1)
+            raw.assert_called_once()
+            self.assertEqual(wait.call_count, 2 if delta < 0 else 0)
+            self.assertLess(sum(call.args[0] for call in wait.call_args_list), .2)
 
     def test_index_retry_requires_same_growing_file_and_falls_back_once(self):
         for mutation in ('append', 'replace', 'shrink', 'rewrite', 'unchanged', 'rebind'):
