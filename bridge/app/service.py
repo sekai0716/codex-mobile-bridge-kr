@@ -5992,6 +5992,8 @@ class Bridge:
             observation = None
         evidence = SimpleNamespace(scope=scope, images=snapshot.tool_images,
                                    indexed=saved.get('historyReadSource') == 'native-index')
+        if located_turn:
+            evidence.located_turns = tuple(turn['turnId'] for turn in ordered_turns(saved))
         return view, snapshot.saved_view['historyComplete'], observation, evidence
 
     @staticmethod
@@ -6668,6 +6670,32 @@ class Bridge:
     def _range_scope(session):
         return session.sequence, session.watch_revision, *session.history_owner()
 
+    def _checked_history_scope(self, session, evidence):
+        # Called under session.condition. A newer native page can now cover
+        # turns read independently from disk, even under the same connection.
+        scope = self._range_scope(session)
+        if evidence is not None:
+            if scope[2:] != evidence.scope[2:]:
+                raise history_sync.SyncCursorChanged('The desktop connection changed during a history read')
+            if scope[1] != evidence.scope[1] and any(
+                    not self._outside_loaded_tail(session, turn)
+                    for turn in getattr(evidence, 'located_turns', ())):
+                raise history_sync.SyncCursorChanged('The desktop now covers the saved interval')
+        return scope
+
+    def _check_history_delivery(self, session, revision, evidence):
+        # Validate after disk I/O, including for a cached body or a single
+        # diff which skips file link resolution.
+        try:
+            current = self.store.history_revision(session.id)
+        except (OSError, RemoteUnavailable, StoreUnavailable):
+            current = None
+        with session.condition:
+            scope = self._checked_history_scope(session, evidence)
+        if evidence is not None and not _same_rollout_history(revision, current):
+            raise history_sync.SyncCursorChanged('The saved history changed before delivery')
+        return scope, current
+
     def _waiting_range(self, session, ticket, options):
         with session.condition:
             session.active_range = SimpleNamespace(ticket=ticket, owner=session.history_owner(), blocks=0,
@@ -6757,7 +6785,10 @@ class Bridge:
         if not snapshot:
             return None
         view, _, _, evidence = snapshot
-        if evidence.scope != scope:
+        # Publishing a newer saved page changes only the view sequence. The
+        # indexed lookup has its own revision and still needs the same native
+        # watch, connection and owner throughout the snapshot.
+        if evidence.scope[1:] != scope[1:]:
             return None
         if key:
             # The single-turn projection below must still locate the exact
@@ -6774,16 +6805,12 @@ class Bridge:
         evidence.interval = True
         return saved['_historyRevision'], {**view, 'historyComplete': False}, None, evidence
 
-    def _history_location(self, session, key, *, concurrent=False):
+    def _history_location(self, session, scope, hint, *, resource=False, concurrent=False):
         # A hint is an address, never a cached reply. After a pure append
         # reload the completed turn from the current index under the same owner.
-        resource = isinstance(key, tuple)
-        with session.condition:
-            scope = self._range_scope(session)
-            hint = (session.history_links if resource else session.history_locations).get(key)
-            if not hint or hint[0] != (scope[2:] if resource else scope):
-                return None
-            revision, turn_id = hint[1:3]
+        if not hint or hint[0] != (scope[2:] if resource else scope):
+            return None
+        revision, turn_id = hint[1:3]
         try:
             current = self.store.history_revision(session.id)
             if not _same_rollout_history(revision, current):
@@ -6825,7 +6852,10 @@ class Bridge:
 
     def _history_resource(self, session, kind, identifier):
         missing = KeyError('이 채팅의 이전 기록에서 파일을 찾을 수 없습니다.')
-        location = self._history_location(session, (kind, identifier))
+        with session.condition:
+            scope = self._range_scope(session)
+            hint = session.history_links.get((kind, identifier))
+        location = self._history_location(session, scope, hint, resource=True)
         if not location:
             raise missing
         scope, revision, turn_id, saved, hint = location
@@ -6866,16 +6896,19 @@ class Bridge:
     def _located_turn(self, session, options, *, concurrent=False):
         key = options['key']
         with session.condition:
-            missing = key not in session.history_locations
+            # Capture the address and its scope once. A simultaneous recent
+            # refresh may empty the map before the indexed reader starts.
+            scope = self._range_scope(session)
+            hint = session.history_locations.get(key)
             indexed = (session.history_state or {}).get('historyReadSource') == 'native-index'
-        if missing:
+        if not hint:
             # Reconnection drops the address map. Look for the old turn by
             # metadata before expanding everything from the tail to that turn.
             if not indexed or (not concurrent and (key in session.sync_timeline.positions
                                                    or key in session.sync_timeline.conversation_positions)):
                 return None
             return self._located_interval(session, options, concurrent=concurrent)
-        location = self._history_location(session, key, concurrent=concurrent)
+        location = self._history_location(session, scope, hint, concurrent=concurrent)
         if not location:
             return None
         scope, revision, turn_id, saved, _ = location
@@ -6887,7 +6920,8 @@ class Bridge:
             return None
         view, _, observation, evidence = snapshot
         with session.condition:
-            if self._range_scope(session) != scope or not self._outside_loaded_tail(session, turn_id):
+            if (scope[1:] != evidence.scope[1:] or self._range_scope(session)[1:] != scope[1:]
+                    or not self._outside_loaded_tail(session, turn_id)):
                 return None
         # A partial or replaced desktop turn needs the ordinary reconciliation.
         turns = [t for t in view['turns'] if t['id'] == turn_id and t.get('itemsComplete', True)
@@ -7091,9 +7125,7 @@ class Bridge:
                                          if (session.history_state or {}).get('historyReadSource') == 'native-index'
                                          else None)
                 if history_evidence is not None:
-                    scope = self._range_scope(session)
-                    if scope[2:] != history_evidence.scope[2:]:
-                        raise history_sync.SyncCursorChanged('The desktop connection changed during a history read')
+                    scope = self._checked_history_scope(session, history_evidence)
                     stale_source |= scope != history_evidence.scope
                 session.access = self._access(session.origin, session)
                 connected = session.connected
@@ -7199,9 +7231,8 @@ class Bridge:
                     # 임시 원본 전체를 사진 접근 목록으로 게시하지 않는다. 응답에서
                     # 참조한 증거만 그대로인 세션의 현재 확인 범위에 넣는다.
                     with session.condition:
-                        scope = self._range_scope(session)
-                        if (scope[2:] != history_evidence.scope[2:] or (scope != history_evidence.scope
-                                and (result.get('reset') or result.get('deleted')))):
+                        scope = self._checked_history_scope(session, history_evidence)
+                        if scope != history_evidence.scope and (result.get('reset') or result.get('deleted')):
                             raise history_sync.SyncCursorChanged('The desktop history changed during projection')
                         if (sync_mode in ('range', 'older', 'process') and history_evidence.indexed
                                 and scope == history_evidence.scope and sync_revision is not None):
@@ -7211,13 +7242,13 @@ class Bridge:
                                     session.history_locations[row['key']] = (scope, sync_revision, row['turnId'])
                             while len(session.history_locations) > 512:
                                 session.history_locations.pop(next(iter(session.history_locations)))
-                if sync_mode == 'body' and result.get('notModified'):
-                    return result
             detail = mode == 'detail' or sync_mode == 'body'
             if detail:
                 if not sync_mode:
                     result = projection.detail(**options)
-                if 'fileIndex' in result:
+                if result.get('notModified') or 'fileIndex' in result:
+                    if history_evidence is not None:
+                        self._check_history_delivery(session, sync_revision, history_evidence)
                     return {**result, 'files': []}
                 evidence = projection.detail_image_evidence.get(result['key'], ())
                 with session.condition:
@@ -7263,16 +7294,10 @@ class Bridge:
         if history_evidence is not None or self.local and sync_mode in ('range', 'older') and negative:
             # Attachment, file and submission lookups above can outlive the
             # connection that proved a deletion. Check again before delivery.
-            try:
-                current = self.store.history_revision(thread_id)
-            except (OSError, RemoteUnavailable, StoreUnavailable):
-                current = None
-            with session.condition:
-                scope = self._range_scope(session)
+            scope, current = self._check_history_delivery(session, sync_revision, history_evidence)
             origin = history_evidence.scope if history_evidence is not None else resident_scope
             stale_source |= scope != origin or sync_revision is not None and current != sync_revision
             if (scope[2:] != origin[2:] or stale_source and negative
-                    or history_evidence is not None and not _same_rollout_history(sync_revision, current)
                     or history_evidence is None and display.get('sequence', origin[0]) != origin[0]):
                 raise history_sync.SyncCursorChanged('The desktop history changed during file resolution')
             # A positive link can survive an append. It is only a hint, and

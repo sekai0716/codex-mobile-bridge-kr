@@ -543,6 +543,64 @@ test('device usage is requested on open and signed-out users can clear selected 
   }finally{lines.close();server.kill();}
 });
 
+test('a resize during the first read follows the latest message and a return restores the reading position',async({page,context})=>{
+  const root=path.resolve(__dirname,'../..');
+  const server=spawn(process.platform==='win32'?'python':'python3',['-B','tests/browser/session-transfer-http-fixture.py','--live-watch'],{cwd:root});
+  const lines=createInterface({input:server.stdout});
+  let release;
+  const gate=new Promise(resolve=>{release=resolve;});
+  try{
+    const main='12345678-1234-4234-9234-123456789012',other='22345678-1234-4234-9234-123456789012';
+    const origin=await new Promise((resolve,reject)=>{
+      lines.once('line',resolve);server.once('error',reject);server.once('exit',code=>reject(Error('Fixture exited '+code)));
+    });
+    await context.route('**/*',route=>new URL(route.request().url()).origin===origin?route.continue():route.abort());
+    const recent=url=>url.origin===origin&&url.pathname.endsWith('/'+main+'/sync')&&url.searchParams.get('mode')==='recent';
+    await page.route(recent,async route=>{await gate;await route.continue();});
+    await page.goto(origin);
+    await page.locator('#username').fill('fixture');await page.locator('#password').fill('session-transfer-test-only');
+    await page.locator('#login-button').click();
+    const session=id=>page.locator('#sessions .session[data-id="'+id+'"]');
+    const viewport=page.locator('#timeline');
+    const settle=()=>page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve()))));
+    const initial=page.waitForRequest(request=>recent(new URL(request.url())));
+    await session(main).click();await initial;
+    await expect(viewport).toBeVisible();
+    await page.setViewportSize({width:1440,height:850});
+    await settle();
+    expect(await viewport.evaluate(node=>node.scrollHeight===node.clientHeight)).toBe(true);
+    // Leaving an empty, delayed screen must not create a reading bookmark.
+    await session(other).click();
+    await expect(page.locator('#messages')).toContainText('Other session answer');
+    release();
+    await session(main).click();
+    await expect(page.locator('#messages')).toContainText('Answer 89');
+    await settle();
+    expect(await viewport.evaluate(node=>node.scrollHeight-node.clientHeight-node.scrollTop)).toBeLessThanOrEqual(1);
+    await expect(page.getByText('Answer 89',{exact:true})).toBeInViewport();
+    await viewport.evaluate(node=>{node.scrollTop=410;});
+    await settle();
+    const reading=await viewport.evaluate(node=>node.scrollTop);
+    expect(reading).toBeGreaterThan(400);
+    await session(other).click();
+    await expect(page.locator('#messages')).toContainText('Other session answer');
+    await session(main).click();
+    await expect(page.locator('#messages')).toContainText('Answer 89');
+    await page.waitForFunction(()=>chatTimeline?.receivedFreshPage);
+    await settle();
+    expect(Math.abs(await viewport.evaluate(node=>node.scrollTop)-reading)).toBeLessThanOrEqual(1);
+    // A real message at the top is a valid bookmark, even though its value is zero.
+    expect(await viewport.evaluate(node=>{
+      node.scrollTop=0;
+      workbench.rememberScroll();
+      return workbench.current.chatScroll.get(currentId);
+    })).toBe(0);
+  }finally{
+    release();lines.close();server.kill('SIGINT');
+    if(server.exitCode===null&&server.signalCode===null)await new Promise(resolve=>server.once('exit',resolve));
+  }
+});
+
 test('the foreground session watches external rollout turns without watching other sessions',async({page,context},info)=>{
   const root=path.resolve(__dirname,'../..');
   const {appendFile}=require('node:fs/promises'),{pathToFileURL}=require('node:url');

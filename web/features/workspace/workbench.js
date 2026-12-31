@@ -241,7 +241,15 @@ class Workbench {
     return this.endpoint(session,'workspace'+(operation?'/'+operation:''))+'&path='+encodeURIComponent(path)+
       (scope==='host'&&['','info','preview','download','upload'].includes(operation)?'&scope=host':'');
   }
-  rememberScroll() { const timeline=this.chat.querySelector('.timeline');if (this.current && !this.chat.classList.contains('workbench-active') && timeline.clientHeight) {this.current.scroll = timeline.scrollTop;(this.current.chatScroll ||= new Map()).set(this.current.chatId||this.current.id,timeline.scrollTop);} }
+  rememberScroll() {
+    const timeline=this.chat.querySelector('.timeline');
+    if(!this.current||this.chat.classList.contains('workbench-active')||!timeline.clientHeight)return;
+    // 첫 응답 전 탭을 바꾸거나 분할 화면이 열려도 빈 목록의 위치를 저장하지 않는다.
+    // 실제 메시지를 맨 위에서 읽던 경우에는 0도 유효하다.
+    if(timeline.id==='timeline'&&!timeline.querySelector('#messages [data-key]'))return;
+    this.current.scroll=timeline.scrollTop;
+    (this.current.chatScroll ||= new Map()).set(this.current.chatId||this.current.id,timeline.scrollTop);
+  }
   select(id) {
     if (!this.current) return;
     const child = this.current.files.find(tab=>tab.id===id&&tab.chatId);

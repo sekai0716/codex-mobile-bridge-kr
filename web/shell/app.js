@@ -1476,6 +1476,9 @@ async function openChat(id,host="local",sideWorkspace=null){
   if(openGeneration!==chatOpenGeneration||clientNavigation.provider!==routeProvider||openingIdentity!==listIdentity)return;
   $('notice').hidden=true;$('notice-text').textContent='';$('reconnect-manager').hidden=true;
   messageActions.dialog.close();workbench.open(id,host,route);saveDraft();chatTimeline?.dispose();codexQuotes?.reset();currentId=id;currentHost=host;refreshEntryAccounts();codexDraftScope=null;codexDraftTouched=false;state=null;catalogStarted=false;workbench.current.access=sessionAccess(listRows.find(row=>row.id===id&&row.host===host)?.access);contextUsageControl.update(null);workModes.open(chatKey(id,host));attachments.open(chatKey(id,host));modelCatalogGeneration++;catalogData={models:null,skills:null};catalogResults={models:null,skills:null};catalogTasks={models:null,skills:null};skillIndex=new Map();skillTotal=0;skillPages=[];skillQuery={q:'',offset:0,limit:200};invalidSkills=new Set();skillRequest++;modelRequest++;modelTarget=null;fastModeControl.reset();$('model-dialog').close();notificationState={available:false,watching:false,notifyOnCompletion:false};notificationRequest++;$('notify-dialog').close();try{selectedSkills=new Set(JSON.parse(!draftGateway?sessionStorage.getItem('skills:'+chatKey(id,host))||'[]':'[]'));}catch{selectedSkills=new Set();}renderSkillPills();approvalStamp='';submittedRequestIds.clear();$('messages').replaceChildren();$('approvals').replaceChildren();$('queued').replaceChildren();$('message').value=!draftGateway?sessionStorage.getItem('draft:'+chatKey(id,host))||'':'';$('send-error').textContent='';renderChatTitle();$('status').textContent=t('连接中');$('welcome').hidden=true;$('chat').hidden=false;$('app').classList.add('chat-open');$('send').disabled=true;if(!browserNavigation.sync({provider:'codex',id,host}))history.replaceState(null,'','#'+id+'~'+encodeURIComponent(host));document.querySelectorAll('.session').forEach(n=>n.classList.toggle('selected',n.dataset.id===id&&n.dataset.host===host));const opening=workbench.current;
+// 첫 화면을 채우기 전 레이아웃이 바뀌면 빈 목록의 위치(0)도 저장된다.
+// 열기 전에 이 채팅에서 읽던 위치만 복원한다.
+const openingScroll=opening.chatScroll?.get(id);
 const pending=chatOpenPending={id,host,generation:openGeneration};
 let timeline;
 const active=()=>!$('app').hidden&&$('app').classList.contains('chat-open')&&clientNavigation.provider===routeProvider&&
@@ -1537,7 +1540,8 @@ timeline=chatTimeline=new ChatTimeline({cacheKey,active,syncTarget,initialSync,
   const openingAccess=sessionAccess(known?.access||routeAccess);
   if(openingAccess.source==='desktop'&&openingAccess.canReconnect)reconnectChat(id,host,timeline,false);
   await reading;
-  if(!timeline.abort.signal.aborted&&workbench.current?.chatScroll?.has(id))$('timeline').scrollTop=workbench.current.chatScroll.get(id);
+  if(active()&&!timeline.abort.signal.aborted&&timeline.following&&Number.isFinite(openingScroll))
+    $('timeline').scrollTop=openingScroll;
   if(!timeline.abort.signal.aborted){scheduleCatalog();loadNotificationState(id,host);}
 }
 let notificationState={available:false,watching:false,notifyOnCompletion:false},notificationRequest=0;

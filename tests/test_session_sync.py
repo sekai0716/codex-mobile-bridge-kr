@@ -1762,6 +1762,145 @@ class CodexProviderSyncTests(unittest.TestCase):
                 found = self.bridge._located_interval(session, query, concurrent=True)
                 self.assertEqual(bool(found), change=='cache')
 
+    def test_recent_publication_does_not_queue_indexed_steps_and_bodies_behind_a_deep_range(self):
+        session, read = self.indexed_turns()
+        self.with_index_keys()
+        recent = read('recent')
+        self.connect_paginated_desktop(session)
+        rows = projection(example_turns()[1:3]).conversation_rows
+        busy = Mock()
+        busy.acquire.return_value = False
+        lookup = self.bridge.store.indexed_turns
+
+        def publish(*args, **kwargs):
+            saved = lookup(*args, **kwargs)
+            self.assertTrue(kwargs['concurrent'])
+            session.set_history(session.history_state)
+            return saved
+
+        with self.bridge._range_waiter(session) as ticket, patch.object(session, 'sync_history_lock', busy):
+            self.bridge._waiting_range(session, ticket, dict(start=recent['index'][0]['key'], end='a'*24+'-0'))
+            for hinted in (True, False):
+                with self.subTest(hinted=hinted):
+                    interval = read('range', start=rows[0]['key'], end=rows[-1]['key'])
+                    group = interval['turns'][0]['processes'][0]['key']
+                    self.assertIn(group, session.history_locations)
+                    if not hinted:
+                        session.history_locations.clear()
+                    with patch.object(self.bridge.store, 'indexed_turns', side_effect=publish) as asked:
+                        step = read('process', key=group, limit=20)['rows'][0]
+                        if not hinted:
+                            session.history_locations.clear()
+                        body = read('body', key=step['key'], version=step['version'])
+                    self.assertIn('result-1-0', body['text'])
+                    self.assertEqual(asked.call_count, 2)
+                    self.assertFalse(session.short_range_lock.locked())
+        busy.acquire.assert_not_called()
+
+    def test_publication_between_address_selection_and_lookup_keeps_only_same_watch(self):
+        session, read = self.indexed_turns()
+        self.with_index_keys()
+        read('recent')
+        self.connect_paginated_desktop(session)
+        rows = projection(example_turns()[1:3]).conversation_rows
+        locate = self.bridge._history_location
+        for change in ('cache', 'watch', 'owner'):
+            page = read('range', start=rows[0]['key'], end=rows[-1]['key'])
+            group = page['turns'][0]['processes'][0]['key']
+            self.assertIn(group, session.history_locations)
+
+            def interleave(*args, **kwargs):
+                with session.condition:
+                    if change == 'owner':
+                        session.connection_epoch += 1
+                    session.changed(watch=change == 'watch')
+                return locate(*args, **kwargs)
+
+            with self.subTest(change=change), patch.object(self.bridge, '_history_location', side_effect=interleave):
+                result = self.bridge._located_turn(session, dict(key=group), concurrent=True)
+                self.assertEqual(bool(result), change == 'cache')
+                self.assertNotIn(group, session.history_locations)
+
+    def test_publication_during_projection_distinguishes_cache_from_native_changes(self):
+        session, read = self.indexed_turns()
+        self.with_index_keys()
+        read('recent')
+        self.connect_paginated_desktop(session)
+        rows = projection(example_turns()[1:3]).conversation_rows
+        query = dict(start=rows[0]['key'], end=rows[-1]['key'])
+        project = self.bridge._detached_history_view
+        for change in ('cache', 'watch', 'owner'):
+            def publish(*args, **kwargs):
+                with session.condition:
+                    if change == 'owner':
+                        session.connection_epoch += 1
+                    session.changed(watch=change == 'watch')
+                return project(*args, **kwargs)
+
+            for target in ('interval', 'step'):
+                with self.subTest(change=change, target=target):
+                    page = read('range', **query)
+                    key = page['turns'][0]['processes'][0]['key']
+                    self.assertIn(key, session.history_locations)
+                    with patch.object(self.bridge, '_detached_history_view', side_effect=publish):
+                        if target == 'interval':
+                            result = self.bridge._located_interval(session, query, concurrent=True)
+                        else:
+                            result = self.bridge._located_turn(session, dict(key=key), concurrent=True)
+                    self.assertEqual(bool(result), change == 'cache')
+
+    def test_indexed_detail_rechecks_native_coverage_after_snapshot_and_before_delivery(self):
+        session, read = self.indexed_turns()
+        change = {'id': 'patch', 'type': 'fileChange', 'status': 'completed',
+                  'changes': [{'path': 'a.py', 'diff': '@@ -1 +1 @@\n-before\n+after\n'}]}
+        with closing(sqlite3.connect(self.root/'thread_history_1.sqlite')) as db, db:
+            db.execute("UPDATE thread_items SET item_json=? WHERE turn_id='turn-1' AND json_extract(item_json,'$.id')=?",
+                       (json.dumps(change), 'cmd-1'))
+        self.with_index_keys()
+        read('recent')
+        self.connect_paginated_desktop(session)
+        rows = projection(example_turns()[1:3]).conversation_rows
+        page = read('range', start=rows[0]['key'], end=rows[-1]['key'])
+        group = page['turns'][0]['processes'][0]['key']
+        step = read('process', key=group)['rows'][0]
+        summary = next(row for row in page['rows'] if row.get('fileSummary'))
+        patch_query = dict(key=summary['key'], file=0, version=summary['version'])
+        self.assertIn('after', read('body', **patch_query)['text'])
+        unchanged = dict(key=step['key'], ifVersion=step['version'])
+        self.assertTrue(read('body', **unchanged)['notModified'])
+
+        for mode, options, when in [('process', dict(key=group), 'snapshot'),
+                                    ('process', dict(key=group), 'files'),
+                                    ('body', unchanged, 'body'), ('body', patch_query, 'body'),
+                                    ('body', unchanged, 'replacement'), ('body', patch_query, 'replacement')]:
+            with self.subTest(mode=mode, when=when, file='file' in options):
+                self.connect_paginated_desktop(session)
+                revision, view, _, evidence = self.bridge._located_interval(session, options, concurrent=True)
+
+                def replace():
+                    with session.condition:
+                        session.state = {**session.state, 'turns': [raw_example()[1], *session.state['turns']]}
+                        session.changed(watch=True)
+
+                if when == 'snapshot':
+                    replace()
+                target, method = (sync, 'read') if mode == 'body' else (self.bridge, '_timeline_files')
+                original = getattr(target, method)
+
+                def during(*args, **kwargs):
+                    result = original(*args, **kwargs)
+                    if when == 'replacement':
+                        replacement = self.root/'sessions/new.jsonl'
+                        replacement.touch()
+                        replacement.replace(self.root/'sessions/fixture.jsonl')
+                    elif when != 'snapshot':
+                        replace()
+                    return result
+
+                with patch.object(target, method, side_effect=during), self.assertRaises(sync.SyncCursorChanged):
+                    self.bridge._timeline_projection(session, session.id, 'sync', mode, revision, False, options,
+                                                     sync_view=view, history_evidence=evidence)
+
     def test_short_interval_checks_boundaries_without_transferring_every_command_key(self):
         session, read = self.indexed_turns(turns=80, steps=40)
         self.with_index_keys()
