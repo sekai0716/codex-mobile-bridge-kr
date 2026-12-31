@@ -1,6 +1,7 @@
 import json
 import hashlib
 import copy
+import os
 import sqlite3
 import threading
 import time
@@ -21,6 +22,12 @@ from bridge.features.sessions.model import merge_saved_turn_messages
 from bridge.features.sessions.store import _live_rollout_activity
 from bridge.features.sessions.timeline import Timeline
 from relay.protocol import validate
+
+
+def workspace_file_id(path):
+    # Workspace links share host-normalized identities. A desktop photo instead
+    # uses the path as resolved by the platform, including its original case.
+    return hashlib.sha256(os.path.normcase(str(path.resolve())).encode()).hexdigest()
 
 
 def example_turns():
@@ -1275,7 +1282,7 @@ class CodexProviderSyncTests(unittest.TestCase):
         file, diagram = workspace/'map.png', workspace/'diagram.html'
         file.write_bytes(b'image')
         diagram.write_text('<p>diagram</p>')
-        file_id = hashlib.sha256(str(file.resolve()).encode()).hexdigest()
+        file_id = workspace_file_id(file)
         diagram_id = identifier(str(diagram))
         with closing(sqlite3.connect(self.root/'state_5.sqlite')) as db, db:
             db.execute('UPDATE threads SET cwd=?', (str(workspace),))
@@ -1366,7 +1373,8 @@ class CodexProviderSyncTests(unittest.TestCase):
                 session.history_links.clear()
                 page = read(mode, **options)
                 attachment = next(row for row in page['rows'] if row['key']==rows[0]['key'])['attachments'][0]
-                fid = next(f['id'] for f in page['files'] if f['id'] == hashlib.sha256(str(file).encode()).hexdigest())
+                fid = workspace_file_id(file)
+                self.assertIn(fid, {f['id'] for f in page['files']})
                 with self.subTest(resource='image'):
                     preview, source = self.bridge.desktop_image_preview(session.id, attachment['desktopId'])
                     self.assertEqual((preview['previewBytes'], source), (photo.read_bytes(),'desktop'))
@@ -1532,8 +1540,11 @@ class CodexProviderSyncTests(unittest.TestCase):
         raw = base64.b64decode(PNG)
         for path in (photo, generated, outside, file):
             path.write_bytes(raw)
-        def identifier(path):
+        file_id = workspace_file_id(file)
+
+        def desktop_image_id(path):
             return hashlib.sha256(str(path.resolve()).encode()).hexdigest()
+
         with closing(sqlite3.connect(self.root/'state_5.sqlite')) as db, db:
             db.execute('UPDATE threads SET cwd=?', (str(workspace),))
         with closing(sqlite3.connect(self.root/'thread_history_1.sqlite')) as db, db:
@@ -1551,26 +1562,26 @@ class CodexProviderSyncTests(unittest.TestCase):
                 self.connect_paginated_desktop(session)
             with self.subTest(connected=connected), patch.object(self.bridge, 'session', return_value=session):
                 page = read('range', start=old[0]['key'], end=old[-1]['key'])
-                self.assertIn(identifier(file), [f['id'] for f in page['files']])
-                self.assertEqual(self.bridge.artifact(session.id, identifier(file))['path'], file)
+                self.assertIn(file_id, [f['id'] for f in page['files']])
+                self.assertEqual(self.bridge.artifact(session.id, file_id)['path'], file)
                 question = page['rows'][0]
                 group = page['turns'][0]['processes'][0]['key']
                 drawing = read('process', key=group)['rows'][0]
                 for row, path in ((question, photo), (drawing, generated)):
                     detail = read('body', key=row['key'], version=row['version'])
-                    self.assertEqual(detail['attachments'][0]['desktopId'], identifier(path))
-                    preview, source = self.bridge.desktop_image_preview(session.id, identifier(path))
+                    self.assertEqual(detail['attachments'][0]['desktopId'], desktop_image_id(path))
+                    preview, source = self.bridge.desktop_image_preview(session.id, desktop_image_id(path))
                     self.assertEqual((preview['previewBytes'], source), (raw,'desktop'))
                 for path in (outside, file):
                     with self.assertRaises(KeyError):
-                        self.bridge.desktop_image_preview(session.id, identifier(path))
+                        self.bridge.desktop_image_preview(session.id, desktop_image_id(path))
                 with self.assertRaises(KeyError):
-                    self.bridge.artifact(session.id, identifier(outside))
+                    self.bridge.artifact(session.id, workspace_file_id(outside))
                 with patch.object(self.bridge.store,'history_revision',return_value=[8,8,8,8,8]):
                     with self.assertRaises(KeyError):
-                        self.bridge.desktop_image_preview(session.id, identifier(photo))
+                        self.bridge.desktop_image_preview(session.id, desktop_image_id(photo))
                     with self.assertRaises(KeyError):
-                        self.bridge.artifact(session.id, identifier(file))
+                        self.bridge.artifact(session.id, file_id)
                 self.assertIs(session.history_state, held)
         with session.condition:
             session.changed(watch=True)
@@ -1578,19 +1589,19 @@ class CodexProviderSyncTests(unittest.TestCase):
         with patch.object(self.bridge, 'session', return_value=session):
             for path in (photo, generated):
                 with self.subTest(reopened=path.name):
-                    preview, source = self.bridge.desktop_image_preview(session.id, identifier(path))
+                    preview, source = self.bridge.desktop_image_preview(session.id, desktop_image_id(path))
                     self.assertEqual((preview['previewBytes'], source), (raw, 'desktop'))
-            self.assertEqual(self.bridge.artifact(session.id, identifier(file))['path'], file)
+            self.assertEqual(self.bridge.artifact(session.id, file_id)['path'], file)
             with patch.dict(session.state, cwd=str(self.root)):
                 with self.assertRaises(KeyError):
-                    self.bridge.desktop_image_preview(session.id, identifier(photo))
+                    self.bridge.desktop_image_preview(session.id, desktop_image_id(photo))
                 with self.assertRaises(KeyError):
-                    self.bridge.artifact(session.id, identifier(file))
+                    self.bridge.artifact(session.id, file_id)
             session.owner = 'other-owner'
             with self.assertRaises(KeyError):
-                self.bridge.desktop_image_preview(session.id, identifier(generated))
+                self.bridge.desktop_image_preview(session.id, desktop_image_id(generated))
             with self.assertRaises(KeyError):
-                self.bridge.artifact(session.id, identifier(file))
+                self.bridge.artifact(session.id, file_id)
             with session.condition:
                 session.changed()
             self.assertFalse(session.history_links)

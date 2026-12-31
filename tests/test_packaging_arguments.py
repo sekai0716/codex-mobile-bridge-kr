@@ -1,6 +1,7 @@
 """Exercise the real builder argument handoff without compiling applications."""
 import ast
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -35,10 +36,29 @@ class PackagingArgumentsTests(unittest.TestCase):
             lib.write_bytes(b'new')
             with self.assertRaisesRegex(RuntimeError, 'libpython'):
                 check_libpython(bundle, lib)
-            (bundle / lib.name).write_bytes(b'old')
+            packaged = bundle / lib.name
+
+            # The same file size and timestamp must not reuse an earlier verdict.
+            def replace(content):
+                packaged.write_bytes(content)
+                os.utime(packaged, (1700000000, 1700000000))
+
+            replace(b'old')
             with self.assertRaisesRegex(RuntimeError, 'libpython'):
                 check_libpython(bundle, lib)
-            (bundle / lib.name).write_bytes(lib.read_bytes())
+            replace(lib.read_bytes())
+            check_libpython(bundle, lib)
+            replace(b'bad')
+            with self.assertRaisesRegex(RuntimeError, 'libpython'):
+                check_libpython(bundle, lib)
+
+            prefix = b'x' * (1024 * 1024)
+            lib.write_bytes(prefix + b'a')
+            for suffix in (b'', b'b', b'ab'):
+                with self.subTest(suffix=suffix), self.assertRaisesRegex(RuntimeError, 'libpython'):
+                    replace(prefix + suffix)
+                    check_libpython(bundle, lib)
+            replace(prefix + b'a')
             check_libpython(bundle, lib)
 
     def test_generated_metadata_declares_the_runtime_data_format_for_version_switching(self):
