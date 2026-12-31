@@ -1049,11 +1049,56 @@ class RolloutMessageTimeTests(unittest.TestCase):
             self.assertEqual(wait.call_count, 2 if delta < 0 else 0)
             self.assertLess(sum(call.args[0] for call in wait.call_args_list), .2)
 
+    def test_pending_index_fallback_keeps_source_identity_and_refreshes_only_its_revision(self):
+        from bridge.features.sessions.store import HistoryIndexPending, HistoryRevisionChanged
+        for mutation in ('unchanged', 'append', 'replace', 'shrink', 'remove', 'cwd', 'path'):
+            with self.subTest(mutation=mutation):
+                self.store.history_cache.clear()
+                self.write(self.records())
+                other = self.path.with_name('other.jsonl')
+                other.write_bytes(self.path.read_bytes())
+                current = dict(self.meta)
+                if mutation == 'cwd':
+                    current['cwd'] = '/changed'
+                elif mutation == 'path':
+                    current['rollout_path'] = str(other)
+                checks = []
+
+                def behind(*args, **kwargs):
+                    stamp = self.path.stat()
+                    checks.append(stamp)
+                    if len(checks) == 3:
+                        if mutation == 'replace':
+                            other.replace(self.path)
+                        elif mutation == 'shrink':
+                            self.path.write_bytes(b'')
+                        elif mutation == 'remove':
+                            self.path.unlink()
+                        elif mutation == 'append':
+                            with self.path.open('ab') as stream:
+                                stream.write(b'{}\n')
+                    raise HistoryIndexPending(stamp, 'segment')
+
+                with patch.object(self.store, 'get', side_effect=[self.meta, current]), \
+                        patch.object(self.store, '_indexed_snapshot', behind), \
+                        patch('bridge.features.sessions.store.time.sleep'):
+                    if mutation in ('unchanged', 'append'):
+                        saved = self.store.history('thread', item_limit=40)
+                        self.assertEqual([t['turnId'] for t in saved['turns']], ['turn'])
+                        self.assertEqual(saved.get('_pendingIndex'), 'segment' if mutation == 'unchanged' else None)
+                    else:
+                        with self.assertRaises(HistoryRevisionChanged):
+                            self.store.history('thread', item_limit=40)
+                        self.assertFalse(self.store.history_cache)
+                    self.assertEqual(len(checks), 3)
+
     def test_index_retry_requires_same_growing_file_and_falls_back_once(self):
         for mutation in ('append', 'replace', 'shrink', 'rewrite', 'unchanged', 'rebind'):
             with self.subTest(mutation=mutation):
                 self.write(self.records())
+                checked = []
                 def missed(*args):
+                    checked.append(self.path.stat())
                     if mutation in ('append', 'rebind'):
                         with self.path.open('ab') as stream:
                             stream.write(b'\n')
@@ -1077,4 +1122,4 @@ class RolloutMessageTimeTests(unittest.TestCase):
                         continue
                     self.assertEqual(self.store.history('thread', turn_limit=2, item_limit=40), 'raw')
                 self.assertEqual(read.call_count, 2 if mutation == 'append' else 1)
-                raw.assert_called_once_with('thread', self.meta, 2)
+                raw.assert_called_once_with('thread', self.meta, 2, pinned=checked[-1])

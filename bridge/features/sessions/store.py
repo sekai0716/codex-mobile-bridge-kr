@@ -37,6 +37,7 @@ HIDDEN_INDEX_TYPES = ('strictReviewNotice', 'sleep', 'enteredReviewMode', 'exite
 class HistoryIndexPending(Exception):
     """The current SQLite snapshot must be reopened to match the rollout."""
     def __init__(self, stamp, segment):
+        self.stamp = stamp
         self.revision = list(_rollout_revision(stamp))
         self.segment = segment
         super().__init__('저장된 대화 색인을 갱신하고 있습니다.')
@@ -433,27 +434,42 @@ def _records(lines):
             yield record
 
 
-def _verify_history_segment(stream, dev, ino, size, modified, changed=None, *, error):
+class HistoryRevisionChanged(OSError):
+    """Only a timestamp race on the same leaf permits a fresh read."""
+    def __init__(self, current=None):
+        self.current = current
+        super().__init__('过程记录已变化，正在更新')
+
+
+class HistorySegmentChanged(ValueError):
+    """The pinned segment cannot be used for this read or transfer."""
+
+
+def _verify_history_segment(stream, dev, ino, size, modified, changed=None, *, error, active_leaf=False):
     current = os.fstat(stream.fileno())
-    if ((current.st_dev, current.st_ino) != (dev, ino) or current.st_size < size
-            or current.st_size == size and (current.st_mtime_ns != modified
-                                             or changed is not None and _rollout_revision(current)[-1] != changed)):
-        raise ValueError(error)
+    if (current.st_dev, current.st_ino) != (dev, ino) or current.st_size < size:
+        raise HistorySegmentChanged(error)
+    if current.st_size == size and (current.st_mtime_ns != modified
+                                    or changed is not None and _rollout_revision(current)[-1] != changed):
+        if active_leaf:
+            raise HistoryRevisionChanged(current)
+        raise HistorySegmentChanged(error)
 
 
 def _history_lines(segments):
     """Read the pinned prefix of each physical segment, holding at most one open file."""
     for path, stat, start, end in segments:
         stamp = _rollout_revision(stat)
+        leaf = path == segments[-1][0]
         with path.open('rb') as stream:
-            _verify_history_segment(stream, *stamp, error='过程记录已变化，正在更新')
+            _verify_history_segment(stream, *stamp, error='过程记录已变化，正在更新', active_leaf=leaf)
             stream.seek(start)
             remaining = end - start
             partial = bytearray()
             while remaining:
                 block = stream.read(min(remaining, 128 * 1024))
                 if not block:
-                    raise ValueError('过程记录已变化，正在更新')
+                    raise HistorySegmentChanged('过程记录已变化，正在更新')
                 remaining -= len(block)
                 for line in block.splitlines(keepends=True):
                     if not line.endswith((b'\r', b'\n')):
@@ -466,7 +482,7 @@ def _history_lines(segments):
                         yield line
             if partial:
                 yield partial
-            _verify_history_segment(stream, *stamp, error='过程记录已变化，正在更新')
+            _verify_history_segment(stream, *stamp, error='过程记录已变化，正在更新', active_leaf=leaf)
 
 
 def _recorded_token_usage(payload):
@@ -478,11 +494,16 @@ def _recorded_token_usage(payload):
     return None
 
 
+def _check_rollout_identity(stamp, current):
+    if not os.path.samestat(stamp, current) or current.st_size < stamp.st_size:
+        raise HistoryRevisionChanged()
+
+
 def _check_rollout_prefix(stamp, current):
     # A growing rollout can still supply the prefix pinned by an earlier read.
-    if (not os.path.samestat(stamp, current) or current.st_size < stamp.st_size or
-            current.st_size == stamp.st_size and _rollout_revision(current) != _rollout_revision(stamp)):
-        raise OSError('过程记录已变化，正在更新')
+    _check_rollout_identity(stamp, current)
+    if current.st_size == stamp.st_size and _rollout_revision(current) != _rollout_revision(stamp):
+        raise HistoryRevisionChanged(current)
 
 
 def _parents_current(parents):
@@ -490,6 +511,19 @@ def _parents_current(parents):
         return all(_rollout_revision(path.stat()) == revision for path, revision in parents)
     except OSError:
         return False
+
+
+def _stat_pinned_rollout(path):
+    try:
+        return path.stat()
+    except FileNotFoundError as error:
+        raise HistoryRevisionChanged() from error
+
+
+def _verify_raw_window(path, pinned, parents):
+    if not _parents_current(parents):
+        raise HistoryRevisionChanged()
+    _check_rollout_prefix(pinned, _stat_pinned_rollout(path))
 
 
 @contextmanager
@@ -1479,9 +1513,12 @@ class SessionStore:
         return segment, complete, starts
 
     @staticmethod
-    def _rollout_range(path, turn_limit, end, *, thread_id=None, excluded=0):
+    def _rollout_range(path, turn_limit, end, *, thread_id=None, excluded=0, parent_stamp=None):
         with path.open('rb') as stream:
             stat = os.fstat(stream.fileno())
+            if parent_stamp is not None:
+                # Validate the selected parent before interpreting its saved offset.
+                _check_rollout_prefix(parent_stamp, stat)
             position = stat.st_size
             if end is not None:
                 if not 0 <= end <= position:
@@ -1489,6 +1526,8 @@ class SessionStore:
                 if end:
                     stream.seek(end - 1)
                     if stream.read(1) != b'\n':
+                        if parent_stamp is not None:
+                            _check_rollout_prefix(stat, os.fstat(stream.fileno()))
                         raise ValueError('聊天历史分界点不在记录边界')
                 position = end
             if turn_limit is None:
@@ -1534,9 +1573,7 @@ class SessionStore:
         parent_stamp = None
         while True:
             segment, complete, starts, excluded = self._rollout_range(
-                path, limit, end, thread_id=thread_id, excluded=excluded)
-            if parent_stamp is not None:
-                _check_rollout_prefix(parent_stamp, segment[1])
+                path, limit, end, thread_id=thread_id, excluded=excluded, parent_stamp=parent_stamp)
             parts.append(segment)
             if not complete:
                 break
@@ -1896,16 +1933,6 @@ class SessionStore:
         started = time.monotonic()
         try:
             return self._read_history(thread_id, turn_limit, item_limit, seek=seek)
-        except HistoryIndexPending as pending:
-            if getattr(seek, 'allow_prefix', False) and 0 <= time.time_ns() - pending.revision[3] < 2_000_000_000:
-                raise
-            # A permanently stalled index cannot block the raw reader. Keep
-            # the raw revision, but remember which index should supersede it
-            # even if the rollout never changes again.
-            saved = self._history(thread_id, self.get(thread_id), turn_limit)
-            if saved.get('_historyRevision') == pending.revision:
-                return {**saved, '_pendingIndex': pending.segment}
-            return saved
         finally:
             if self.read_stats:
                 self.read_stats(reads=1, source_ms=round((time.monotonic() - started) * 1000))
@@ -1938,28 +1965,53 @@ class SessionStore:
                                 spill_errors=int(bool(bodies and bodies.unavailable)))
             return {**retained,
                     '_historyRevision': _retained_history_revision(snapshot)}
-        if item_limit is not None:
-            limit = max(1, int(item_limit))
-            seek_args = {'seek': seek} if seek else {}
-            indexed = self._indexed_history(thread_id, meta, limit, **seek_args)
-            if indexed is None:
-                # 같은 크기로 갱신해도 읽은 시점의 색인이 무효화될 수 있다.
-                # 두 조회의 행을 섞지 않고 새 트랜잭션에서 투영 위치와 파일 버전을 다시 검증한다.
-                latest = path.stat()
-                growing = latest.st_size > start.st_size and os.path.samestat(start, latest)
-                if seek and (not os.path.samestat(start, latest) or latest.st_size < start.st_size):
-                    raise OSError('过程记录已变化，正在更新')
-                if growing or seek and _rollout_revision(latest) != _rollout_revision(start):
-                    current = self.get(thread_id)
-                    if (Path(current['rollout_path']).resolve() != path or
-                            any(current.get(key) != meta.get(key) for key in ('cwd', 'model_provider', 'origin'))):
-                        raise OSError('过程记录已变化，正在更新')
-                    indexed = self._indexed_history(thread_id, current, limit, **seek_args)
-                    if seek and indexed is None and _rollout_revision(path.stat()) != _rollout_revision(latest):
-                        raise OSError('过程记录已变化，正在更新')
+        if item_limit is None:
+            return self._history(thread_id, meta, turn_limit, pinned=start)
+
+        limit = max(1, int(item_limit))
+        seek_args = {'seek': seek} if seek else {}
+        for reopened in (False, True):
+            try:
+                indexed = self._indexed_history(thread_id, meta, limit, **seek_args)
+            except HistoryIndexPending as pending:
+                _check_rollout_identity(start, pending.stamp)
+                if getattr(seek, 'allow_prefix', False) and 0 <= time.time_ns() - pending.revision[3] < 2_000_000_000:
+                    _check_rollout_identity(pending.stamp, _stat_pinned_rollout(path))
+                    raise
+                # An index that stays behind must not block the raw reader.
+                # Only its original file and chat may supply the fallback.
+                current = self._recheck_history_meta(thread_id, meta, path)
+                saved = self._history(thread_id, current, turn_limit, pinned=pending.stamp)
+                if saved.get('_historyRevision') == pending.revision:
+                    return {**saved, '_pendingIndex': pending.segment}
+                return saved
             if indexed is not None:
                 return indexed
-        return self._history(thread_id, meta, turn_limit)
+            if reopened:
+                if seek:
+                    after = _stat_pinned_rollout(path)
+                    _check_rollout_prefix(start, after)
+                    if after.st_size != start.st_size:
+                        raise HistoryRevisionChanged()
+                break
+            # A growing file or a rewritten seek window permits one fresh
+            # transaction. Never combine its rows with the first snapshot.
+            latest = _stat_pinned_rollout(path)
+            if seek:
+                _check_rollout_identity(start, latest)
+            growing = latest.st_size > start.st_size and os.path.samestat(start, latest)
+            if not (growing or seek and _rollout_revision(latest) != _rollout_revision(start)):
+                break
+            meta = self._recheck_history_meta(thread_id, meta, path)
+            start = latest
+        return self._history(thread_id, meta, turn_limit, pinned=start)
+
+    def _recheck_history_meta(self, thread_id, meta, path):
+        current = self.get(thread_id)
+        if (Path(current['rollout_path']).resolve() != path or
+                any(current.get(key) != meta.get(key) for key in ('cwd', 'model_provider', 'origin'))):
+            raise HistoryRevisionChanged()
+        return current
 
     def indexed_turns(self, thread_id, *, turn_id=None, locate=None, concurrent=False, resource=False):
         """Read completed turns. Only resource checks may reopen another terminal state."""
@@ -2280,13 +2332,34 @@ class SessionStore:
     def subagent_history(self, thread_id, agent_id):
         return self._history(agent_id, self.subagent_metadata(thread_id, agent_id), 10)
 
-    def _history(self, thread_id, meta, turn_limit=None):
+    def _history(self, thread_id, meta, turn_limit=None, *, pinned=None):
         path = Path(meta["rollout_path"])
         # The file path must be an actual rollout in this user's Codex home.
         resolved = path.resolve()
         if not self._rollout_in_home(resolved):
             raise ValueError("세션 레코드 경로가 다음 위치에 없습니다. Codex 데이터 디렉토리에")
-        stat = resolved.stat()
+        stat = resolved.stat() if pinned is None else _stat_pinned_rollout(resolved)
+        if pinned is not None:
+            _check_rollout_identity(pinned, stat)
+        retried = False
+        while True:
+            try:
+                return self._raw_window(thread_id, meta, resolved, stat, turn_limit)
+            except FileNotFoundError as error:
+                raise HistoryRevisionChanged() from error
+            except HistoryRevisionChanged as exc:
+                # Only the same leaf publishing a timestamp before its new
+                # bytes may retry. Revalidate its identity on both attempts.
+                if exc.current is None:
+                    raise
+                _check_rollout_identity(stat, exc.current)
+                stat = _stat_pinned_rollout(resolved)
+                _check_rollout_identity(exc.current, stat)
+                if retried:
+                    raise
+                retried = True
+
+    def _raw_window(self, thread_id, meta, resolved, stat, turn_limit):
         cache_key = (resolved, _rollout_revision(stat), thread_id, turn_limit)
         with self.history_lock:
             cached = self.history_cache.get(cache_key)
@@ -2300,11 +2373,11 @@ class SessionStore:
             result['modelProvider'] = meta.get('model_provider')
             if meta.get('model'):
                 result['latestModel'] = meta['model']
+            _verify_raw_window(resolved, stat, cached[0])
             return result
         segments, complete = self._history_tail(resolved, thread_id, turn_limit)
         pinned = segments[-1][1]
-        if not os.path.samestat(stat, pinned):
-            raise OSError('过程记录已变化，正在更新')
+        _check_rollout_identity(stat, pinned)
         cacheable = sum(end - start for _, _, start, end in segments) <= 4 * 1024 * 1024
         bodies = _HistoryBodies() if self.compact_history else None
         result = self._decode_history(thread_id, meta, _records(_history_lines(segments)), complete, bodies=bodies)
@@ -2321,12 +2394,18 @@ class SessionStore:
             result['_missingHistoryBase'] = True
             if self.read_stats:
                 self.read_stats(missing_base=1)
-        cacheable = cacheable and not result.get('_missingHistoryBase') and _parents_current(parents)
+        cacheable = cacheable and not result.get('_missingHistoryBase')
         # 조회 중 추가된 내용도 실제로 읽은 파일 버전에만 보관한다.
         revision = _rollout_revision(pinned)
         result['_historyRevision'] = list(revision)
+        # A parent can be replaced while the leaf is decoded. A cache miss or
+        # a window too large to cache must still validate the entire chain.
+        if cacheable:
+            _verify_raw_window(resolved, pinned, parents)
         stored = self._cache_history((resolved, revision, thread_id, turn_limit), (parents, result) if cacheable else None)
-        return copy.deepcopy(result) if stored else result
+        reply = copy.deepcopy(result) if stored else result
+        _verify_raw_window(resolved, pinned, parents)
+        return reply
 
     @staticmethod
     def _decode_history(thread_id, meta, records, complete, join_text=None, *, bodies=None):

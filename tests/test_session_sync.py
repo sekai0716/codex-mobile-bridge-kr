@@ -769,6 +769,139 @@ class CodexProviderSyncTests(unittest.TestCase):
     setUp = test_bridge.IntegrationTests.setUp
     tearDown = test_bridge.IntegrationTests.tearDown
 
+    def test_live_raw_header_race_is_bounded_and_the_next_recent_read_recovers(self):
+        path = self.root / 'sessions/fixture.jsonl'
+        path.write_text(json.dumps({'type': 'response_item', 'payload': {
+            'type': 'message', 'role': 'user', 'content': [{'type': 'input_text', 'text': 'visible'}]}}) + '\n')
+        store = self.bridge.store
+        original = store._segment_header
+        attempts = []
+        def touch_during_open(path, stamp):
+            attempts.append(stamp.st_mtime_ns)
+            os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns + 2_000_000_000))
+            return original(path, stamp)
+
+        def recent():
+            return self.bridge.timeline_read(test_bridge.THREAD, 'sync', sync_mode='recent')
+
+        # A timestamp change alone does not invalidate the cursor. Manual
+        # history reads retry a temporary 503, not a discarded cursor.
+        with patch.object(store, '_segment_header', touch_during_open), self.assertRaises(sync.HistoryReadBusy):
+            recent()
+        self.assertEqual(len(attempts), 2)
+        self.assertFalse(store.history_cache)
+        self.assertEqual([row['text'] for row in recent()['rows'] if row['role'] == 'user'], ['visible'])
+
+    def test_changed_parent_after_selection_invalidates_the_cursor_on_either_attempt(self):
+        thread, store = test_bridge.THREAD, self.bridge.store
+        path = self.root / 'sessions/fixture.jsonl'
+        parent = path.with_name('rollout-date-' + thread + '.jsonl')
+        header = {'type': 'session_meta', 'payload': {'id': thread}}
+        original = (json.dumps(header) + '\n').encode()
+        header['payload']['history_base'] = {'thread_id': thread, 'end_byte_offset': len(original)}
+        path.write_bytes((json.dumps(header) + '\n').encode())
+        select, segment = store._parent_rollout, store._segment_header
+        for changes in ('truncate', 'remove', 'timestamp'):
+            for retry in (False, True):
+                with self.subTest(changes=changes, retry=retry):
+                    parent.write_bytes(original)
+                    attempts = []
+
+                    def open_header(file, stamp):
+                        if file == path:
+                            attempts.append(stamp.st_mtime_ns)
+                            if retry and len(attempts) == 1:
+                                os.utime(file, ns=(stamp.st_atime_ns, stamp.st_mtime_ns + 2_000_000_000))
+                        return segment(file, stamp)
+
+                    def select_parent(*args, **kwargs):
+                        file, stamp = select(*args, **kwargs)
+                        if changes == 'truncate':
+                            file.write_bytes(b'')
+                        elif changes == 'remove':
+                            file.unlink()
+                        else:
+                            os.utime(file, ns=(stamp.st_atime_ns, stamp.st_mtime_ns + 2_000_000_000))
+                        return file, stamp
+
+                    with patch.object(store, '_segment_header', open_header), \
+                            patch.object(store, '_parent_rollout', select_parent), self.assertRaises(sync.SyncCursorChanged):
+                        self.bridge.timeline_read(thread, 'sync', sync_mode='recent')
+                    self.assertEqual(len(attempts), 2 if retry else 1)
+                    self.assertFalse(store.history_cache)
+        # A corrupt, stable offset is still an input error, not a retry loop.
+        parent.write_bytes(original)
+        header['payload']['history_base']['end_byte_offset'] += 1
+        path.write_bytes((json.dumps(header) + '\n').encode())
+        with self.assertRaisesRegex(ValueError, '聊天历史分界点无效') as caught:
+            store.history(thread)
+        self.assertIs(type(caught.exception), ValueError)
+
+    def test_missing_pinned_leaf_requests_a_fresh_cursor(self):
+        path = self.root / 'sessions/fixture.jsonl'
+        path.write_bytes(b'{}\n')
+        store = self.bridge.store
+        tail = store._history_tail
+
+        def remove(*args):
+            result = tail(*args)
+            path.unlink()
+            return result
+
+        with patch.object(store, '_history_tail', remove), self.assertRaises(sync.SyncCursorChanged):
+            self.bridge.timeline_read(test_bridge.THREAD, 'sync', sync_mode='recent')
+        self.assertFalse(store.history_cache)
+
+    def test_raw_fallback_keeps_the_identity_checked_before_index_lookup(self):
+        path = self.root / 'sessions/fixture.jsonl'
+        store = self.bridge.store
+        for change in ('truncate', 'replace', 'remove'):
+            with self.subTest(change=change):
+                path.write_bytes(b'{"type":"event_msg"}\n')
+                def unindexed(*args, **kwargs):
+                    if change == 'remove':
+                        path.unlink()
+                    elif change == 'replace':
+                        replacement = self.root / 'other.jsonl'
+                        replacement.write_bytes(path.read_bytes())
+                        replacement.replace(path)
+                    else:
+                        path.write_bytes(b'')
+                with patch.object(store, '_indexed_history', unindexed), self.assertRaises(sync.SyncCursorChanged):
+                    self.bridge.timeline_read(test_bridge.THREAD, 'sync', sync_mode='recent')
+                self.assertFalse(store.history_cache)
+
+    def test_raw_file_replacement_between_header_and_rows_requests_a_fresh_cursor(self):
+        path = self.root / 'sessions/fixture.jsonl'
+        path.write_text('{"type":"event_msg","payload":{"type":"task_started","turn_id":"first"}}\n')
+        store = self.bridge.store
+        tail = store._history_tail
+
+        def replace(*args):
+            result = tail(*args)
+            other = self.root / 'new.jsonl'
+            other.write_bytes(path.read_bytes())
+            other.replace(path)
+            return result
+
+        with patch.object(store, '_history_tail', replace), self.assertRaises(sync.SyncCursorChanged):
+            self.bridge.timeline_read(test_bridge.THREAD, 'sync', sync_mode='recent')
+        self.assertFalse(store.history_cache)
+
+    def test_shortened_raw_window_requests_a_new_cursor_instead_of_publishing_a_deletion(self):
+        path = self.root / 'sessions/fixture.jsonl'
+        path.write_text('{"type":"event_msg","payload":{"type":"task_started","turn_id":"first"}}\n')
+        store = self.bridge.store
+        original = store._history_tail
+
+        def shrink(path, *args):
+            path.write_bytes(b'')
+            return original(path, *args)
+
+        with patch.object(store, '_history_tail', shrink), self.assertRaises(sync.SyncCursorChanged):
+            self.bridge.timeline_read(test_bridge.THREAD, 'sync', sync_mode='recent')
+        self.assertFalse(store.history_cache)
+
     def indexed_turns(self, turns=80, steps=20):
         import sqlite3
         from contextlib import closing

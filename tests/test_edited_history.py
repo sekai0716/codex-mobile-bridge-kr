@@ -104,6 +104,28 @@ class EditedHistoryTests(unittest.TestCase):
         other.replace(self.root)
         self.assertEqual([row['turnId'] for row in self.store.history(self.thread)['turns']], ['earlier', 'next', 'edited'])
 
+    def test_replaced_parent_after_decode_cannot_be_returned_with_a_valid_leaf(self):
+        decode = self.store._decode_history
+        original = self.root.read_bytes()
+        for large in (False, True):
+            with self.subTest(large=large):
+                self.store.history_cache.clear()
+                self.root.write_bytes(original)
+                if large:
+                    with self.path.open('ab') as stream:
+                        stream.write(b' ' * (4 * 1024 * 1024) + b'\n')
+                def replace(*args, **kwargs):
+                    result = decode(*args, **kwargs)
+                    other = self.home / 'other.jsonl'
+                    other.write_bytes(original.replace(b'keep', b'next'))
+                    other.replace(self.root)
+                    return result
+                with patch.object(self.store, '_decode_history', replace), self.assertRaises(OSError):
+                    self.store.history(self.thread)
+                self.assertFalse(self.store.history_cache)
+                self.assertEqual([turn['turnId'] for turn in self.store.history(self.thread)['turns']],
+                                 ['earlier', 'next', 'edited'])
+
     def test_unavailable_parent_stops_this_read_even_while_new_events_arrive(self):
         from bridge.app.service import Bridge, LiveSession
 

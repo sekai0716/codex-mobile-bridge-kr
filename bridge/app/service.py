@@ -46,7 +46,8 @@ from bridge.features.sessions.model import (apply_patches, async_requests, attac
                                            items_array, merge_saved_message_times, merge_saved_turn_messages, native_request_response, normalize_request,
                                            normalize_state, ordered_turns, pending_requests, prepend_saved_process, question_replies, request_id, request_snapshot,
                                            user_display_text)
-from bridge.features.sessions.store import (INDEXED_RESOURCE_STATUSES, HistoryIndexPending, SessionStore, StoreMissing, StoreUnavailable,
+from bridge.features.sessions.store import (INDEXED_RESOURCE_STATUSES, HistoryIndexPending, HistoryRevisionChanged,
+                                            HistorySegmentChanged, SessionStore, StoreMissing, StoreUnavailable,
                                             chat_title_fields, persisted_submission_ids)
 from bridge.features.workspace.files import (artifact_paths, referenced_model_images, host_file_links,
                                              message_file_references, visualization_files, visualization_paths)
@@ -6481,7 +6482,14 @@ class Bridge:
     def timeline_read(self, thread_id, mode='page', **options):
         kind = options.get('sync_mode') or mode
         with gateway_metrics.measure(kind), history_memory.reading() if kind != 'watch' else nullcontext():
-            return self._measured_timeline_read(thread_id, mode, **options)
+            try:
+                return self._measured_timeline_read(thread_id, mode, **options)
+            except (HistoryRevisionChanged, HistorySegmentChanged) as exc:
+                if mode != 'sync':
+                    raise
+                if isinstance(exc, HistoryRevisionChanged) and exc.current is not None:
+                    raise history_sync.HistoryReadBusy() from exc
+                raise history_sync.SyncCursorChanged(str(exc)) from exc
 
     def _measured_timeline_read(self, thread_id, mode='page', **options):
         sync_mode = options.pop('sync_mode', None)

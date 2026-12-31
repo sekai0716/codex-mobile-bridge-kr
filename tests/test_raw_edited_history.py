@@ -1,4 +1,5 @@
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -157,6 +158,108 @@ class RawEditedHistoryTests(unittest.TestCase):
         self.assertEqual(list(evidence), ['first', 'prior', 'edited-turn'])
         self.assertEqual(evidence['edited-turn']['userMessages'], {'question': EDIT_RECEIPT})
         self.assertEqual(full['persistedUserMessageIds'], [OLD_RECEIPT, EDIT_RECEIPT])
+
+    def test_raw_reader_repins_one_leaf_revision_without_mixing_old_and_new_records(self):
+        from bridge.features.sessions import store as storage
+        for phase in ('header', 'body', 'end'):
+            with self.subTest(phase=phase), self.metadata():
+                self.store.history_cache.clear()
+                old, new = jsonl(turn('first', 'alpha')), jsonl(turn('first', 'bravo'))
+                self.assertEqual(len(old), len(new))
+                self.path.write_bytes(old)
+                original = self.path.stat()
+                def publish():
+                    self.path.write_bytes(new)
+                    os.utime(self.path, ns=(original.st_atime_ns, original.st_mtime_ns + 2_000_000_000))
+
+                header = self.store._segment_header
+                history_lines = storage._history_lines
+                revisions = []
+                def read_header(path, stamp):
+                    revisions.append(stamp)
+                    if len(revisions) == 1 and phase == 'header':
+                        publish()
+                    return header(path, stamp)
+
+                def read_lines(segments):
+                    if len(revisions) == 1 and phase == 'body':
+                        publish()
+                    for index, line in enumerate(history_lines(segments)):
+                        yield line
+                        if not index and len(revisions) == 1 and phase == 'end':
+                            publish()
+
+                with patch.object(self.store, '_segment_header', read_header), patch.object(storage, '_history_lines', read_lines):
+                    current = self.store.history(THREAD)
+                self.assertEqual(len(revisions), 2)
+                self.assertEqual(current['_historyRevision'], self.store.history_revision(THREAD))
+                self.assertIn('bravo', str(current['turns']))
+                self.assertNotIn('alpha', str(current['turns']))
+                self.assertEqual(self.store.history(THREAD)['turns'], current['turns'])
+
+    def test_raw_cache_copy_rechecks_the_timestamp_before_display(self):
+        from bridge.features.sessions import store as storage
+        original = storage.copy.deepcopy
+        self.path.write_bytes(jsonl(turn('first', 'alpha')))
+        with self.metadata():
+            self.store.history(THREAD)
+            stamp = self.path.stat()
+            def publish(*args, **kwargs):
+                result = original(*args, **kwargs)
+                if self.path.stat().st_mtime_ns == stamp.st_mtime_ns:
+                    self.path.write_bytes(jsonl(turn('first', 'bravo')))
+                    os.utime(self.path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns + 2_000_000_000))
+                return result
+            with patch.object(storage.copy, 'deepcopy', publish):
+                page = self.store.history(THREAD)
+            self.assertIn('bravo', str(page['turns']))
+            self.assertNotIn('alpha', str(page['turns']))
+            self.assertEqual(page['_historyRevision'], self.store.history_revision(THREAD))
+
+    def test_raw_reader_rejects_replaced_leaf_after_decode_or_cache_copy(self):
+        from bridge.features.sessions import store as storage
+        decode, clone = self.store._decode_history, storage.copy.deepcopy
+        for stage in ('decoded', 'cached'):
+            with self.subTest(stage=stage), self.metadata():
+                self.store.history_cache.clear()
+                self.path.write_bytes(jsonl(turn('first', 'original')))
+                if stage == 'cached':
+                    self.store.history(THREAD)
+                def swap(*args, **kwargs):
+                    value = (decode if stage == 'decoded' else clone)(*args, **kwargs)
+                    newer = self.home / 'replacement.jsonl'
+                    newer.write_bytes(jsonl(turn('other', 'new text')))
+                    newer.replace(self.path)
+                    return value
+
+                target = (self.store, '_decode_history') if stage == 'decoded' else (storage.copy, 'deepcopy')
+                with patch.object(*target, swap), self.assertRaises(OSError):
+                    self.store.history(THREAD)
+                self.assertEqual([t['turnId'] for t in self.store.history(THREAD)['turns']], ['other'])
+
+    def test_truncation_during_first_or_repeated_pin_never_publishes_a_complete_empty_window(self):
+        header, tail = self.store._segment_header, self.store._history_tail
+        for truncate_at in (1, 2):
+            with self.subTest(truncate_at=truncate_at), self.metadata():
+                self.store.history_cache.clear()
+                self.path.write_bytes(jsonl(turn('first', 'original')))
+                calls = []
+                def truncate(path, *args):
+                    calls.append(path)
+                    if len(calls) == truncate_at:
+                        path.write_bytes(b'')
+                    return tail(path, *args)
+
+                def touch(path, stamp):
+                    if truncate_at == 2 and len(calls) == 1:
+                        os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns + 2_000_000_000))
+                    return header(path, stamp)
+
+                with patch.object(self.store, '_history_tail', truncate), patch.object(self.store, '_segment_header', touch):
+                    with self.assertRaises(OSError):
+                        self.store.history(THREAD)
+                self.assertEqual(len(calls), truncate_at)
+                self.assertFalse(self.store.history_cache)
 
     def test_append_before_pinning_caches_the_file_version_actually_read(self):
         self.path.write_bytes(jsonl(turn('first', 'original')))
