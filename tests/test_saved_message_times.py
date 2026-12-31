@@ -405,7 +405,9 @@ class RolloutMessageTimeTests(unittest.TestCase):
         timeline = Timeline()
         timeline.update({**normalize_state(state, False, process_bodies=False), 'sequence': 1}, conversation=True)
         messages = normalize_state(state, False)['turns'][0]['messages']
-        for row, message in zip(timeline.rows, messages, strict=True):
+        self.assertEqual(len(messages), 2)
+        self.assertEqual(len(timeline.rows), len(messages))
+        for row, message in zip(timeline.rows, messages):
             with self.subTest(kind=row['kind']), patch.object(SavedBody, 'unpack', autospec=True, side_effect=SavedBody.unpack) as unpack:
                 cursor = timeline.cursor(row['key'])
                 offset, pages = 0, []
@@ -472,7 +474,10 @@ class RolloutMessageTimeTests(unittest.TestCase):
         size = storage.size
         timeline = Timeline(ToolImageCache())
         timeline.update({**normalize_state(state, False, process_bodies=False), 'sequence': 1}, conversation=True)
-        for row, original in zip(timeline.rows, expected['turns'][0]['messages'], strict=True):
+        messages = expected['turns'][0]['messages']
+        self.assertEqual(len(messages), 2)
+        self.assertEqual(len(timeline.rows), len(messages))
+        for row, original in zip(timeline.rows, messages):
             with self.subTest(kind=row['kind']):
                 page = timeline.detail(timeline.cursor(row['key']))
                 self.assertIn(original['output'], page['text'])
