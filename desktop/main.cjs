@@ -518,7 +518,9 @@ async function acknowledgeUpdate(){
   }
 }
 function setupTray(){
-  tray=createTray({Tray,Menu,platform:process.platform,icon:iconTheme.trayIcon(),show:showWindow,worker,t,
+  const icon=iconTheme.trayIcon();
+  if(!icon)return;
+  tray=createTray({Tray,Menu,platform:process.platform,icon,show:showWindow,worker,t,
     open:url=>shell.openExternal(url),copy:url=>clipboard.writeText(url),quit:()=>app.quit(),
     onError:error=>{showWindow();dialog.showErrorBox(t('网关操作未完成'),t(error.message));}});
 }

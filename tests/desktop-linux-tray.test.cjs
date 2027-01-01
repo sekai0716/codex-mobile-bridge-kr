@@ -6,17 +6,17 @@ const main=path.resolve(__dirname,'../desktop/main.cjs'),requireMain=require('no
 const trayModule=requireMain('./shell/tray.cjs');
 const tick=()=>new Promise(setImmediate);
 
-async function boot({platform='linux',host=async()=>true,fail}={}){
-  const app=new EventEmitter(),calls=[],windows=[],icons=[];
+async function boot({platform='linux',host=async()=>true,fail,missing=new Set()}={}){
+  const app=new EventEmitter(),calls=[],windows=[],icons=[],resizes=[];
   let ready;
   Object.assign(app,{requestSingleInstanceLock:()=>true,whenReady:()=>({then(fn){ready=fn;}}),
     getLocale:()=>'ko-KR',getPath:()=>'/fixture',setAppUserModelId(){},quit(){calls.push('quit');app.emit('before-quit');}});
   class BrowserWindow extends EventEmitter{
     constructor(options){
-      super();windows.push(this);this.visible=options.show;
+      super();windows.push(this);this.visible=options.show;this.initialIcon=this.icon=options.icon;
       this.webContents=Object.assign(new EventEmitter(),{setWindowOpenHandler(){}});
     }
-    loadFile(){} setIcon(){} isDestroyed(){return false;} isMinimized(){return false;}
+    loadFile(){} setIcon(icon){this.icon=icon;} isDestroyed(){return false;} isMinimized(){return false;}
     focus(){} show(){this.visible=true;} hide(){this.visible=false;} isVisible(){return this.visible;}
     close(){
       let prevented=false;this.emit('close',{preventDefault(){prevented=true;}});
@@ -28,8 +28,27 @@ async function boot({platform='linux',host=async()=>true,fail}={}){
     setToolTip(){} setImage(icon){this.icon=icon;} destroy(){this.destroyed=true;}
     setContextMenu(menu){if(fail==='menu')throw Error('no menu');this.menu=menu;}
   }
+  function image(filename){
+    return {filename,representations:[],setTemplateImage(){},
+      isEmpty(){return !this.filename;},
+      getScaleFactors(){return this.representations.map(item=>item.scaleFactor);},
+      resize({width,height}){
+        if(this.isEmpty())return {toPNG:()=>Buffer.alloc(0)};
+        const pixels={file:path.basename(this.filename),width,height};
+        resizes.push(pixels);
+        return {toPNG:()=>Buffer.from(JSON.stringify(pixels))};
+      },
+      addRepresentation({buffer,scaleFactor}){
+        if(!buffer.length||missing.has(scaleFactor))return;
+        const pixels=JSON.parse(buffer);
+        this.filename=pixels.file;
+        this.representations.push({...pixels,scaleFactor});
+      },
+    };
+  }
   const electron={app,BrowserWindow,Tray,Menu:{buildFromTemplate:items=>items},nativeTheme:new EventEmitter(),
-    nativeImage:{createFromPath:()=>({setTemplateImage(){}})},dialog:{showErrorBox:()=>calls.push('error')},
+    nativeImage:{createFromPath:file=>image(missing.has(path.basename(file))?null:file),createEmpty:()=>image()},
+    dialog:{showErrorBox:()=>calls.push('error')},
     clipboard:{writeText:url=>calls.push('copy '+url)},shell:{openExternal:url=>calls.push('open '+url)}};
   const worker=async action=>{
     if(action!=='snapshot')calls.push(action);
@@ -51,8 +70,62 @@ async function boot({platform='linux',host=async()=>true,fail}={}){
   vm.runInContext("loadDataDir=()=>'/fixture';setupUpdater=register=appearance=restoreOfficialService=()=>{};worker=workerStub;",context);
   await ready();await tick();
   assert.equal(windows.length,1);assert.equal(windows[0].visible,true);assert.deepEqual(calls,[]);
-  return {app,icons,window:windows[0],calls,theme:electron.nativeTheme};
+  return {app,icons,window:windows[0],calls,theme:electron.nativeTheme,resizes};
 }
+
+function checkWindow(icon,file){
+  assert.deepEqual(icon.representations,[{file,width:256,height:256,scaleFactor:1}]);
+}
+function checkTray(icon,file){
+  assert.deepEqual(icon.representations,[
+    {file,width:32,height:32,scaleFactor:1},
+    {file,width:64,height:64,scaleFactor:2},
+  ]);
+}
+test('Linux reuses bounded window and tray images across repeated theme changes',async()=>{
+  const {window,icons:[tray],theme,resizes}=await boot();
+  checkWindow(window.initialIcon,'icon.png');
+  assert.equal(window.icon,window.initialIcon);
+  checkTray(tray.icon,'icon.png');
+  const light=[window.icon,tray.icon];
+  theme.shouldUseDarkColors=true;theme.emit('updated');
+  checkWindow(window.icon,'icon-dark.png');
+  checkTray(tray.icon,'icon-dark.png');
+  const dark=[window.icon,tray.icon];
+  for(let i=0;i<100;i++){
+    theme.shouldUseDarkColors=i%2===1;theme.emit('updated');
+    const expected=theme.shouldUseDarkColors?dark:light;
+    assert.equal(window.icon,expected[0]);assert.equal(tray.icon,expected[1]);
+  }
+  assert.equal(resizes.length,6);
+});
+test('Linux waits for a tray host and registers the current appearance when it arrives',async()=>{
+  let finish;
+  const ui=await boot({host:()=>new Promise(resolve=>{finish=resolve;})});
+  ui.theme.shouldUseDarkColors=true;ui.theme.emit('updated');
+  assert.equal(ui.icons.length,0);
+  assert.deepEqual(ui.resizes.map(item=>item.width),[256,256]);
+  finish(true);await tick();
+  checkTray(ui.icons[0].icon,'icon-dark.png');
+  checkWindow(ui.window.icon,'icon-dark.png');
+});
+for(const unavailable of ['icon-dark.png',2])test('Linux retries an unavailable icon without installing a broken tray image: '+unavailable,async()=>{
+  const missing=new Set();
+  const {theme,window,icons:[tray]}=await boot({missing});
+  const previous=tray.icon;
+  missing.add(unavailable);
+  theme.shouldUseDarkColors=true;theme.emit('updated');
+  assert.equal(tray.icon,previous);
+  if(unavailable==='icon-dark.png')assert.equal(window.icon,window.initialIcon);
+  missing.clear();theme.emit('updated');
+  checkWindow(window.icon,'icon-dark.png');
+  checkTray(tray.icon,'icon-dark.png');
+});
+test('Linux never hides the window behind an empty tray icon at startup',async()=>{
+  const ui=await boot({missing:new Set(['icon.png'])});
+  assert.equal(ui.icons.length,0);
+  ui.window.close();assert.deepEqual(ui.calls,['quit']);
+});
 
 test('Linux host check is bounded and rejects missing tools, errors and a watcher without a panel',async()=>{
   for(const [error,reply,expected] of [[null,'(<true>,)\n',true],[null,'(<false>,)',false],
@@ -74,7 +147,7 @@ for(const platform of ['linux','win32','darwin'])test(platform+' restores the sa
   ui.window.close();ui.app.emit('second-instance',{},[]);await tick();assert.equal(ui.window.visible,true);
   ui.window.close();find('제어판 열기').click();assert.equal(ui.window.visible,true);
   if(platform==='linux'){
-    assert.ok(probes>0);ui.theme.shouldUseDarkColors=true;ui.theme.emit('updated');assert.match(tray.icon,/icon-dark\.png$/);
+    assert.ok(probes>0);ui.theme.shouldUseDarkColors=true;ui.theme.emit('updated');checkTray(tray.icon,'icon-dark.png');
   }else assert.equal(probes,0);
   await find('접속 주소 열기').click();await find('접속 주소 복사').click();
   find('게이트웨이 유지').click();assert.equal(tray.destroyed,true);
